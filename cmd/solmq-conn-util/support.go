@@ -32,10 +32,11 @@ var supportNoticeMarkdown = []string{
 	"> IBM MQ that it configures and deploys.",
 }
 
-// supportNoticeVersion is the short form `version` prints under its first line.
-// That first line is left exactly as it was, so anything reading the version
-// off it (`| head -1`, a field split) is unaffected.
+// supportNoticeVersion is the short form `version` prints under its first line,
+// after a blank line that sets it apart from the version. That first line is
+// left exactly as it was, so anything reading the version off it (`| head -1`,
+// a field split) is unaffected.
 var supportNoticeVersion = []string{
-	"Not a supported Solace product. Created by Solace Professional Services and",
-	"supported only by Solace Professional Services -- not by Solace Support.",
+	"",
+	"Supported by Solace Professional Services only",
 }
