@@ -213,11 +213,13 @@ would still start, since the configtree import is optional, and fail later
 against whatever it could not authenticate to. `remove` only warns: a teardown
 needs no credential.
 
-**`host-gateway` and `cpuset` are refused.** `hostAliases` takes an address
-only, and the tool cannot know which address reaches the host from the pod
-network, so `validate` asks for the node's IP. A pod spec has no field that pins
-to cores, so a `cpuset` would be dropped silently; refusing it keeps the pinning
-you asked for from going missing.
+**`host-gateway` is left out with a warning, and `cpuset` is refused.** One
+`env.yaml` serves every platform, so an entry meant for docker and podman should
+not block a file that also has a `kubernetes` section. A pod has no static host
+address, and `hostAliases` takes an address only, so the entry is skipped and
+`validate` warns. A pod spec has no field that pins to cores, so a `cpuset`
+would be dropped silently; refusing it keeps the pinning you asked for from
+going missing.
 
 ## 5. Docker
 

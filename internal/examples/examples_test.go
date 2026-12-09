@@ -171,11 +171,13 @@ func TestEnvExtraKeysExampleValidWhenUncommented(t *testing.T) {
 
 // TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented keeps the
 // extra-hosts and docker/podman resources examples shipped in env.yaml honest:
-// uncommented, the only finding is the one the comments promise -- host-gateway
-// is refused while the file's kubernetes: section is present.
+// uncommented, the file has no error and one warning, the one the comments
+// promise -- host-gateway is left out while the file's kubernetes: section is
+// present.
 func TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented(t *testing.T) {
 	dir := t.TempDir()
 	req := shippedExamplesRequest(t, dir)
+	writeExampleStores(t, dir)
 	marker := regexp.MustCompile(`^(\s*)# ((?:  )*(?:extra-hosts:|- ip: |hostnames:|- (?:mq1(?:\.internal)?|host\.docker\.internal)\b|resources:|cpu: "1\.5"|cpuset: |memory: 1g))`)
 	lines := strings.Split(string(req.Env.Data), "\n")
 	uncommented := 0
@@ -191,9 +193,16 @@ func TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented(t *testing.T) {
 		t.Fatalf("env.yaml no longer carries the commented extra-hosts and resources examples, found %d lines", uncommented)
 	}
 	req.Env.Data = []byte(strings.Join(lines, "\n"))
-	errs, _ := gen.Validate(req, testResolver(dir))
-	if len(errs) != 1 || !strings.Contains(errs[0].Msg, "extra-hosts[1].ip") || !strings.Contains(errs[0].Msg, "Kubernetes needs an address") {
-		t.Fatalf("want only the kubernetes host-gateway refusal, got: %v", errs)
+	errs, warns := gen.Validate(req, testResolver(dir))
+	if len(errs) != 0 {
+		t.Fatalf("want no errors, got: %v", errs)
+	}
+	var warned bool
+	for _, w := range warns {
+		warned = warned || (strings.Contains(w.Msg, "extra-hosts[1].ip") && strings.Contains(w.Msg, "is left out of the kubernetes Deployment"))
+	}
+	if !warned {
+		t.Fatalf("want the kubernetes host-gateway warning, got: %v", warns)
 	}
 }
 
@@ -208,24 +217,7 @@ func TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented(t *testing.T) {
 func TestEnvCreatedStoreExamplesValidWhenUncommented(t *testing.T) {
 	dir := t.TempDir()
 	req := shippedExamplesRequest(t, dir)
-	if err := os.MkdirAll(filepath.Join(dir, "certs"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	ca := certfixture.CA(t, "Example Root")
-	client := certfixture.Issue(t, ca, "example-client")
-	for name, store := range map[string][]byte{
-		"solace-ca":     certfixture.TrustStorePKCS12(t, "example-pw", ca),
-		"solace-client": certfixture.KeyStorePKCS12(t, "example-pw", client, ca),
-		"mq-ca":         certfixture.TrustStorePKCS12(t, "example-pw", ca),
-		"mq-client":     certfixture.KeyStorePKCS12(t, "example-pw", client, ca),
-	} {
-		if err := os.WriteFile(filepath.Join(dir, "certs", name+".p12"), store, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, v := range []string{"SOLACE_TRUSTSTORE_PASSWORD", "SOLACE_KEYSTORE_PASSWORD", "MQ_TRUSTSTORE_PASSWORD", "MQ_KEYSTORE_PASSWORD"} {
-		t.Setenv(v, "example-pw")
-	}
+	writeExampleStores(t, dir)
 	lines := strings.Split(string(req.Env.Data), "\n")
 	start := -1
 	for i, l := range lines {
@@ -258,6 +250,31 @@ func TestEnvCreatedStoreExamplesValidWhenUncommented(t *testing.T) {
 // shippedExamplesRequest writes the embedded example set into dir and loads it
 // the way `generate config` does -- env.yaml, then the workflows its
 // workflows.dir and file_pattern select -- into a gen.Request.
+// writeExampleStores puts a real store where env.yaml's example tls.stores
+// name each one, and sets the -env passwords that open them. validate reads
+// every store a platform loads, as deploy does, and the examples ship none.
+func writeExampleStores(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, "certs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ca := certfixture.CA(t, "Example Root")
+	client := certfixture.Issue(t, ca, "example-client")
+	for name, store := range map[string][]byte{
+		"solace-ca":     certfixture.TrustStorePKCS12(t, "example-pw", ca),
+		"solace-client": certfixture.KeyStorePKCS12(t, "example-pw", client, ca),
+		"mq-ca":         certfixture.TrustStorePKCS12(t, "example-pw", ca),
+		"mq-client":     certfixture.KeyStorePKCS12(t, "example-pw", client, ca),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "certs", name+".p12"), store, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, v := range []string{"SOLACE_TRUSTSTORE_PASSWORD", "SOLACE_KEYSTORE_PASSWORD", "MQ_TRUSTSTORE_PASSWORD", "MQ_KEYSTORE_PASSWORD"} {
+		t.Setenv(v, "example-pw")
+	}
+}
+
 func shippedExamplesRequest(t *testing.T, dir string) gen.Request {
 	t.Helper()
 	if _, _, err := Write(dir, false); err != nil {

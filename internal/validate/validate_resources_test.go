@@ -204,17 +204,20 @@ func TestExtraHostsRejected(t *testing.T) {
 	}
 }
 
-// TestExtraHostsHostGatewayRefusedOnKubernetes pins that the value only docker
-// and podman resolve is an error where a pod spec takes an address alone, and
-// that the message says to give one.
-func TestExtraHostsHostGatewayRefusedOnKubernetes(t *testing.T) {
+// TestExtraHostsHostGatewayWarnsOnKubernetes pins that the value only docker
+// and podman resolve is a warning, one per entry, where a pod spec takes an
+// address alone, and that the message says to give one.
+func TestExtraHostsHostGatewayWarnsOnKubernetes(t *testing.T) {
 	hosts := []spec.ExtraHost{
 		{IP: "10.0.0.5", Hostnames: []string{"mq1"}},
 		{IP: spec.HostGateway, Hostnames: []string{"host.docker.internal"}},
 	}
-	errs, _ := Run(extraHostsCtx(PlatformKubernetes, hosts))
-	if len(errs) != 1 || !hasErr(errs, `extra-hosts[1].ip "host-gateway" is only resolved by docker and podman`) || !hasErr(errs, "Give the node's IP") {
-		t.Errorf("want one host-gateway refusal naming entry 1, got %v", errs)
+	errs, warns := Run(extraHostsCtx(PlatformKubernetes, hosts))
+	if len(errs) != 0 {
+		t.Errorf("host-gateway must not be an error on kubernetes, got %v", errs)
+	}
+	if len(warns) != 1 || !hasErr(warns, `extra-hosts[1].ip "host-gateway" is left out of the kubernetes Deployment`) || !hasErr(warns, "Give the node's IP") {
+		t.Errorf("want one host-gateway warning naming entry 1, got %v", warns)
 	}
 }
 

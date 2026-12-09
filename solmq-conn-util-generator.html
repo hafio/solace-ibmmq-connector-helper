@@ -262,7 +262,7 @@ details[open]>summary::before{content:"- "}
       <div class="f"><label>java-options.tool (JAVA_TOOL_OPTIONS)</label><textarea id="i-jto" rows="2" placeholder="-Xms512m -Xmx1g"></textarea><div class="h">Optional. Read by every JVM in the container; JVM options only. Line breaks become spaces. With MQ TLS, appended after the tool's own cipher-mapping flag.</div></div>
       <div class="f"><label>java-options.jdk (JDK_JAVA_OPTIONS)</label><textarea id="i-jjo" rows="2" placeholder="--add-opens=java.base/java.lang=ALL-UNNAMED"></textarea><div class="h">Optional. Read by the java launcher only, so it also takes launcher options such as --add-opens.</div></div>
     </div>
-    <div class="f"><label>extra-hosts</label><textarea id="i-xh" rows="3" placeholder="10.0.0.5 mq1.internal mq1&#10;host-gateway host.docker.internal"></textarea><div class="h">Optional. Static /etc/hosts entries on every platform, one line per address: the address, then its hostnames separated by spaces. host-gateway (the host itself) works on docker and podman only; Kubernetes needs an address.</div></div>
+    <div class="f"><label>extra-hosts</label><textarea id="i-xh" rows="3" placeholder="10.0.0.5 mq1.internal mq1&#10;host-gateway host.docker.internal"></textarea><div class="h">Optional. Static /etc/hosts entries on every platform, one line per address: the address, then its hostnames separated by spaces. host-gateway (the host itself) works on docker and podman; Kubernetes leaves it out.</div></div>
   </div>
 
   <!-- Kubernetes -->
@@ -2475,7 +2475,7 @@ function checkExtraHosts(add, warn, m){
   (m.extraHosts || []).forEach((h, i) => {
     const at = `extra-hosts[${i}]`;
     if(h.ip.indexOf('${') >= 0) checkExpansion(warn, ENV_FILE, at + '.ip', h.ip);
-    else if(h.ip === 'host-gateway'){ /* docker and podman resolve it; checkKubeExtraHosts refuses it for kubernetes */ }
+    else if(h.ip === 'host-gateway'){ /* docker and podman resolve it; checkKubeExtraHosts warns for kubernetes */ }
     else {
       const z = h.ip.indexOf('%');
       const zone = z >= 0 ? h.ip.slice(z + 1) : '';
@@ -2499,10 +2499,10 @@ function checkExtraHosts(add, warn, m){
   });
 }
 // checkKubeExtraHosts mirrors validate.checkKubeExtraHosts: host-gateway is
-// resolved by docker and podman only.
-function checkKubeExtraHosts(add, hosts){
+// left out of the kubernetes Deployment, with a warning.
+function checkKubeExtraHosts(warn, hosts){
   (hosts || []).forEach((h, i) => {
-    if(h.ip === 'host-gateway') add(ENV_FILE, `extra-hosts[${i}].ip ${goQuote(h.ip)} is only resolved by docker and podman: Kubernetes needs an address. Give the node's IP, or the address pods reach the host on, for this entry`);
+    if(h.ip === 'host-gateway') warn(ENV_FILE, `extra-hosts[${i}].ip ${goQuote(h.ip)} is left out of the kubernetes Deployment: Kubernetes has no host-gateway, so pods do not get this entry. Give the node's IP instead if pods need it`);
   });
 }
 // isDNSSubdomain mirrors validate.isDNSSubdomain: at most 253 characters in
@@ -2620,7 +2620,7 @@ function checkKube(add, warn, m){
   checkNodeSelector(add, warn, d.nodeSelector || []);
   checkQuantity(add, warn, 'kubernetes.deployment.resources.cpu', d.cpu);
   checkQuantity(add, warn, 'kubernetes.deployment.resources.memory', d.memory);
-  checkKubeExtraHosts(add, m.extraHosts);
+  checkKubeExtraHosts(warn, m.extraHosts);
   if(k.imagePull && !k.imagePull.create){
     if(!k.imagePull.name) add(ENV_FILE, 'kubernetes.secrets.image-pull.name is required');
     else if(!isDNS1123(k.imagePull.name)) add(ENV_FILE, `kubernetes.secrets.image-pull.name "${k.imagePull.name}" is not a valid DNS-1123 label`);

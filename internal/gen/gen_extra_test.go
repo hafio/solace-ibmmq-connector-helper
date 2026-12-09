@@ -1773,7 +1773,7 @@ target:
 // the top-level extra-hosts: list and the docker and podman resources: blocks,
 // with ${VAR} references expanded on the way. Written once, extra-hosts reaches
 // the compose file, the quadlet unit and the kubernetes manifest; host-gateway
-// stops the kubernetes generation before anything renders.
+// is left out of the kubernetes manifest with a warning.
 func TestGenerateExtraHostsAndResourcesReachEachPlatform(t *testing.T) {
 	const (
 		base   = "image:\n  name: img\n  tag: v1\nextra-hosts:\n  - ip: ${MQ_IP}\n    hostnames: [mq1.internal, mq1]\n"
@@ -1823,9 +1823,16 @@ func TestGenerateExtraHostsAndResourcesReachEachPlatform(t *testing.T) {
 		}
 	}
 
-	// host-gateway is docker and podman only: kubernetes refuses it, and renders nothing.
-	manifest, errs, _ := GenerateKubernetes(req(base+gate+kube), res, KubeOpts{})
-	if manifest != "" || len(errs) == 0 || !strings.Contains(errs[0].Msg, "Kubernetes needs an address") {
-		t.Errorf("kubernetes must refuse host-gateway before rendering, got errs=%v manifest=%q", errs, manifest)
+	// host-gateway is docker and podman only: kubernetes warns and leaves it out.
+	manifest, errs, warns := GenerateKubernetes(req(base+gate+kube), res, KubeOpts{})
+	if len(errs) != 0 || strings.Contains(manifest, "host.docker.internal") || !strings.Contains(manifest, "\"mq1.internal\"") {
+		t.Errorf("kubernetes must render without the host-gateway entry, got errs=%v manifest=%q", errs, manifest)
+	}
+	var warned bool
+	for _, w := range warns {
+		warned = warned || strings.Contains(w.Msg, "is left out of the kubernetes Deployment")
+	}
+	if !warned {
+		t.Errorf("kubernetes must warn that host-gateway is left out, got %v", warns)
 	}
 }

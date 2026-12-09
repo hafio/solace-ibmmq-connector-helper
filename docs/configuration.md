@@ -676,9 +676,9 @@ Rules:
 - `host-gateway` is the host itself. It works on docker and podman only.
 - `host-gateway` on podman needs podman 4.7 or newer. `deploy` and `validate` check the
   installed version.
-- `validate` refuses `host-gateway` when the `kubernetes` section is present,
-  so an `env.yaml` that also targets kubernetes cannot hold one. Give the
-  node's IP instead.
+- kubernetes leaves `host-gateway` entries out of the Deployment, and `validate`
+  warns once per entry when the `kubernetes` section is present. Give the node's
+  IP instead if pods need it.
 
 | Platform | Where each hostname goes |
 |---|---|

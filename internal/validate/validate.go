@@ -259,7 +259,7 @@ func checkWorkflowSides(add, warn func(string, string, ...any), env func(string)
 func checkTargets(add, warn func(string, string, ...any), ctx Context, resolved []spec.Workflow) {
 	if ctx.CheckKubernetes && ctx.Kube != nil {
 		checkKube(add, warn, ctx)
-		checkKubeExtraHosts(add, ctx.ExtraHosts)
+		checkKubeExtraHosts(warn, ctx.ExtraHosts)
 		checkRunAs(add, warn, PlatformKubernetes, ctx.Kube.RunAs)
 		// Credentials are referenced but the credentials Secret is not wired.
 		// Without the block there is no volume and no mount, so every ${...}
@@ -1227,13 +1227,13 @@ func checkExtraHosts(add func(string, string, ...any), ctx Context) {
 	}
 }
 
-// checkKubeExtraHosts refuses host-gateway on kubernetes. docker and podman
-// resolve it to the host, but a pod spec's hostAliases takes an address only,
-// and the tool cannot know which one reaches the host from the pod network.
-func checkKubeExtraHosts(add func(string, string, ...any), hosts []spec.ExtraHost) {
+// checkKubeExtraHosts warns that kubernetes leaves host-gateway out. docker and
+// podman resolve it to the host, but a pod spec's hostAliases takes an address
+// only, so the Deployment renderer skips the entry rather than the file failing.
+func checkKubeExtraHosts(warn func(string, string, ...any), hosts []spec.ExtraHost) {
 	for i, h := range hosts {
 		if h.IP == spec.HostGateway {
-			add(fileEnv, "extra-hosts[%d].ip %q is only resolved by docker and podman: Kubernetes needs an address. Give the node's IP, or the address pods reach the host on, for this entry", i, h.IP)
+			warn(fileEnv, "extra-hosts[%d].ip %q is left out of the kubernetes Deployment: Kubernetes has no host-gateway, so pods do not get this entry. Give the node's IP instead if pods need it", i, h.IP)
 		}
 	}
 }

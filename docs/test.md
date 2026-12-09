@@ -50,7 +50,7 @@ measure coverage with the `cov` task.
 - Tests are cross-referenced by file and test name only -- no line numbers (they rot as
   tests move).
 
-_Snapshot: 1032 test functions, 1501 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
+_Snapshot: 1034 test functions, 1503 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
 
 ## internal/scan
 
@@ -591,6 +591,8 @@ Tests: [deploy_test.go](../internal/deploy/deploy_test.go), [imagepull_test.go](
 | TestEnvBlockOmittedWhenEmpty | nothing to emit | env: is omitted entirely rather than rendered with nothing beneath it, since the timezone is one optional top-level key |
 | TestEnvBlockOmittedWhenEmpty | TZ only / MQTLS only | either entry alone opens the block, and no timezone means no TZ entry |
 | TestRenderDeploymentHostAliases | - | extra-hosts become the pod spec hostAliases: one item per entry with its names listed, IPv6 quoted, written after automountServiceAccountToken and before nodeSelector, and absent when unset |
+| TestRenderDeploymentHostAliasesSkipsHostGateway | - | a host-gateway entry is left out of hostAliases while an address entry beside it still renders |
+| TestRenderDeploymentHostAliasesOnlyHostGateway | - | a list of only host-gateway entries writes no hostAliases block |
 
 ## internal/dockergen
 
@@ -1087,7 +1089,7 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 | TestExtraHostsRejected | hostname newline injection | a newline in a name is refused, with the value quoted |
 | TestExtraHostsRejected | label too long / hostname too long | a 64-character label and a name over 253 characters are refused |
 | TestExtraHostsRejected | duplicate across entries / within an entry | a name listed twice is an error naming where it was first listed and saying to use one entry |
-| TestExtraHostsHostGatewayRefusedOnKubernetes | - | host-gateway on kubernetes is exactly one error naming the entry and saying to give the node IP; an address beside it passes |
+| TestExtraHostsHostGatewayWarnsOnKubernetes | - | host-gateway on kubernetes is no error and exactly one warning naming the entry, saying it is left out and to give the node IP; an address beside it adds nothing |
 | TestExtraHostsCheckedOnlyWhenAPlatformIsInPlay | - | a config-only run does not check extra-hosts; a platform run does |
 
 ## internal/examples
@@ -1107,7 +1109,7 @@ Tests: [examples_test.go](../internal/examples/examples_test.go)
 | TestEnvCreatedStoreExamplesValidWhenUncommented | - | uncommenting the store examples shipped in env.yaml (a certs list, a certs map, a key entry, a jks, a file beside a kubernetes Secret) still validates with no error (real PKCS12 stores sit where the selected stores are named, their passwords set, since validate reads and opens them as deploy does), each store read and reported only as not selected |
 | TestWorkflow0TransformExampleValidWhenUncommented | - | uncommenting the transform example shipped in workflow-0.yaml still generates, with no transform finding and the block rendered under workflow 0, so the example a new user copies cannot rot |
 | TestWorkflowExamplesMatchGoldenSpecs | workflow-0..3 | the four workflow files are byte-identical to testdata/golden/specs (go:embed cannot share one copy); env.yaml is excluded, it diverges on purpose |
-| TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented | - | uncommenting the extra-hosts and docker/podman resources examples shipped in env.yaml (sixteen lines) leaves one finding, the kubernetes refusal of the host-gateway entry the comments promise |
+| TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented | - | uncommenting the extra-hosts and docker/podman resources examples shipped in env.yaml (sixteen lines) leaves no error and one warning, that the kubernetes Deployment leaves out the host-gateway entry, as the comments promise |
 
 ## internal/gen
 
@@ -1251,7 +1253,7 @@ Tests: [gen_extra_test.go](../internal/gen/gen_extra_test.go), [gen_runas_test.g
 | TestConfigRendersTransformUnderItsWorkflow | - | the second workflow file's transform renders verbatim under solace.connector.workflows.1 and nowhere under 0, a ${...} inside an expression is left as written with no warning, and the transform-headers shape under transform, a transform under a side, and both sections in one file each fail the render |
 | TestTransformHeadersDeprecationIsLintOnly | - | Validate warns that transform-headers is deprecated while Config renders the same file with no such warning |
 | TestValidateReportsValidationOffOnEveryCommand | - | gen.Validate and gen.Config both report a connection's SSL_VALIDATE_CERTIFICATE: false; generate renders it beside an MQ binder validating with its own store, with no tool-written true and no collision warning |
-| TestGenerateExtraHostsAndResourcesReachEachPlatform | - | extra-hosts written once with ${VAR} references reaches the kubernetes hostAliases, the compose extra_hosts and the quadlet --add-host lines, docker and podman resources reach mem_limit/cpus/cpuset and the PodmanArgs= lines, and host-gateway stops the kubernetes generation before anything renders |
+| TestGenerateExtraHostsAndResourcesReachEachPlatform | - | extra-hosts written once with ${VAR} references reaches the kubernetes hostAliases, the compose extra_hosts and the quadlet --add-host lines, docker and podman resources reach mem_limit/cpus/cpuset and the PodmanArgs= lines, and the kubernetes generation warns that host-gateway is left out and renders the other entries |
 
 ## internal/libs
 

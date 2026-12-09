@@ -560,10 +560,18 @@ func renderDeployment(w *yw, in Input, inst Instance, ns, credRef string, hasSto
 	}
 	// Static /etc/hosts entries, in the shape the pod spec takes them. Validated
 	// before it gets here (an IP literal and DNS-1123 names), so the values need
-	// only the quoting a YAML scalar wants.
-	if len(inst.ExtraHosts) > 0 {
+	// only the quoting a YAML scalar wants. host-gateway is docker and podman
+	// only (validate warns), so it is skipped here, and a list holding nothing
+	// else writes no block.
+	var aliases []spec.ExtraHost
+	for _, h := range inst.ExtraHosts {
+		if h.IP != spec.HostGateway {
+			aliases = append(aliases, h)
+		}
+	}
+	if len(aliases) > 0 {
 		w.Line(6, "hostAliases:")
-		for _, h := range inst.ExtraHosts {
+		for _, h := range aliases {
 			w.Line(8, `- ip: "`+h.IP+`"`)
 			w.Line(10, "hostnames:")
 			for _, name := range h.Hostnames {

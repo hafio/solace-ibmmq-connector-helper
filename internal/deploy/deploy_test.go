@@ -1027,3 +1027,32 @@ func TestRenderDeploymentHostAliases(t *testing.T) {
 		t.Errorf("no extra hosts set, so no hostAliases may be written:\n%s", out)
 	}
 }
+
+// TestRenderDeploymentHostAliasesSkipsHostGateway pins that kubernetes has no
+// host-gateway: that entry is left out while the address entries still render.
+func TestRenderDeploymentHostAliasesSkipsHostGateway(t *testing.T) {
+	k := baseKube()
+	inst := one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})
+	inst.ExtraHosts = []spec.ExtraHost{
+		{IP: spec.HostGateway, Hostnames: []string{"host.docker.internal"}},
+		{IP: "10.0.0.5", Hostnames: []string{"mq1"}},
+	}
+	out := Render(Input{Kube: k, Defaults: &spec.Defaults{}, Instance: inst})
+	if want := "      hostAliases:\n        - ip: \"10.0.0.5\"\n          hostnames:\n            - \"mq1\"\n"; !strings.Contains(out, want) {
+		t.Errorf("the address entry must render, want:\n%s\ngot:\n%s", want, out)
+	}
+	if strings.Contains(out, "host-gateway") || strings.Contains(out, "host.docker.internal") {
+		t.Errorf("the host-gateway entry must be left out:\n%s", out)
+	}
+}
+
+// TestRenderDeploymentHostAliasesOnlyHostGateway pins that a list holding only
+// host-gateway entries writes no hostAliases block at all.
+func TestRenderDeploymentHostAliasesOnlyHostGateway(t *testing.T) {
+	k := baseKube()
+	inst := one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})
+	inst.ExtraHosts = []spec.ExtraHost{{IP: spec.HostGateway, Hostnames: []string{"host.docker.internal"}}}
+	if out := Render(Input{Kube: k, Defaults: &spec.Defaults{}, Instance: inst}); strings.Contains(out, "hostAliases") {
+		t.Errorf("only host-gateway entries, so no hostAliases may be written:\n%s", out)
+	}
+}
