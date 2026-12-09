@@ -353,3 +353,66 @@ func TestSyslogAbsentEmitsNoMountOrEnv(t *testing.T) {
 		}
 	}
 }
+
+// TestQuadletResources pins the PodmanArgs= lines of the limits: right after
+// the PublishPort= lines, in the order memory, cpus, cpuset, each only when
+// set, and none when unset.
+func TestQuadletResources(t *testing.T) {
+	in := minimalInput()
+	in.Podman.Resources = spec.Resources{CPU: "1.5", CPUSet: "0-1", Memory: "1g"}
+	unit := RenderQuadlet(in).Content
+	want := "PublishPort=8090:8090\n" +
+		"PodmanArgs=--memory=1g\n" +
+		"PodmanArgs=--cpus=1.5\n" +
+		"PodmanArgs=--cpuset-cpus=0-1\n"
+	if !strings.Contains(unit, want) {
+		t.Errorf("limits missing or misplaced, want:\n%s\ngot:\n%s", want, unit)
+	}
+
+	for _, c := range []struct {
+		r    spec.Resources
+		want string
+		gone []string
+	}{
+		{spec.Resources{Memory: "512m"}, "PodmanArgs=--memory=512m\n", []string{"--cpus", "--cpuset-cpus"}},
+		{spec.Resources{CPU: "2"}, "PodmanArgs=--cpus=2\n", []string{"--memory", "--cpuset-cpus"}},
+		{spec.Resources{CPUSet: "0,2-3"}, "PodmanArgs=--cpuset-cpus=0,2-3\n", []string{"--memory", "--cpus="}},
+	} {
+		in := minimalInput()
+		in.Podman.Resources = c.r
+		unit := RenderQuadlet(in).Content
+		if !strings.Contains(unit, c.want) {
+			t.Errorf("%+v: missing %q:\n%s", c.r, c.want, unit)
+		}
+		for _, g := range c.gone {
+			if strings.Contains(unit, g) {
+				t.Errorf("%+v: %q must be absent:\n%s", c.r, g, unit)
+			}
+		}
+	}
+
+	if plain := RenderQuadlet(minimalInput()).Content; strings.Contains(plain, "PodmanArgs=") {
+		t.Errorf("no limits and no extra hosts must write no PodmanArgs=:\n%s", plain)
+	}
+}
+
+// TestQuadletExtraHosts pins one --add-host line per hostname, after the
+// limits, with IPv4, IPv6 and host-gateway written as host:ip.
+func TestQuadletExtraHosts(t *testing.T) {
+	in := minimalInput()
+	in.Podman.Resources = spec.Resources{Memory: "1g"}
+	in.Instance.ExtraHosts = []spec.ExtraHost{
+		{IP: "10.0.0.5", Hostnames: []string{"mq1.internal", "mq1"}},
+		{IP: "::1", Hostnames: []string{"loop6"}},
+		{IP: spec.HostGateway, Hostnames: []string{"host.docker.internal"}},
+	}
+	unit := RenderQuadlet(in).Content
+	want := "PodmanArgs=--memory=1g\n" +
+		"PodmanArgs=--add-host=mq1.internal:10.0.0.5\n" +
+		"PodmanArgs=--add-host=mq1:10.0.0.5\n" +
+		"PodmanArgs=--add-host=loop6:::1\n" +
+		"PodmanArgs=--add-host=host.docker.internal:host-gateway\n"
+	if !strings.Contains(unit, want) {
+		t.Errorf("add-host lines missing or wrong, want:\n%s\ngot:\n%s", want, unit)
+	}
+}

@@ -600,6 +600,69 @@ func TestPodmanVersion(t *testing.T) {
 	}
 }
 
+// PodmanSupportsHostGateway holds the version to 4.7, where --add-host first
+// accepts host-gateway: a version below it, or one that does not parse, is not.
+func TestPodmanSupportsHostGateway(t *testing.T) {
+	for v, want := range map[string]bool{"5.8.2": true, "4.7.0": true, "4.9.4-rhel": true, "v4.7.1": true, "4.6.2": false, "4.5": false, "3.4.4": false, "": false, "out": false, "4": false} {
+		if got := PodmanSupportsHostGateway(v); got != want {
+			t.Errorf("PodmanSupportsHostGateway(%q) = %v, want %v", v, got, want)
+		}
+	}
+}
+
+// PodmanHost asks for the host section as JSON with fixed arguments, reads the
+// controllers and the CPU count from stdout alone, and ignores the rest of the
+// section.
+func TestPodmanHost(t *testing.T) {
+	r := &splitRunner{stdout: `{"arch":"amd64","cgroupControllers":["cpu","memory","pids"],"cpus":8,"hostname":"h"}` + "\n", stderr: "WARN[0000] a warning\n"}
+	h, err := PodmanHost(r, "podman", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (PodmanHostInfo{CgroupControllers: []string{"cpu", "memory", "pids"}, CPUs: 8}); !reflect.DeepEqual(h, want) {
+		t.Errorf("host = %+v, want %+v", h, want)
+	}
+	if want := []string{"podman", "info", "--format", "{{json .Host}}"}; !reflect.DeepEqual(r.calls[0].argv, want) {
+		t.Errorf("argv = %v, want %v", r.calls[0].argv, want)
+	}
+
+	// A cgroup v1 host reports an empty list, which decodes to none.
+	v1 := &splitRunner{stdout: `{"cgroupControllers":[],"cpus":2}`}
+	if h, err := PodmanHost(v1, "podman", nil); err != nil || len(h.CgroupControllers) != 0 || h.CPUs != 2 {
+		t.Errorf("cgroup v1 host = %+v, err = %v", h, err)
+	}
+
+	// A command with flags keeps them ahead of the fixed arguments.
+	f := &splitRunner{stdout: `{}`}
+	if _, err := PodmanHost(f, "podman --remote", nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"podman", "--remote", "info", "--format", "{{json .Host}}"}; !reflect.DeepEqual(f.calls[0].argv, want) {
+		t.Errorf("argv = %v, want %v", f.calls[0].argv, want)
+	}
+}
+
+// PodmanHost's failures name podman info and keep the cause: the runner's
+// error, and output that is not the JSON the tool reads. A command that fails
+// ParseCommand is refused before anything runs.
+func TestPodmanHostErrors(t *testing.T) {
+	failing := &splitRunner{stderr: "Error: cannot connect to the socket", err: fmt.Errorf("exit status 125")}
+	if _, err := PodmanHost(failing, "podman", nil); err == nil || !strings.Contains(err.Error(), "podman info: ") || !strings.Contains(err.Error(), "cannot connect to the socket") {
+		t.Errorf("runner failure: err = %v", err)
+	}
+	notJSON := &splitRunner{stdout: "host: amd64\n"}
+	if h, err := PodmanHost(notJSON, "podman", nil); err == nil || !strings.Contains(err.Error(), "podman info: its host section is not the JSON") || h.CPUs != 0 || h.CgroupControllers != nil {
+		t.Errorf("bad JSON: h = %+v, err = %v", h, err)
+	}
+	unsafe := &splitRunner{stdout: `{}`}
+	if _, err := PodmanHost(unsafe, "podman; rm -rf /", nil); err == nil {
+		t.Error("an unsafe command must be refused")
+	}
+	if len(unsafe.calls) != 0 {
+		t.Errorf("an unsafe command must not reach the runner, got %v", unsafe.calls)
+	}
+}
+
 func TestPodmanSecretCreateSkipsCreateWhenRmFails(t *testing.T) {
 	f := &fakeRunner{err: fmt.Errorf("boom")}
 	_, err := PodmanSecretCreate(f, "podman", "mq-conn-1-password", "s3cr3t", false, nil)

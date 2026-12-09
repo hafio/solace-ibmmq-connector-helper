@@ -6,10 +6,17 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Resources is the container's cpu/memory. requests and limits are emitted with
-// the same value (guaranteed QoS), so only one cpu/memory pair is specified.
+// Resources is the container's cpu/memory, on every platform. Kubernetes emits
+// requests and limits with the same value (guaranteed QoS), so only one
+// cpu/memory pair is specified; docker and podman set the limit alone. CPU is a
+// quota in the same sense everywhere, but each platform keeps its own grammar:
+// a Kubernetes quantity there, a plain number of CPUs on docker and podman, and
+// memory as <n>[b|k|m|g] on those two. CPUSet pins the container to specific
+// cores and is docker and podman only: Kubernetes has no such field, so
+// validate rejects it there.
 type Resources struct {
 	CPU    string `yaml:"cpu"`
+	CPUSet string `yaml:"cpuset"`
 	Memory string `yaml:"memory"`
 }
 

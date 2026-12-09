@@ -116,6 +116,15 @@ in [configuration.md](configuration.md), the verbs in
 - **Rootless podman needs the run-as ids inside your subuid/subgid ranges.**
   The default 1000 fits a standard 65536 range; a bigger id does not. Widen
   the range, pick a smaller id, deploy as root, or set `run-as: image`.
+- **Rootless podman: `podman.resources.<key> needs the <controller> cgroup
+  controller, which is not delegated to this user`.** systemd does not hand
+  `memory`, `cpu` or `cpuset` to a user by default. Create
+  `/etc/systemd/system/user@.service.d/delegate.conf` containing `[Service]` and
+  `Delegate=cpu cpuset io memory pids`, run `systemctl daemon-reload`, and log in
+  again; or remove `podman.resources.<key>`.
+- **Rootless podman: `this host reports none: it runs cgroup v1`.** Rootless
+  limits need cgroup v2. Switch the host to cgroup v2, or remove
+  `podman.resources.<key>`.
 - **OpenShift assigns its own ids.** Set `kubernetes.run-as: image`.
 - **The safe-charset gate covers more than `command:`.** `image`, `restart`,
   `timezone`, bind-mounted store files, `libs.dir`, referenced Secret names and

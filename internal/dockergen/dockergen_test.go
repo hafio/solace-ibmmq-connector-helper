@@ -674,3 +674,78 @@ func TestRenderCreatedStoresRunAsImageAndNone(t *testing.T) {
 		}
 	}
 }
+
+// TestRenderResources pins the limits' lines and place: right after the
+// posture block, before ports, each only when set, and cpus a bare number
+// where memory and cpuset are quoted strings.
+func TestRenderResources(t *testing.T) {
+	in := minimalDockerInput()
+	in.Docker.Resources = spec.Resources{CPU: "1.5", CPUSet: "0-1", Memory: "1g"}
+	out := Render(in)
+	want := "      - no-new-privileges=true\n" +
+		"    mem_limit: \"1g\"\n" +
+		"    cpus: 1.5\n" +
+		"    cpuset: \"0-1\"\n" +
+		"    ports:\n"
+	if !strings.Contains(out, want) {
+		t.Errorf("limits missing or misplaced, want:\n%s\ngot:\n%s", want, out)
+	}
+
+	// Each key alone: the others write nothing.
+	for _, c := range []struct {
+		r    spec.Resources
+		want string
+		gone []string
+	}{
+		{spec.Resources{Memory: "512m"}, "    mem_limit: \"512m\"\n", []string{"cpus:", "cpuset:"}},
+		{spec.Resources{CPU: "2"}, "    cpus: 2\n", []string{"mem_limit:", "cpuset:"}},
+		{spec.Resources{CPUSet: "0,2-3"}, "    cpuset: \"0,2-3\"\n", []string{"mem_limit:", "cpus:"}},
+	} {
+		in := minimalDockerInput()
+		in.Docker.Resources = c.r
+		out := Render(in)
+		if !strings.Contains(out, c.want) {
+			t.Errorf("%+v: missing %q:\n%s", c.r, c.want, out)
+		}
+		for _, g := range c.gone {
+			if strings.Contains(out, g) {
+				t.Errorf("%+v: %q must be absent:\n%s", c.r, g, out)
+			}
+		}
+	}
+
+	// Unset: no key at all.
+	plain := Render(minimalDockerInput())
+	for _, g := range []string{"mem_limit:", "cpus:", "cpuset:", "extra_hosts:"} {
+		if strings.Contains(plain, g) {
+			t.Errorf("%q must be absent when unset:\n%s", g, plain)
+		}
+	}
+}
+
+// TestRenderExtraHosts pins one host:ip item per hostname, after ports, with
+// IPv4, IPv6 and host-gateway written as the first-colon split reads them.
+func TestRenderExtraHosts(t *testing.T) {
+	in := minimalDockerInput()
+	in.Instance.ExtraHosts = []spec.ExtraHost{
+		{IP: "10.0.0.5", Hostnames: []string{"mq1.internal", "mq1"}},
+		{IP: "::1", Hostnames: []string{"loop6"}},
+		{IP: spec.HostGateway, Hostnames: []string{"host.docker.internal"}},
+	}
+	out := Render(in)
+	want := "    extra_hosts:\n" +
+		"      - \"mq1.internal:10.0.0.5\"\n" +
+		"      - \"mq1:10.0.0.5\"\n" +
+		"      - \"loop6:::1\"\n" +
+		"      - \"host.docker.internal:host-gateway\"\n"
+	if !strings.Contains(out, want) {
+		t.Errorf("extra_hosts missing or wrong, want:\n%s\ngot:\n%s", want, out)
+	}
+	if strings.Index(out, "    ports:\n") > strings.Index(out, "    extra_hosts:\n") {
+		t.Errorf("extra_hosts must follow ports:\n%s", out)
+	}
+	in.Instance.ExtraHosts = nil
+	if out := Render(in); strings.Contains(out, "extra_hosts") {
+		t.Errorf("no extra hosts set, so no key may be written:\n%s", out)
+	}
+}

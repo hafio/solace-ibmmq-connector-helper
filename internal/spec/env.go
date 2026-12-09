@@ -21,7 +21,24 @@ type Env struct {
 	// JavaOptions is the top-level java-options: block, nil when absent: extra
 	// JVM options every platform sets through the environment.
 	JavaOptions *JavaOptions
+
+	// ExtraHosts is the top-level extra-hosts: list: static host entries every
+	// platform adds to the container's /etc/hosts. Nil when absent.
+	ExtraHosts []ExtraHost
 }
+
+// ExtraHost is one extra-hosts: entry, in the shape of a Kubernetes
+// hostAliases item: one address and the names that resolve to it. IP is an IP
+// literal, or HostGateway on docker and podman, which resolve it to the host.
+type ExtraHost struct {
+	IP        string   `yaml:"ip"`
+	Hostnames []string `yaml:"hostnames"`
+}
+
+// HostGateway is the special extra-hosts ip that docker and podman resolve to
+// the host's address. Kubernetes has no such value, and validate rejects it
+// there.
+const HostGateway = "host-gateway"
 
 // Workflows drives which files in a folder are treated as workflows.
 type Workflows struct {
@@ -37,6 +54,7 @@ type rawEnv struct {
 	Image       *Image        `yaml:"image"`
 	Timezone    string        `yaml:"timezone"`
 	JavaOptions *JavaOptions  `yaml:"java-options"`
+	ExtraHosts  []ExtraHost   `yaml:"extra-hosts"`
 	Kubernetes  *Kubernetes   `yaml:"kubernetes"`
 	Docker      *Docker       `yaml:"docker"`
 	Podman      *Podman       `yaml:"podman"`
@@ -60,6 +78,7 @@ func ParseEnv(data []byte) (*Env, error) {
 		Image:       raw.Image,
 		Timezone:    raw.Timezone,
 		JavaOptions: raw.JavaOptions,
+		ExtraHosts:  raw.ExtraHosts,
 	}
 	e.Defaults.MisplacedTransforms = envTransforms(data)
 	// The effective management port drives the kubernetes service default, so an

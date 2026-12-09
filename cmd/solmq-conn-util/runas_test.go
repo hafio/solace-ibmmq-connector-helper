@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -320,5 +321,267 @@ func TestPodmanReader(t *testing.T) {
 	}
 	if got := podmanReader(plan, runner.QuadletScope{UserMode: true}); got != rootlessIDs(ra) {
 		t.Errorf("rootless: reader = %+v, want the subordinate ranges", got)
+	}
+}
+
+// hostInfoJSON is the host section of `podman info`, as liveRunner returns it.
+func hostInfoJSON(cpus int, controllers ...string) string {
+	quoted := make([]string, len(controllers))
+	for i, c := range controllers {
+		quoted[i] = strconv.Quote(c)
+	}
+	return fmt.Sprintf(`{"cgroupControllers":[%s],"cpus":%d}`, strings.Join(quoted, ","), cpus)
+}
+
+// liveRunner answers the three podman calls a deploy or validate makes about
+// the host -- the preflight `info`, `info --format {{json .Host}}` and
+// `version` -- and records every argv. Anything else succeeds with no output.
+type liveRunner struct {
+	calls      [][]string
+	host       string
+	hostErr    error
+	version    string
+	versionErr error
+}
+
+func (l *liveRunner) Run(c runner.Cmd) (string, error) {
+	l.calls = append(l.calls, c.Argv)
+	switch {
+	case slices.Contains(c.Argv, "--format") && slices.Contains(c.Argv, "info"):
+		return l.host, l.hostErr
+	case slices.Contains(c.Argv, "version"):
+		return l.version, l.versionErr
+	}
+	return "out", nil
+}
+
+// TestPodmanResourceProblems walks podman.resources against what podman
+// reports of the host. Rootless, each set key needs its controller delegated
+// and the error says how; an empty list is cgroup v1. Either way a quota or
+// core beyond the CPU count is an error, and rootful skips the controllers.
+func TestPodmanResourceProblems(t *testing.T) {
+	all := spec.Resources{CPU: "1.5", CPUSet: "0-3", Memory: "1g"}
+	for _, c := range []struct {
+		name     string
+		res      spec.Resources
+		host     runner.PodmanHostInfo
+		rootless bool
+		want     []string // one substring per expected error, in order
+	}{
+		{"every controller delegated", all, runner.PodmanHostInfo{CgroupControllers: []string{"cpu", "cpuset", "memory", "pids"}, CPUs: 4}, true, nil},
+		{"memory controller missing", all, runner.PodmanHostInfo{CgroupControllers: []string{"cpu", "cpuset", "pids"}, CPUs: 4}, true,
+			[]string{"podman.resources.memory needs the memory cgroup controller, which is not delegated to this user (delegated: cpu cpuset pids). Create /etc/systemd/system/user@.service.d/delegate.conf containing [Service] and Delegate=cpu cpuset io memory pids, run systemctl daemon-reload, and log in again; or remove podman.resources.memory"}},
+		{"cpu and cpuset missing", all, runner.PodmanHostInfo{CgroupControllers: []string{"memory", "pids"}, CPUs: 4}, true,
+			[]string{"podman.resources.cpu needs the cpu cgroup controller", "podman.resources.cpuset needs the cpuset cgroup controller"}},
+		{"unset keys need no controller", spec.Resources{Memory: "1g"}, runner.PodmanHostInfo{CgroupControllers: []string{"memory"}, CPUs: 4}, true, nil},
+		{"cgroup v1 names every key set", all, runner.PodmanHostInfo{CPUs: 4}, true,
+			[]string{"podman.resources.memory needs the memory cgroup controller, and this host reports none: it runs cgroup v1", "podman.resources.cpu needs the cpu cgroup controller, and this host reports none", "podman.resources.cpuset needs the cpuset cgroup controller, and this host reports none"}},
+		{"cgroup v1 asks for cgroup v2", spec.Resources{Memory: "1g"}, runner.PodmanHostInfo{CPUs: 4}, true,
+			[]string{"Rootless limits need cgroup v2: switch the host to cgroup v2, or remove podman.resources.memory"}},
+		{"rootful skips the controllers", all, runner.PodmanHostInfo{CPUs: 4}, false, nil},
+		{"cpu above the host", spec.Resources{CPU: "4.5"}, runner.PodmanHostInfo{CgroupControllers: []string{"cpu"}, CPUs: 4}, true,
+			[]string{`podman.resources.cpu "4.5" asks for more CPUs than this host has (4): lower it to at most 4`}},
+		{"cpu equal to the host", spec.Resources{CPU: "4"}, runner.PodmanHostInfo{CgroupControllers: []string{"cpu"}, CPUs: 4}, true, nil},
+		{"cpu above the host, rootful", spec.Resources{CPU: "8"}, runner.PodmanHostInfo{CPUs: 4}, false,
+			[]string{`podman.resources.cpu "8" asks for more CPUs than this host has (4)`}},
+		{"cpuset range past the host", spec.Resources{CPUSet: "0-4"}, runner.PodmanHostInfo{CgroupControllers: []string{"cpuset"}, CPUs: 4}, true,
+			[]string{`podman.resources.cpuset "0-4" names CPU 4, but this host has CPUs 0-3: use only those`}},
+		{"cpuset single core past the host", spec.Resources{CPUSet: "0,9"}, runner.PodmanHostInfo{CPUs: 4}, false,
+			[]string{`podman.resources.cpuset "0,9" names CPU 9, but this host has CPUs 0-3`}},
+		{"cpuset last core of the host", spec.Resources{CPUSet: "3"}, runner.PodmanHostInfo{CPUs: 4}, false, nil},
+		{"unknown cpu count skips the range checks", spec.Resources{CPU: "64", CPUSet: "63"}, runner.PodmanHostInfo{}, false, nil},
+	} {
+		errs := podmanResourceProblems(c.res, c.host, c.rootless)
+		if len(errs) != len(c.want) {
+			t.Errorf("%s: got %d errors, want %d: %v", c.name, len(errs), len(c.want), errs)
+			continue
+		}
+		for i, w := range c.want {
+			if !strings.Contains(errs[i].Error(), w) {
+				t.Errorf("%s: error %d = %q, want %q in it", c.name, i, errs[i], w)
+			}
+		}
+	}
+}
+
+// TestCpusetMax reads the highest core a cpuset list names, and -1 for
+// nothing it can read.
+func TestCpusetMax(t *testing.T) {
+	for in, want := range map[string]int{"0": 0, "0-3": 3, "5,1-2": 5, "0-1,7-9": 9, "": -1, "x": -1, "1-": -1, "1,,2": -1} {
+		if got := cpusetMax(in); got != want {
+			t.Errorf("cpusetMax(%q) = %d, want %d", in, got, want)
+		}
+	}
+}
+
+// TestPodmanLiveChecks pins when podman is asked about the host and what each
+// answer means: nothing is run unless env.yaml raises the question, one `info`
+// answers for every resource key, one `version` for every host-gateway entry,
+// and a probe that cannot run is a warning, never an error.
+func TestPodmanLiveChecks(t *testing.T) {
+	infoArgv := []string{"podman", "info", "--format", "{{json .Host}}"}
+	gateway := []spec.ExtraHost{
+		{IP: "10.0.0.5", Hostnames: []string{"mq1"}},
+		{IP: spec.HostGateway, Hostnames: []string{"host.docker.internal"}},
+		{IP: spec.HostGateway, Hostnames: []string{"host.containers.internal"}},
+	}
+	rootless := runner.QuadletScope{UserMode: true}
+
+	t.Run("nothing asked, nothing run", func(t *testing.T) {
+		l := &liveRunner{}
+		errs, warns := podmanLiveChecks(l, &spec.Podman{Command: "podman"}, []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"mq1"}}}, rootless, nil)
+		if len(errs)+len(warns) != 0 || len(l.calls) != 0 {
+			t.Errorf("errs=%v warns=%v calls=%v", errs, warns, l.calls)
+		}
+	})
+	t.Run("resources run one info", func(t *testing.T) {
+		l := &liveRunner{host: hostInfoJSON(4, "cpu", "memory")}
+		p := &spec.Podman{Command: "podman", Resources: spec.Resources{CPU: "1", CPUSet: "0", Memory: "1g"}}
+		errs, warns := podmanLiveChecks(l, p, nil, rootless, nil)
+		if len(warns) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "podman.resources.cpuset needs the cpuset cgroup controller") {
+			t.Errorf("errs=%v warns=%v", errs, warns)
+		}
+		if len(l.calls) != 1 || !slices.Equal(l.calls[0], infoArgv) {
+			t.Errorf("calls = %v, want one %v", l.calls, infoArgv)
+		}
+	})
+	t.Run("rootful skips the controllers", func(t *testing.T) {
+		l := &liveRunner{host: hostInfoJSON(4)}
+		p := &spec.Podman{Command: "podman", Resources: spec.Resources{Memory: "1g"}}
+		if errs, warns := podmanLiveChecks(l, p, nil, runner.QuadletScope{}, nil); len(errs)+len(warns) != 0 {
+			t.Errorf("errs=%v warns=%v", errs, warns)
+		}
+	})
+	t.Run("an unreadable host is a warning", func(t *testing.T) {
+		l := &liveRunner{hostErr: fmt.Errorf("exit status 125")}
+		p := &spec.Podman{Command: "podman", Resources: spec.Resources{Memory: "1g"}}
+		errs, warns := podmanLiveChecks(l, p, nil, rootless, nil)
+		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "podman.resources was not checked against this host: podman info: exit status 125") {
+			t.Errorf("errs=%v warns=%v", errs, warns)
+		}
+	})
+	t.Run("an unsafe command is a warning and runs nothing", func(t *testing.T) {
+		l := &liveRunner{}
+		p := &spec.Podman{Command: "podman; rm -rf /", Resources: spec.Resources{Memory: "1g"}}
+		errs, warns := podmanLiveChecks(l, p, nil, rootless, nil)
+		if len(errs) != 0 || len(warns) != 1 || len(l.calls) != 0 {
+			t.Errorf("errs=%v warns=%v calls=%v", errs, warns, l.calls)
+		}
+	})
+	t.Run("host-gateway below 4.7 is an error", func(t *testing.T) {
+		l := &liveRunner{version: "4.6.2"}
+		errs, warns := podmanLiveChecks(l, &spec.Podman{Command: "podman"}, gateway, rootless, nil)
+		if len(warns) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), `extra-hosts[1].ip "host-gateway" needs podman 4.7 or newer, and this host has 4.6.2`) || !strings.Contains(errs[0].Error(), "Upgrade podman, or give the host's IP address") {
+			t.Errorf("errs=%v warns=%v", errs, warns)
+		}
+		if len(l.calls) != 1 || !slices.Equal(l.calls[0], []string{"podman", "version", "--format", "{{.Client.Version}}"}) {
+			t.Errorf("one version call answers for every entry, got %v", l.calls)
+		}
+	})
+	t.Run("host-gateway from 4.7 passes", func(t *testing.T) {
+		l := &liveRunner{version: "4.7.0"}
+		if errs, warns := podmanLiveChecks(l, &spec.Podman{Command: "podman"}, gateway, rootless, nil); len(errs)+len(warns) != 0 {
+			t.Errorf("errs=%v warns=%v", errs, warns)
+		}
+	})
+	t.Run("an unreadable version is a warning", func(t *testing.T) {
+		l := &liveRunner{versionErr: fmt.Errorf("exit status 1")}
+		errs, warns := podmanLiveChecks(l, &spec.Podman{Command: "podman"}, gateway, rootless, nil)
+		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "host-gateway was not checked against this host's podman: podman version: exit status 1") {
+			t.Errorf("errs=%v warns=%v", errs, warns)
+		}
+	})
+}
+
+// podmanLiveEnv is a podman env.yaml carrying the given top-level and podman
+// keys, with its workflow written beside it; it returns the env path.
+func podmanLiveEnv(t *testing.T, top, podmanKeys string) string {
+	t.Helper()
+	dir := t.TempDir()
+	write(t, dir, "env.yaml", sharedEnv+top+podmanEnv()+podmanKeys)
+	write(t, dir, "10.yaml", validWF)
+	return filepath.Join(dir, "env.yaml")
+}
+
+// TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite pins that
+// deploy asks podman about the host before it creates anything: with the
+// controller missing, or podman too old for host-gateway, the exit is non-zero,
+// the error says why, the only calls are the preflight and the one probe, and
+// no unit is written.
+func TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite(t *testing.T) {
+	for _, c := range []struct {
+		name, top, keys string
+		l               *liveRunner
+		want            string
+		probe           []string
+	}{
+		{"memory controller missing", "", "  resources:\n    memory: 1g\n",
+			&liveRunner{host: hostInfoJSON(4, "cpu", "pids")},
+			"podman.resources.memory needs the memory cgroup controller", []string{"podman", "info", "--format", "{{json .Host}}"}},
+		{"host-gateway on an old podman", "extra-hosts:\n  - ip: host-gateway\n    hostnames: [host.docker.internal]\n", "",
+			&liveRunner{version: "4.6.2"},
+			"extra-hosts[0].ip \"host-gateway\" needs podman 4.7 or newer", []string{"podman", "version", "--format", "{{.Client.Version}}"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			quadletDir := podmanQuadletHome(t)
+			envPath := podmanLiveEnv(t, c.top, c.keys)
+			var code int
+			stderr := captureStderr(t, func() {
+				code = dispatch([]string{"deploy", "--platform", "podman", "-e", envPath}, c.l)
+			})
+			if code == 0 || !strings.Contains(stderr, c.want) {
+				t.Fatalf("exit = %d, want a refusal naming %q:\n%s", code, c.want, stderr)
+			}
+			if len(c.l.calls) != 2 || !slices.Equal(c.l.calls[0], []string{"podman", "info"}) || !slices.Equal(c.l.calls[1], c.probe) {
+				t.Errorf("only the preflight and the probe may run, got %v", c.l.calls)
+			}
+			if ents, err := os.ReadDir(quadletDir); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			} else if len(ents) != 0 {
+				t.Errorf("no unit may be written on a refused deploy, got %d files", len(ents))
+			}
+		})
+	}
+}
+
+// TestValidateReportsPodmanHostProblems pins that validate reports the same
+// errors deploy refuses on, in one run, and that a clean host passes.
+func TestValidateReportsPodmanHostProblems(t *testing.T) {
+	podmanQuadletHome(t)
+	envPath := podmanLiveEnv(t, "extra-hosts:\n  - ip: host-gateway\n    hostnames: [host.docker.internal]\n",
+		"  resources:\n    memory: 1g\n    cpuset: \"0-9\"\n")
+	l := &liveRunner{host: hostInfoJSON(4, "cpu", "pids"), version: "4.6.2"}
+	var code int
+	stderr := captureStderr(t, func() { code = dispatch([]string{"validate", "-e", envPath}, l) })
+	if code != 1 {
+		t.Errorf("exit = %d, want 1", code)
+	}
+	for _, want := range []string{
+		"podman.resources.memory needs the memory cgroup controller",
+		"podman.resources.cpuset needs the cpuset cgroup controller",
+		`podman.resources.cpuset "0-9" names CPU 9, but this host has CPUs 0-3`,
+		`extra-hosts[0].ip "host-gateway" needs podman 4.7 or newer, and this host has 4.6.2`,
+	} {
+		if !strings.Contains(stderr, "error: env.yaml: "+want) {
+			t.Errorf("validate does not report %q:\n%s", want, stderr)
+		}
+	}
+
+	ok := &liveRunner{host: hostInfoJSON(16, "cpu", "cpuset", "memory", "pids"), version: "5.8.2"}
+	stderr = captureStderr(t, func() { code = dispatch([]string{"validate", "-e", envPath}, ok) })
+	if code != 0 {
+		t.Errorf("a capable host: exit = %d, want 0:\n%s", code, stderr)
+	}
+}
+
+// TestValidatePodmanHostProbesAreOptional pins that validate on a spec that
+// raises no host question runs nothing, however many podman sections it has.
+func TestValidatePodmanHostProbesAreOptional(t *testing.T) {
+	podmanQuadletHome(t)
+	l := &liveRunner{}
+	var code int
+	stderr := captureStderr(t, func() { code = dispatch([]string{"validate", "-e", podmanLiveEnv(t, "", "")}, l) })
+	if code != 0 || len(l.calls) != 0 {
+		t.Errorf("exit = %d, calls = %v:\n%s", code, l.calls, stderr)
 	}
 }

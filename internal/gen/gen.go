@@ -134,6 +134,7 @@ func Validate(r Request, res Resolver) (errs, warns []Issue) {
 		Image:           e.Image,
 		Timezone:        e.Timezone,
 		JavaOptions:     e.JavaOptions,
+		ExtraHosts:      e.ExtraHosts,
 		Kube:            e.Kubernetes,
 		Docker:          e.Docker,
 		Podman:          e.Podman,
@@ -222,6 +223,7 @@ func GenerateKubernetes(r Request, res Resolver, opts KubeOpts, extraAllowed ...
 		Image:           e.Image,
 		Timezone:        e.Timezone,
 		JavaOptions:     e.JavaOptions,
+		ExtraHosts:      e.ExtraHosts,
 		Kube:            k,
 		CheckKubernetes: true,
 		Teardown:        opts.Teardown,
@@ -288,6 +290,7 @@ func GenerateKubernetes(r Request, res Resolver, opts KubeOpts, extraAllowed ...
 		StatusScript: statusscript.Render(deploy.ManagementPort(in), spec.StatusUserName),
 		Model:        b.model,
 		JavaOptions:  e.JavaOptions,
+		ExtraHosts:   e.ExtraHosts,
 		RunAs:        runAs,
 	}
 	if !opts.Teardown {
@@ -382,7 +385,7 @@ func GenerateDocker(r Request, res Resolver, extraAllowed ...string) (plan Docke
 		pissues = append(pissues, Issue{File: fileEnv, Msg: "docker target requires a 'docker:' section in env.yaml"})
 	}
 	verrs, w := validate.Run(validate.Context{
-		Workflows: wfs, Defaults: &e.Defaults, Image: e.Image, Timezone: e.Timezone, JavaOptions: e.JavaOptions, Docker: d, CheckDocker: true, Env: res.Env,
+		Workflows: wfs, Defaults: &e.Defaults, Image: e.Image, Timezone: e.Timezone, JavaOptions: e.JavaOptions, ExtraHosts: e.ExtraHosts, Docker: d, CheckDocker: true, Env: res.Env,
 		AllowCommands: extraAllowed,
 	})
 	errs = append(pissues, verrs...)
@@ -426,6 +429,7 @@ func GenerateDocker(r Request, res Resolver, extraAllowed ...string) (plan Docke
 			StatusScript: statusscript.Render(e.Defaults.EffectiveManagementPort(), spec.StatusUserName),
 			LeaderMode:   e.Defaults.LeaderElection.EffectiveMode(),
 			JavaOptions:  e.JavaOptions,
+			ExtraHosts:   e.ExtraHosts,
 			RunAs:        runAs,
 		},
 	}
@@ -666,7 +670,7 @@ func GeneratePodman(r Request, res Resolver, extraAllowed ...string) (plan Podma
 		pissues = append(pissues, Issue{File: fileEnv, Msg: "podman target requires a 'podman:' section in env.yaml"})
 	}
 	verrs, w := validate.Run(validate.Context{
-		Workflows: wfs, Defaults: &e.Defaults, Image: e.Image, Timezone: e.Timezone, JavaOptions: e.JavaOptions, Podman: p, CheckPodman: true, Env: res.Env,
+		Workflows: wfs, Defaults: &e.Defaults, Image: e.Image, Timezone: e.Timezone, JavaOptions: e.JavaOptions, ExtraHosts: e.ExtraHosts, Podman: p, CheckPodman: true, Env: res.Env,
 		AllowCommands: extraAllowed,
 	})
 	errs = append(pissues, verrs...)
@@ -736,6 +740,7 @@ func GeneratePodman(r Request, res Resolver, extraAllowed ...string) (plan Podma
 			LogbackSecret:      logbackSecret,
 			LeaderMode:         e.Defaults.LeaderElection.EffectiveMode(),
 			JavaOptions:        e.JavaOptions,
+			ExtraHosts:         e.ExtraHosts,
 			RunAs:              runAs,
 		},
 	}

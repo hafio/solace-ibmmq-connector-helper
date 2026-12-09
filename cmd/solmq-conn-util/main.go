@@ -136,7 +136,7 @@ var verbHandlers = map[string]func(args []string, r runner.Runner) int{
 	"logs":          func(args []string, r runner.Runner) int { return runLogs(args, r) },
 	"cli":           func(args []string, r runner.Runner) int { return runShell(args, r) },
 	"version":       func(args []string, r runner.Runner) int { return actVersion() },
-	"validate":      func(args []string, r runner.Runner) int { return runValidate(args) },
+	"validate":      func(args []string, r runner.Runner) int { return runValidate(args, r) },
 	"examples":      func(args []string, r runner.Runner) int { return runExamples(args) },
 	"download":      func(args []string, r runner.Runner) int { return runDownload(args) },
 	"auto-complete": func(args []string, r runner.Runner) int { return runAutoComplete(args) },
@@ -710,6 +710,16 @@ func actPodman(o actionOpts, r runner.Runner) int {
 	for _, w := range podmanHostChecks(plan, sc) {
 		fmt.Fprintln(os.Stderr, "warning:", w)
 	}
+	// Before anything is created: a limit this host cannot honour, or an
+	// extra-hosts address this podman rejects, would otherwise fail only when
+	// the unit starts, after its secrets are already in podman's store.
+	lerrs, lwarns := podmanLiveChecks(r, e.Podman, e.ExtraHosts, sc, extraAllowed)
+	for _, w := range lwarns {
+		fmt.Fprintln(os.Stderr, "warning:", w)
+	}
+	if len(lerrs) > 0 {
+		return failAll(lerrs)
+	}
 	return podmanDeploy(sc, plan, e.Podman, res, r, extraAllowed)
 }
 
@@ -993,7 +1003,7 @@ func actVersion() int {
 
 // ---- validate / examples -----------------------------------------------------
 
-func runValidate(args []string) int {
+func runValidate(args []string, r runner.Runner) int {
 	fs := verbFlagSet("validate")
 	env := envFlag(fs)
 	if _, err := collectFlagsAndDirs(fs, args); err != nil {
@@ -1005,7 +1015,7 @@ func runValidate(args []string) int {
 	}
 	res := resolver(envDir)
 	errs, warns := gen.Validate(req, res)
-	herrs, hwarns := hostChecks(req, e, res)
+	herrs, hwarns := hostChecks(req, e, res, r)
 	errs, warns = append(errs, herrs...), append(warns, hwarns...)
 	printWarnings(warns)
 	if len(errs) > 0 {
@@ -1024,7 +1034,7 @@ func runValidate(args []string) int {
 // has: dockerHostChecks and podmanHostChecks. Each needs its platform's plan,
 // so it runs only once the spec generates for that platform; until then
 // gen.Validate's own errors are the ones to fix.
-func hostChecks(req gen.Request, e *spec.Env, res gen.Resolver) (errs, warns []gen.Issue) {
+func hostChecks(req gen.Request, e *spec.Env, res gen.Resolver, r runner.Runner) (errs, warns []gen.Issue) {
 	issue := func(msg string) gen.Issue { return gen.Issue{File: defaultEnvFile, Msg: msg} }
 	if e.Docker != nil {
 		if plan, perrs, _ := gen.GenerateDocker(req, res); len(perrs) == 0 {
@@ -1041,6 +1051,13 @@ func hostChecks(req gen.Request, e *spec.Env, res gen.Resolver) (errs, warns []g
 		sc, serr := runner.ResolveQuadletScope()
 		if plan, perrs, _ := gen.GeneratePodman(req, res); serr == nil && len(perrs) == 0 {
 			for _, w := range podmanHostChecks(plan, sc) {
+				warns = append(warns, issue(w))
+			}
+			lerrs, lwarns := podmanLiveChecks(r, e.Podman, e.ExtraHosts, sc, nil)
+			for _, err := range lerrs {
+				errs = append(errs, issue(err.Error()))
+			}
+			for _, w := range lwarns {
 				warns = append(warns, issue(w))
 			}
 		}

@@ -47,6 +47,8 @@ type Instance struct {
 	// JavaOptions is the top-level java-options: block, nil when absent. It is
 	// merged with the MQTLS flag by spec.JavaEnv, as on every platform.
 	JavaOptions *spec.JavaOptions
+	// ExtraHosts is the top-level extra-hosts: list, nil when absent.
+	ExtraHosts []spec.ExtraHost
 	// RunAs is the identity the container runs as, from podman.run-as. Its
 	// zero value is root, so the caller always sets it.
 	RunAs spec.RunAsID
@@ -183,6 +185,26 @@ func RenderQuadlet(in Input) Unit {
 	w.Line(0, "DropCapability=all")
 	for _, port := range p.Ports {
 		w.Line(0, "PublishPort="+port.String())
+	}
+	// Resource limits and extra hosts go through PodmanArgs=, not the native
+	// Memory= and AddHost= keys: Memory= needs podman 5.5 and the tool's floor
+	// is 4.5, while PodmanArgs= dates from 4.4. Each value is validated before
+	// it gets here. --add-host splits host:ip at the first colon, so a bare IPv6
+	// address survives.
+	res := p.Resources
+	if res.Memory != "" {
+		w.Line(0, "PodmanArgs=--memory="+res.Memory)
+	}
+	if res.CPU != "" {
+		w.Line(0, "PodmanArgs=--cpus="+res.CPU)
+	}
+	if res.CPUSet != "" {
+		w.Line(0, "PodmanArgs=--cpuset-cpus="+res.CPUSet)
+	}
+	for _, h := range inst.ExtraHosts {
+		for _, name := range h.Hostnames {
+			w.Line(0, "PodmanArgs=--add-host="+name+":"+h.IP)
+		}
 	}
 	if inst.Timezone != "" {
 		w.Line(0, "Environment=TZ="+inst.Timezone)

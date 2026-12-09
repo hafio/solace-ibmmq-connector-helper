@@ -682,7 +682,19 @@ func PodmanVersion(r Runner, command string, extraAllowed []string) (string, err
 // PodmanSupportsReplace reports whether a podman version is 4.7 or newer,
 // where `secret create --replace` exists. A version that does not parse is
 // not, so the caller keeps to remove-then-create.
-func PodmanSupportsReplace(version string) bool {
+func PodmanSupportsReplace(version string) bool { return podmanAtLeast(version, 4, 7) }
+
+// PodmanSupportsHostGateway reports whether a podman version is 4.7 or newer,
+// where --add-host accepts the special value host-gateway in place of an IP
+// address. Podman's RELEASE_NOTES.md lists it under 4.7.0 ("The --add-host
+// option now accepts the special string host-gateway instead of an IP
+// Address"), read on 2026-12-09. The tool's floor is 4.5, so an older podman
+// can be deployed to and has to be told. A version that does not parse is not.
+func PodmanSupportsHostGateway(version string) bool { return podmanAtLeast(version, 4, 7) }
+
+// podmanAtLeast reports whether a podman version string (5.8.2, v4.7.1,
+// 4.9.4-rhel) is at least major.minor. One that does not parse is not.
+func podmanAtLeast(version string, wantMajor, wantMinor int) bool {
 	num := func(s string) (int, bool) {
 		end := 0
 		for end < len(s) && s[end] >= '0' && s[end] <= '9' {
@@ -697,7 +709,36 @@ func PodmanSupportsReplace(version string) bool {
 	}
 	major, ok1 := num(parts[0])
 	minor, ok2 := num(parts[1])
-	return ok1 && ok2 && (major > 4 || major == 4 && minor >= 7)
+	return ok1 && ok2 && (major > wantMajor || major == wantMajor && minor >= wantMinor)
+}
+
+// PodmanHostInfo is the part of `podman info` a resource limit depends on.
+type PodmanHostInfo struct {
+	// CgroupControllers are the cgroup v2 controllers available to the user
+	// podman runs as; empty on a cgroup v1 host.
+	CgroupControllers []string `json:"cgroupControllers"`
+	// CPUs is how many CPUs podman sees.
+	CPUs int `json:"cpus"`
+}
+
+// PodmanHost reads the host section of `podman info`, as `podman info
+// --format {{json .Host}}` prints it, from stdout alone. Every argument but
+// the command is fixed, so nothing from env.yaml reaches the argv beyond the
+// command ParseCommand has already vetted.
+func PodmanHost(r Runner, command string, extraAllowed []string) (PodmanHostInfo, error) {
+	var h PodmanHostInfo
+	argv, err := ParseCommand(validate.PlatformPodman, command, extraAllowed)
+	if err != nil {
+		return h, err
+	}
+	out, err := runParsed(r, Cmd{Argv: append(argv, "info", "--format", "{{json .Host}}")})
+	if err != nil {
+		return h, fmt.Errorf("podman info: %w\n%s", err, out)
+	}
+	if err := json.Unmarshal([]byte(out), &h); err != nil {
+		return PodmanHostInfo{}, fmt.Errorf("podman info: its host section is not the JSON this tool reads: %w", err)
+	}
+	return h, nil
 }
 
 // PodmanSecretCreate stores one credential in podman's secret store, replacing

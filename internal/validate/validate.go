@@ -5,10 +5,13 @@ package validate
 
 import (
 	"fmt"
+	"math"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -80,6 +83,11 @@ type Context struct {
 	// the JVM options every platform sets, so like Image it is checked only
 	// when a platform is in play.
 	JavaOptions *spec.JavaOptions
+
+	// ExtraHosts is the top-level extra-hosts: list, nil when absent. Like
+	// JavaOptions it applies on every platform, so it is checked only when one
+	// is in play.
+	ExtraHosts []spec.ExtraHost
 
 	// Target gates: enable the deploy-grade checks for the selected target
 	// (secret/store wiring, image required, command safe). `validate` sets all
@@ -184,6 +192,7 @@ func Run(ctx Context) (errs, warns []Issue) {
 	// The image every platform deploys, and then the per-target deploy-grade checks.
 	checkImage(add, warn, ctx)
 	checkJavaOptions(add, ctx)
+	checkExtraHosts(add, ctx)
 	// Unconditional: syslog is a top-level key now, so a docker-only run or a
 	// bare `generate config` has to validate it too. Under kubernetes only, it
 	// would go unchecked everywhere else it now applies.
@@ -250,6 +259,7 @@ func checkWorkflowSides(add, warn func(string, string, ...any), env func(string)
 func checkTargets(add, warn func(string, string, ...any), ctx Context, resolved []spec.Workflow) {
 	if ctx.CheckKubernetes && ctx.Kube != nil {
 		checkKube(add, warn, ctx)
+		checkKubeExtraHosts(add, ctx.ExtraHosts)
 		checkRunAs(add, warn, PlatformKubernetes, ctx.Kube.RunAs)
 		// Credentials are referenced but the credentials Secret is not wired.
 		// Without the block there is no volume and no mount, so every ${...}
@@ -913,6 +923,12 @@ func checkKube(add, warn func(string, string, ...any), ctx Context) {
 	// add keys the spec never declared.
 	checkQuantity(add, "kubernetes.deployment.resources.cpu", dep.Resources.CPU)
 	checkQuantity(add, "kubernetes.deployment.resources.memory", dep.Resources.Memory)
+	// The one key Resources shares with docker and podman that a pod spec has no
+	// field for: refused rather than ignored, so the pinning the operator asked
+	// for cannot silently go missing.
+	if dep.Resources.CPUSet != "" {
+		add(fileEnv, "kubernetes.deployment.resources.cpuset %q is not supported: Kubernetes has no field that pins a pod to specific cores. Remove kubernetes.deployment.resources.cpuset (docker.resources.cpuset and podman.resources.cpuset do pin)", dep.Resources.CPUSet)
+	}
 	checkNodeSelector(add, dep.NodeSelector)
 	checkTolerations(add, dep.Tolerations)
 	checkSpreadAndAffinity(add, dep.Spread, &dep.Affinity)
@@ -1081,6 +1097,159 @@ func checkQuantity(add func(string, string, ...any), field, v string) {
 	if v != "" && !quantityRE.MatchString(v) {
 		add(fileEnv, "%s %q is not a Kubernetes quantity: a number with an optional unit, such as 500m, 1, 0.5, 512Mi or 1Gi", field, v)
 	}
+}
+
+var (
+	// containerCPURE is a docker/podman cpu quota: a plain number of CPUs. Both
+	// engines take a decimal, so the Kubernetes millicpu spelling (500m) is out.
+	containerCPURE = regexp.MustCompile(`^[0-9]{1,6}(\.[0-9]{1,6})?$`)
+	// containerMemoryRE is docker's and podman's memory size: a count of bytes
+	// with an optional b, k, m or g in either case. A Kubernetes quantity (1Gi)
+	// is not one: the engines read the 'i' as a malformed unit.
+	containerMemoryRE = regexp.MustCompile(`^([0-9]{1,18})([bkmgBKMG]?)$`)
+	// cpusetItemRE is one cpuset element, a core number or a low-high range.
+	cpusetItemRE = regexp.MustCompile(`^([0-9]{1,6})(-([0-9]{1,6}))?$`)
+)
+
+// minContainerMemory is the least memory docker and podman accept for a
+// container, 6 MiB; below it the engine refuses to create the container.
+const minContainerMemory = 6 << 20
+
+// checkContainerResources holds a docker or podman section's resources to the
+// grammar the engine reads. Each value lands as-is in a compose line or a
+// PodmanArgs= directive, so a newline would add content the spec never
+// declared, and one the engine rejects would fail the deploy at the very end.
+// Empty means unset. Kubernetes has its own quantity grammar (checkQuantity).
+func checkContainerResources(add func(string, string, ...any), section string, r spec.Resources) {
+	if r.CPU != "" && noLeftoverVar(add, section+".resources.cpu", r.CPU) {
+		if !containerCPURE.MatchString(r.CPU) {
+			add(fileEnv, "%s.resources.cpu %q is not a number of CPUs: write a plain number such as 1 or 1.5 (docker and podman take a quota, not a Kubernetes quantity such as 500m)", section, r.CPU)
+		} else if f, _ := strconv.ParseFloat(r.CPU, 64); f == 0 {
+			add(fileEnv, "%s.resources.cpu %q is zero: write a number above 0, or remove the key", section, r.CPU)
+		}
+	}
+	if r.CPUSet != "" && noLeftoverVar(add, section+".resources.cpuset", r.CPUSet) && !validCPUSet(r.CPUSet) {
+		add(fileEnv, "%s.resources.cpuset %q is not a CPU list: write core numbers and ranges separated by commas, such as 0-3,5, with each range running low to high", section, r.CPUSet)
+	}
+	if r.Memory != "" && noLeftoverVar(add, section+".resources.memory", r.Memory) {
+		m := containerMemoryRE.FindStringSubmatch(r.Memory)
+		if m == nil {
+			add(fileEnv, "%s.resources.memory %q is not a container memory size: write a number with an optional unit b, k, m or g, such as 512m or 1g (docker and podman take no Kubernetes quantity such as 1Gi)", section, r.Memory)
+			return
+		}
+		n, _ := strconv.ParseInt(m[1], 10, 64)
+		mult := int64(1)
+		switch strings.ToLower(m[2]) {
+		case "k":
+			mult = 1 << 10
+		case "m":
+			mult = 1 << 20
+		case "g":
+			mult = 1 << 30
+		}
+		// A count too large to multiply is far above the floor, so it passes.
+		if n <= math.MaxInt64/mult && n*mult < minContainerMemory {
+			add(fileEnv, "%s.resources.memory %q is below 6m, the least docker and podman accept for a container: write at least 6m, or remove the key", section, r.Memory)
+		}
+	}
+}
+
+// noLeftoverVar reports whether v is free of a "${" reference, adding the
+// error when it is not. ${VAR} and ${VAR:default} are expanded before
+// validation, so one still here is an unset variable with no default.
+func noLeftoverVar(add func(string, string, ...any), field, v string) bool {
+	if strings.Contains(v, "${") {
+		add(fileEnv, "%s %q still holds a ${...} reference: it is an unset variable with no default. Set the variable, give it a :default, or write the value", field, v)
+		return false
+	}
+	return true
+}
+
+// validCPUSet reports whether s is a cpuset list: comma-separated core numbers
+// and low-high ranges, at most six digits each. The same rule go-deploy-utility
+// applies, restated here because this module does not import it.
+func validCPUSet(s string) bool {
+	for _, item := range strings.Split(s, ",") {
+		m := cpusetItemRE.FindStringSubmatch(item)
+		if m == nil {
+			return false
+		}
+		if m[3] != "" {
+			lo, _ := strconv.Atoi(m[1])
+			hi, _ := strconv.Atoi(m[3])
+			if lo > hi {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// checkExtraHosts gates the top-level extra-hosts: list. It applies on every
+// platform, so like java-options it runs only when one is in play. Each address
+// and name is written into a compose item, a PodmanArgs= line or a pod spec, so
+// both are held to their grammar: an address must parse, with no zone because a
+// container cannot resolve the host's interface, and a name must be a DNS-1123
+// subdomain. A name listed twice is refused, since it resolves to one address.
+func checkExtraHosts(add func(string, string, ...any), ctx Context) {
+	if !ctx.CheckKubernetes && !ctx.CheckDocker && !ctx.CheckPodman {
+		return
+	}
+	seen := map[string]string{}
+	for i, h := range ctx.ExtraHosts {
+		at := fmt.Sprintf("extra-hosts[%d]", i)
+		switch {
+		case h.IP == "":
+			add(fileEnv, "%s.ip is required: write an IPv4 or IPv6 address such as 10.0.0.5, or host-gateway on docker and podman", at)
+		case h.IP == spec.HostGateway:
+		default:
+			if a, err := netip.ParseAddr(h.IP); err != nil {
+				add(fileEnv, "%s.ip %q is not an IP address: write an IPv4 or IPv6 address such as 10.0.0.5, or host-gateway on docker and podman", at, h.IP)
+			} else if a.Zone() != "" {
+				add(fileEnv, "%s.ip %q carries a zone: remove the %%%s suffix, since a container cannot resolve the host's interface names", at, h.IP, a.Zone())
+			}
+		}
+		if len(h.Hostnames) == 0 {
+			add(fileEnv, "%s.hostnames is required: list at least one name for %q", at, h.IP)
+		}
+		for j, name := range h.Hostnames {
+			field := fmt.Sprintf("%s.hostnames[%d]", at, j)
+			if !isDNSSubdomain(name) {
+				add(fileEnv, "%s %q is not a valid DNS-1123 hostname: use lowercase letters, digits and '-' in dot-separated labels of at most 63 characters, 253 in all", field, name)
+				continue
+			}
+			if prev, ok := seen[name]; ok {
+				add(fileEnv, "%s %q is already listed in %s: a name resolves to one address, so list it under one entry", field, name, prev)
+				continue
+			}
+			seen[name] = field
+		}
+	}
+}
+
+// checkKubeExtraHosts refuses host-gateway on kubernetes. docker and podman
+// resolve it to the host, but a pod spec's hostAliases takes an address only,
+// and the tool cannot know which one reaches the host from the pod network.
+func checkKubeExtraHosts(add func(string, string, ...any), hosts []spec.ExtraHost) {
+	for i, h := range hosts {
+		if h.IP == spec.HostGateway {
+			add(fileEnv, "extra-hosts[%d].ip %q is only resolved by docker and podman: Kubernetes needs an address. Give the node's IP, or the address pods reach the host on, for this entry", i, h.IP)
+		}
+	}
+}
+
+// isDNSSubdomain reports whether s is a DNS-1123 subdomain: lowercase
+// dot-separated labels of at most 63 characters, 253 in all.
+func isDNSSubdomain(s string) bool {
+	if len(s) > 253 || !dnsSubdomainRE.MatchString(s) {
+		return false
+	}
+	for _, label := range strings.Split(s, ".") {
+		if len(label) > 63 {
+			return false
+		}
+	}
+	return true
 }
 
 // safeLibsURL accepts only http(s) URLs that cannot escape the single-quoted
@@ -1731,6 +1900,8 @@ type containerTarget struct {
 	Secrets  *spec.Secrets     // removed from the schema; non-nil is rejected
 	Stores   *spec.StoresMount // removed from the schema; non-nil is rejected
 	Libs     *spec.LibsMount
+	// Resources is the section's cpu, cpuset and memory limits.
+	Resources spec.Resources
 }
 
 // secretsMountPath is where credentials are mounted on every platform, named
@@ -1814,6 +1985,7 @@ func checkContainerTarget(add func(string, string, ...any), ctx Context, t conta
 		add(fileEnv, "%s.timezone is no longer configured here: the container timezone moved to the top-level timezone: key so one declaration serves every platform. Remove %s.timezone", section, section)
 	}
 	checkPorts(add, section, t.Ports)
+	checkContainerResources(add, section, t.Resources)
 	checkContainerStores(add, section, t.Platform, ctx.Defaults.TLS)
 	if t.Libs != nil {
 		// dir is the only key libs takes. The container side is fixed at
@@ -1870,17 +2042,18 @@ func checkContainerStores(add func(string, string, ...any), section, platform st
 func checkDocker(add func(string, string, ...any), ctx Context) {
 	d := ctx.Docker
 	checkContainerTarget(add, ctx, containerTarget{
-		Section:  "docker",
-		Platform: PlatformDocker,
-		Name:     d.Name,
-		Command:  d.Command,
-		Image:    d.Image,
-		Restart:  d.Restart,
-		Timezone: d.Timezone,
-		Ports:    d.Ports,
-		Secrets:  d.Secrets,
-		Stores:   d.Stores,
-		Libs:     d.Libs,
+		Section:   "docker",
+		Platform:  PlatformDocker,
+		Name:      d.Name,
+		Command:   d.Command,
+		Image:     d.Image,
+		Restart:   d.Restart,
+		Timezone:  d.Timezone,
+		Ports:     d.Ports,
+		Secrets:   d.Secrets,
+		Stores:    d.Stores,
+		Libs:      d.Libs,
+		Resources: d.Resources,
 	})
 	if !isDNS1123(d.ProjectName) {
 		add(fileEnv, "docker.project-name %q is not a valid DNS-1123 label", d.ProjectName)
@@ -1891,17 +2064,18 @@ func checkDocker(add func(string, string, ...any), ctx Context) {
 func checkPodman(add, warn func(string, string, ...any), ctx Context) {
 	p := ctx.Podman
 	checkContainerTarget(add, ctx, containerTarget{
-		Section:  "podman",
-		Platform: PlatformPodman,
-		Name:     p.Name,
-		Command:  p.Command,
-		Image:    p.Image,
-		Restart:  p.Restart,
-		Timezone: p.Timezone,
-		Ports:    p.Ports,
-		Secrets:  p.Secrets,
-		Stores:   p.Stores,
-		Libs:     p.Libs,
+		Section:   "podman",
+		Platform:  PlatformPodman,
+		Name:      p.Name,
+		Command:   p.Command,
+		Image:     p.Image,
+		Restart:   p.Restart,
+		Timezone:  p.Timezone,
+		Ports:     p.Ports,
+		Secrets:   p.Secrets,
+		Stores:    p.Stores,
+		Libs:      p.Libs,
+		Resources: p.Resources,
 	})
 	// The mode used to choose between a `podman run` script and a quadlet unit,
 	// but only for generate -- deploy and remove always installed the unit. The

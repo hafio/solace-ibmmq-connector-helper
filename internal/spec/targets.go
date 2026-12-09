@@ -214,6 +214,9 @@ type Docker struct {
 	// RunAs is the uid[:gid] the container runs as (ParseRunAs), or "image" to
 	// keep the image's own user. Defaulted to DefaultRunAs.
 	RunAs string `yaml:"run-as"`
+	// Resources is the container's cpu quota, cpuset and memory limit; every
+	// key is omitted from the compose file when unset.
+	Resources Resources `yaml:"resources"`
 }
 
 // Quadlet was the podman quadlet: block. The whole block is removed, both keys.
@@ -260,6 +263,9 @@ type Podman struct {
 	// keep the image's own user. Defaulted to DefaultRunAs; deployed rootless,
 	// the ids map into the invoking user's subuid/subgid range.
 	RunAs string `yaml:"run-as"`
+	// Resources is the container's cpu quota, cpuset and memory limit; each set
+	// key becomes a PodmanArgs= line in the unit.
+	Resources Resources `yaml:"resources"`
 }
 
 // applyDockerDefaults fills command/name/project-name/restart/run-as.

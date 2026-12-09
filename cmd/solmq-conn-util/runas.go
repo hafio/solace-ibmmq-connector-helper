@@ -8,6 +8,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -158,6 +159,99 @@ func podmanReader(plan gen.PodmanPlan, sc runner.QuadletScope) hostReader {
 // directory: everything else reaches the container from podman's secret store.
 func podmanHostChecks(plan gen.PodmanPlan, sc runner.QuadletScope) []string {
 	return unreadableMounts(podmanReader(plan, sc), validate.PlatformPodman, mountChecks(validate.PlatformPodman, plan.Mounts))
+}
+
+// podmanLiveChecks is what a podman deploy asks of podman itself before it
+// writes anything, and validate asks too: whether this host can honour
+// podman.resources, and whether the podman release takes a host-gateway
+// extra-hosts address. Each question is put only when env.yaml raises it, so
+// an unremarkable spec makes no extra call.
+//
+// A probe that cannot run is a warning, not an error: validate may be run on a
+// machine that is not the deploy host, and deploy has already confirmed podman
+// answers (preflight), so a failure here means the answer could not be read,
+// not that the spec is wrong. docker has no counterpart: docker.command may
+// name a remote --context or podman's docker shim, so the host this tool can
+// probe need not be the host the container lands on.
+func podmanLiveChecks(r runner.Runner, p *spec.Podman, hosts []spec.ExtraHost, sc runner.QuadletScope, extraAllowed []string) (errs []error, warns []string) {
+	if res := p.Resources; res.Memory != "" || res.CPU != "" || res.CPUSet != "" {
+		info, err := runner.PodmanHost(r, p.Command, extraAllowed)
+		if err != nil {
+			warns = append(warns, fmt.Sprintf("podman.resources was not checked against this host: %v", err))
+		} else {
+			errs = append(errs, podmanResourceProblems(res, info, sc.UserMode)...)
+		}
+	}
+	// One probe answers for every entry, so only the first host-gateway is named.
+	if i := slices.IndexFunc(hosts, func(h spec.ExtraHost) bool { return h.IP == spec.HostGateway }); i >= 0 {
+		version, err := runner.PodmanVersion(r, p.Command, extraAllowed)
+		switch {
+		case err != nil:
+			warns = append(warns, fmt.Sprintf("extra-hosts host-gateway was not checked against this host's podman: %v", err))
+		case !runner.PodmanSupportsHostGateway(version):
+			errs = append(errs, fmt.Errorf("extra-hosts[%d].ip %q needs podman 4.7 or newer, and this host has %s: --add-host does not accept it before 4.7. Upgrade podman, or give the host's IP address", i, spec.HostGateway, version))
+		}
+	}
+	return errs, warns
+}
+
+// rootlessController is the cgroup v2 controller each podman.resources key
+// needs delegated to the user a rootless podman runs as.
+var rootlessController = []struct{ key, controller string }{
+	{"memory", "memory"},
+	{"cpu", "cpu"},
+	{"cpuset", "cpuset"},
+}
+
+// podmanResourceProblems checks podman.resources against what podman reports
+// of this host. Rootless, each key needs its cgroup controller delegated to the
+// user, which systemd does not do for memory-class controllers by default;
+// either way a quota or core number beyond the CPUs podman sees can never be
+// met. The values were checked for grammar before this runs, so one that does
+// not parse is skipped rather than reported twice.
+func podmanResourceProblems(res spec.Resources, host runner.PodmanHostInfo, rootless bool) (errs []error) {
+	set := map[string]string{"memory": res.Memory, "cpu": res.CPU, "cpuset": res.CPUSet}
+	if rootless {
+		for _, rc := range rootlessController {
+			if set[rc.key] == "" || slices.Contains(host.CgroupControllers, rc.controller) {
+				continue
+			}
+			if len(host.CgroupControllers) == 0 {
+				errs = append(errs, fmt.Errorf("podman.resources.%s needs the %s cgroup controller, and this host reports none: it runs cgroup v1, which cannot hand controllers to a rootless user. Rootless limits need cgroup v2: switch the host to cgroup v2, or remove podman.resources.%s", rc.key, rc.controller, rc.key))
+				continue
+			}
+			errs = append(errs, fmt.Errorf("podman.resources.%s needs the %s cgroup controller, which is not delegated to this user (delegated: %s). Create /etc/systemd/system/user@.service.d/delegate.conf containing [Service] and Delegate=cpu cpuset io memory pids, run systemctl daemon-reload, and log in again; or remove podman.resources.%s", rc.key, rc.controller, strings.Join(host.CgroupControllers, " "), rc.key))
+		}
+	}
+	if host.CPUs <= 0 {
+		return errs
+	}
+	if cpu, err := strconv.ParseFloat(res.CPU, 64); err == nil && cpu > float64(host.CPUs) {
+		errs = append(errs, fmt.Errorf("podman.resources.cpu %q asks for more CPUs than this host has (%d): lower it to at most %d, or remove the key", res.CPU, host.CPUs, host.CPUs))
+	}
+	if top := cpusetMax(res.CPUSet); top >= host.CPUs {
+		errs = append(errs, fmt.Errorf("podman.resources.cpuset %q names CPU %d, but this host has CPUs 0-%d: use only those, or remove the key", res.CPUSet, top, host.CPUs-1))
+	}
+	return errs
+}
+
+// cpusetMax is the highest CPU number a cpuset list names, or -1 when the list
+// is empty or does not parse.
+func cpusetMax(set string) int {
+	top := -1
+	for _, item := range strings.Split(set, ",") {
+		lo, hi, isRange := strings.Cut(item, "-")
+		last := lo
+		if isRange {
+			last = hi
+		}
+		n, err := strconv.Atoi(last)
+		if err != nil {
+			return -1
+		}
+		top = max(top, n)
+	}
+	return top
 }
 
 // unreadable is unreadableMounts without the platform gate. A path that

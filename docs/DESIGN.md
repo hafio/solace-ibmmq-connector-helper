@@ -213,6 +213,12 @@ would still start, since the configtree import is optional, and fail later
 against whatever it could not authenticate to. `remove` only warns: a teardown
 needs no credential.
 
+**`host-gateway` and `cpuset` are refused.** `hostAliases` takes an address
+only, and the tool cannot know which address reaches the host from the pod
+network, so `validate` asks for the node's IP. A pod spec has no field that pins
+to cores, so a `cpuset` would be dropped silently; refusing it keeps the pinning
+you asked for from going missing.
+
 ## 5. Docker
 
 **The compose file is handed to compose on stdin.** It inlines
@@ -254,6 +260,22 @@ project after the directory, which would make `status`'s grouping an accident of
 where `env.yaml` lives. Compose resolves `-p`, then `COMPOSE_PROJECT_NAME`, then
 the file, so an exported variable silently wins. `container_name` is host-unique
 regardless of project, so two stacks need different `name` values too.
+
+**`resources` uses the engine's grammar, not Kubernetes'.** Docker reads a
+memory size as `<n>[b|k|m|g]` and takes the `i` of `1Gi` as a malformed unit,
+so `memory` is checked against that grammar and `1Gi` is refused with the fix.
+`cpu` is a quota in the same sense as on Kubernetes, but a plain number, since
+neither engine reads `500m`. `cpuset` is a separate key because a quota limits
+CPU time and does not choose cores; pinning needs both.
+
+**`extra-hosts` is written as `host:ip`.** Compose, docker and podman all split
+at the first colon, so a bare IPv6 address survives. The `host=ip` separator
+needs Compose 2.24.1, above the Compose 2.23.1 floor.
+
+**Docker has no host probe for `resources`.** `docker.command` can name a remote
+`--context` or podman's docker shim, so the host this tool can inspect need not
+be the host the container lands on. An answer from the wrong machine is worse
+than none, so the engine reports an unmet limit when it creates the container.
 
 **`name` and `project-name` are DNS-1123 labels**, stricter than compose's own
 rule, which also allows an underscore and a trailing hyphen. One grammar for
@@ -298,6 +320,26 @@ container when it creates it, so only a new container sees the configuration
 this deploy loaded. A stopped or failed unit is started. On podman 4.7 and newer
 secrets are loaded with `--replace`, so a failed load leaves the previous secret
 intact.
+
+**`resources` and `extra-hosts` use `PodmanArgs=`, not native keys.** The
+quadlet `Memory=` key needs podman 5.5, and `AddHost=` is newer than the podman
+4.5 floor. `PodmanArgs=` dates from 4.4, so one spelling works on every
+supported release. Each argument gets its own line, in the order memory, cpus,
+cpuset, add-host, after `PublishPort=`. `memory` and `cpuset` follow the docker
+grammar and the `host:ip` separator, for the reasons in
+[section 5](#5-docker).
+
+**Podman checks the host for `resources`.** A rootless user gets only the cgroup
+v2 controllers systemd delegates, and `memory`, `cpu` and `cpuset` are not among
+the defaults, so the container would fail to start with a message that does not
+name the cause. `deploy` and `validate` read the delegated controllers and the
+CPU count from `podman info` and refuse a limit the host cannot honour. A probe
+that cannot run is a warning, since `validate` may run on another machine.
+
+**`host-gateway` needs podman 4.7.** Podman's `--add-host` accepts the
+`host-gateway` address from 4.7.0 (podman `RELEASE_NOTES.md`, read 2026-12-09).
+Before that it fails as an invalid IP, so `deploy` and `validate` compare the
+installed version when an entry uses it.
 
 **`HealthOnFailure=` is left unset.** The check reports a verdict and never
 restarts, kills or stops anything.

@@ -262,6 +262,7 @@ details[open]>summary::before{content:"- "}
       <div class="f"><label>java-options.tool (JAVA_TOOL_OPTIONS)</label><textarea id="i-jto" rows="2" placeholder="-Xms512m -Xmx1g"></textarea><div class="h">Optional. Read by every JVM in the container; JVM options only. Line breaks become spaces. With MQ TLS, appended after the tool's own cipher-mapping flag.</div></div>
       <div class="f"><label>java-options.jdk (JDK_JAVA_OPTIONS)</label><textarea id="i-jjo" rows="2" placeholder="--add-opens=java.base/java.lang=ALL-UNNAMED"></textarea><div class="h">Optional. Read by the java launcher only, so it also takes launcher options such as --add-opens.</div></div>
     </div>
+    <div class="f"><label>extra-hosts</label><textarea id="i-xh" rows="3" placeholder="10.0.0.5 mq1.internal mq1&#10;host-gateway host.docker.internal"></textarea><div class="h">Optional. Static /etc/hosts entries on every platform, one line per address: the address, then its hostnames separated by spaces. host-gateway (the host itself) works on docker and podman only; Kubernetes needs an address.</div></div>
   </div>
 
   <!-- Kubernetes -->
@@ -349,6 +350,12 @@ details[open]>summary::before{content:"- "}
         <div class="f"><label>Restart Policy</label><input id="i-dk-restart" value="unless-stopped"><div class="h">Compose's words: no, always, on-failure, on-failure:&lt;retries&gt;, unless-stopped.</div></div>
       </div>
       <div class="f"><label>Run As</label><input id="i-dk-runas" placeholder="1000:0"><div class="h">uid[:gid] the connector runs as. Empty means the non-root default 1000:0; a bare uid runs with gid 0. "image" keeps the image's own user, which is root. The TLS store files and libs jars it mounts must be readable by that uid or group.</div></div>
+      <div class="sub-h">Resources</div>
+      <div class="fr">
+        <div class="f"><label>CPU</label><input id="i-dk-cpu" placeholder="1.5"><div class="h">A quota: a plain number of CPUs, not a Kubernetes quantity such as 500m.</div></div>
+        <div class="f"><label>CPU Set</label><input id="i-dk-cpuset" placeholder="0-1"><div class="h">Pins the container to these cores, such as 0-3,5.</div></div>
+        <div class="f"><label>Memory</label><input id="i-dk-mem" placeholder="1g"><div class="h">A number with an optional unit b, k, m or g; at least 6m. The JVM sees this limit.</div></div>
+      </div>
       <div class="sub-h">Published Ports</div>
       <div id="dk-ports"></div>
       <button type="button" class="add" onclick="addPort('dk-ports');gen()">+ Add port</button>
@@ -374,6 +381,12 @@ details[open]>summary::before{content:"- "}
         <div class="f"><label>Restart Policy</label><input id="i-pd-restart" value="always"><div class="h">systemd's Restart= words, not compose's: no, always, on-success, on-failure, on-abnormal, on-abort, on-watchdog. always already spares a unit you stopped.</div></div>
       </div>
       <div class="f"><label>Run As</label><input id="i-pd-runas" placeholder="1000:0"><div class="h">uid[:gid] the connector runs as. Empty means the non-root default 1000:0; a bare uid runs with gid 0. "image" keeps the image's own user, which is root. Deployed rootless, the ids map into your subuid and subgid ranges (65536 ids by default).</div></div>
+      <div class="sub-h">Resources</div>
+      <div class="fr">
+        <div class="f"><label>CPU</label><input id="i-pd-cpu" placeholder="1.5"><div class="h">A quota: a plain number of CPUs, not a Kubernetes quantity such as 500m.</div></div>
+        <div class="f"><label>CPU Set</label><input id="i-pd-cpuset" placeholder="0-1"><div class="h">Pins the container to these cores, such as 0-3,5.</div></div>
+        <div class="f"><label>Memory</label><input id="i-pd-mem" placeholder="1g"><div class="h">A number with an optional unit b, k, m or g; at least 6m. The JVM sees this limit.</div></div>
+      </div>
       <div class="sub-h">Published Ports</div>
       <div id="pd-ports"></div>
       <button type="button" class="add" onclick="addPort('pd-ports');gen()">+ Add port</button>
@@ -1286,6 +1299,7 @@ function readModel(){
   // Normalized exactly as spec.NormalizeJavaOptions does, so the preview shows
   // the one line every platform will actually get.
   m.javaOptions = { tool: normJavaOptions(V('i-jto')), jdk: normJavaOptions(V('i-jjo')) };
+  m.extraHosts = readExtraHosts(V('i-xh'));
 
   m.kube = C('i-k8s-on') ? {
     command: V('i-k8s-cmd') || 'kubectl',
@@ -1313,6 +1327,12 @@ function readModel(){
   return m;
 }
 
+// readExtraHosts reads the extra-hosts box: one line per entry, the address
+// first and its hostnames after, split on whitespace like an /etc/hosts line.
+function readExtraHosts(text){
+  return text.split('\n').map(l => l.trim().split(/\s+/).filter(Boolean)).filter(w => w.length)
+    .map(w => ({ ip: w[0], hostnames: w.slice(1) }));
+}
 function readLibs(){
   switch(V('i-k8s-libs')){
     case 'pvc-existing': return { kind: 'pvc-existing', existing: V('i-k8s-libs-existing') };
@@ -1337,7 +1357,8 @@ function readCtr(p, section){
     ports: Array.from(document.querySelectorAll('#' + p + '-ports .p-val')).map(i => i.value.trim()).filter(Boolean),
     cred: readCred(p),
     libsDir: C('i-' + p + '-libs-on') ? V('i-' + p + '-libs-dir') : '',
-    runAs: V('i-' + p + '-runas')
+    runAs: V('i-' + p + '-runas'),
+    cpu: V('i-' + p + '-cpu'), cpuset: V('i-' + p + '-cpuset'), memory: V('i-' + p + '-mem')
   };
 }
 
@@ -1456,6 +1477,11 @@ function emitEnv(m){
        + kv('tool', jo.tool, '  ') + kv('jdk', jo.jdk, '  ');
   }
 
+  if((m.extraHosts || []).length){
+    y += '\n# ---- extra hosts (one declaration, every platform) ----\nextra-hosts:\n';
+    m.extraHosts.forEach(h => { y += `  - ip: ${yq(h.ip)}\n` + klist('hostnames', h.hostnames, '    '); });
+  }
+
   if(m.kube) y += '\n' + emitKube(m.kube);
   if(m.docker) y += '\n' + emitCtr(m.docker);
   if(m.podman) y += '\n' + emitCtr(m.podman);
@@ -1523,6 +1549,7 @@ function emitCtr(c){
   // run-as is written only when set: unset is the CLI's non-root default.
   y += kv('run-as', c.runAs, '  ');
   y += klist('ports', c.ports, '  ');
+  if(c.cpu || c.cpuset || c.memory) y += '  resources:\n' + kv('cpu', c.cpu, '    ') + kv('cpuset', c.cpuset, '    ') + kv('memory', c.memory, '    ');
   // No secrets: block at all -- credentials are derived from the connection's
   // own client-username/-password (or user/password) fields and mounted at
   // SECRETS_MOUNT by the deploy step. No stores: block either: every store a
@@ -2421,6 +2448,7 @@ function checkImageBlock(add, warn, m){
   if(m.timezone && !safeToken(m.timezone)) add(ENV_FILE, `timezone "${m.timezone}" contains an unsafe character (no spaces, quotes, backslash, control chars, or shell metacharacters)`);
   checkExpansion(warn, ENV_FILE, 'timezone', m.timezone);
   checkJavaOptions(add, warn, m);
+  checkExtraHosts(add, warn, m);
 }
 
 // checkJavaOptions mirrors validate.checkJavaOptions: the JVM options every
@@ -2436,6 +2464,83 @@ function checkJavaOptions(add, warn, m){
       if(p) add(ENV_FILE, `${key} (${envVar}) ${p}`);
       checkExpansion(warn, ENV_FILE, key, val);
     });
+}
+// checkExtraHosts mirrors validate.checkExtraHosts: the top-level extra-hosts
+// list, checked only once a platform is in play. An address must parse with no
+// zone and a name must be a DNS-1123 subdomain, listed once. A ${...} is left
+// to the CLI, which expands it before checking.
+function checkExtraHosts(add, warn, m){
+  if(!m.kube && !m.docker && !m.podman) return;
+  const seen = {};
+  (m.extraHosts || []).forEach((h, i) => {
+    const at = `extra-hosts[${i}]`;
+    if(h.ip.indexOf('${') >= 0) checkExpansion(warn, ENV_FILE, at + '.ip', h.ip);
+    else if(h.ip === 'host-gateway'){ /* docker and podman resolve it; checkKubeExtraHosts refuses it for kubernetes */ }
+    else {
+      const z = h.ip.indexOf('%');
+      const zone = z >= 0 ? h.ip.slice(z + 1) : '';
+      if(!isIPAddr(h.ip)) add(ENV_FILE, `${at}.ip ${goQuote(h.ip)} is not an IP address: write an IPv4 or IPv6 address such as 10.0.0.5, or host-gateway on docker and podman`);
+      else if(zone) add(ENV_FILE, `${at}.ip ${goQuote(h.ip)} carries a zone: remove the %${zone} suffix, since a container cannot resolve the host's interface names`);
+    }
+    if(!h.hostnames.length) add(ENV_FILE, `${at}.hostnames is required: list at least one name for ${goQuote(h.ip)}`);
+    h.hostnames.forEach((name, j) => {
+      const field = `${at}.hostnames[${j}]`;
+      if(name.indexOf('${') >= 0){ checkExpansion(warn, ENV_FILE, field, name); return; }
+      if(!isDNSSubdomain(name)){
+        add(ENV_FILE, `${field} ${goQuote(name)} is not a valid DNS-1123 hostname: use lowercase letters, digits and '-' in dot-separated labels of at most 63 characters, 253 in all`);
+        return;
+      }
+      if(seen[name]){
+        add(ENV_FILE, `${field} ${goQuote(name)} is already listed in ${seen[name]}: a name resolves to one address, so list it under one entry`);
+        return;
+      }
+      seen[name] = field;
+    });
+  });
+}
+// checkKubeExtraHosts mirrors validate.checkKubeExtraHosts: host-gateway is
+// resolved by docker and podman only.
+function checkKubeExtraHosts(add, hosts){
+  (hosts || []).forEach((h, i) => {
+    if(h.ip === 'host-gateway') add(ENV_FILE, `extra-hosts[${i}].ip ${goQuote(h.ip)} is only resolved by docker and podman: Kubernetes needs an address. Give the node's IP, or the address pods reach the host on, for this entry`);
+  });
+}
+// isDNSSubdomain mirrors validate.isDNSSubdomain: at most 253 characters in
+// all, labels of at most 63.
+function isDNSSubdomain(s){
+  return s.length <= 253 && DNS_SUBDOMAIN_RE.test(s) && s.split('.').every(l => l.length <= 63);
+}
+// isIPAddr mirrors netip.ParseAddr acceptance: dotted-quad IPv4 without leading
+// zeros, or IPv6 (with an embedded IPv4 tail and an optional %zone, which IPv4
+// may not carry).
+function isIPv4(s){
+  const p = s.split('.');
+  return p.length === 4 && p.every(o => /^(0|[1-9][0-9]{0,2})$/.test(o) && Number(o) <= 255);
+}
+function isIPAddr(s){
+  if(isIPv4(s)) return true;
+  const z = s.indexOf('%');
+  if(z >= 0){
+    if(z === s.length - 1) return false;
+    s = s.slice(0, z);
+  }
+  if(!s || /[^0-9a-fA-F:.]/.test(s) || s.indexOf(':') < 0) return false;
+  const parts = s.split('::');
+  if(parts.length > 2) return false;
+  const groups = x => x === '' ? [] : x.split(':');
+  const side = groups(parts[0]).concat(parts.length === 2 ? groups(parts[1]) : []);
+  let n = 0;
+  for(let i = 0; i < side.length; i++){
+    const g = side[i];
+    if(i === side.length - 1 && g.indexOf('.') >= 0){
+      if(!isIPv4(g)) return false;
+      n += 2;
+    } else {
+      if(!/^[0-9a-fA-F]{1,4}$/.test(g)) return false;
+      n += 1;
+    }
+  }
+  return parts.length === 2 ? n <= 7 : n === 8;
 }
 // normJavaOptions mirrors spec.NormalizeJavaOptions: every run of whitespace,
 // line breaks included, becomes one space.
@@ -2515,6 +2620,7 @@ function checkKube(add, warn, m){
   checkNodeSelector(add, warn, d.nodeSelector || []);
   checkQuantity(add, warn, 'kubernetes.deployment.resources.cpu', d.cpu);
   checkQuantity(add, warn, 'kubernetes.deployment.resources.memory', d.memory);
+  checkKubeExtraHosts(add, m.extraHosts);
   if(k.imagePull && !k.imagePull.create){
     if(!k.imagePull.name) add(ENV_FILE, 'kubernetes.secrets.image-pull.name is required');
     else if(!isDNS1123(k.imagePull.name)) add(ENV_FILE, `kubernetes.secrets.image-pull.name "${k.imagePull.name}" is not a valid DNS-1123 label`);
@@ -2746,11 +2852,44 @@ function checkContainerTarget(add, warn, m, c){
       if(n < 1 || n > 65535) add(ENV_FILE, `${c.section}.ports ${i === 0 && parts.length === 2 ? 'host' : 'container'} port ${n} must be 1-65535`);
     });
   });
+  checkContainerResources(add, warn, c.section, c);
   checkContainerStores(add, c.section, m);
   if(c.libsDir && !safeHostPath(c.libsDir)){
     add(ENV_FILE, `${c.section}.libs.dir "${c.libsDir}" contains an unsafe character (no whitespace, quotes, control chars, or shell metacharacters)`);
   }
   checkExpansion(warn, ENV_FILE, `${c.section}.libs.dir`, c.libsDir);
+}
+// checkContainerResources mirrors validate.checkContainerResources: docker's
+// and podman's cpu quota, cpuset and memory, each held to the grammar the
+// engine reads. A ${...} is left to the CLI, which expands it before checking.
+const RE_CTR_CPU = /^[0-9]{1,6}(\.[0-9]{1,6})?$/;
+const RE_CTR_MEM = /^([0-9]{1,18})([bkmgBKMG]?)$/;
+const RE_CPUSET_ITEM = /^([0-9]{1,6})(-([0-9]{1,6}))?$/;
+const MIN_CTR_MEMORY = 6 * 1048576;
+function validCPUSet(s){
+  return s.split(',').every(item => {
+    const mt = RE_CPUSET_ITEM.exec(item);
+    return mt && (!mt[3] || Number(mt[1]) <= Number(mt[3]));
+  });
+}
+function checkContainerResources(add, warn, section, c){
+  const lv = (field, v) => { if(v.indexOf('${') < 0) return true; checkExpansion(warn, ENV_FILE, field, v); return false; };
+  if(c.cpu && lv(section + '.resources.cpu', c.cpu)){
+    if(!RE_CTR_CPU.test(c.cpu)) add(ENV_FILE, `${section}.resources.cpu ${goQuote(c.cpu)} is not a number of CPUs: write a plain number such as 1 or 1.5 (docker and podman take a quota, not a Kubernetes quantity such as 500m)`);
+    else if(parseFloat(c.cpu) === 0) add(ENV_FILE, `${section}.resources.cpu ${goQuote(c.cpu)} is zero: write a number above 0, or remove the key`);
+  }
+  if(c.cpuset && lv(section + '.resources.cpuset', c.cpuset) && !validCPUSet(c.cpuset)){
+    add(ENV_FILE, `${section}.resources.cpuset ${goQuote(c.cpuset)} is not a CPU list: write core numbers and ranges separated by commas, such as 0-3,5, with each range running low to high`);
+  }
+  if(c.memory && lv(section + '.resources.memory', c.memory)){
+    const mt = RE_CTR_MEM.exec(c.memory);
+    if(!mt){
+      add(ENV_FILE, `${section}.resources.memory ${goQuote(c.memory)} is not a container memory size: write a number with an optional unit b, k, m or g, such as 512m or 1g (docker and podman take no Kubernetes quantity such as 1Gi)`);
+      return;
+    }
+    const mult = { k: 1024, m: 1048576, g: 1073741824 }[mt[2].toLowerCase()] || 1;
+    if(Number(mt[1]) * mult < MIN_CTR_MEMORY) add(ENV_FILE, `${section}.resources.memory ${goQuote(c.memory)} is below 6m, the least docker and podman accept for a container: write at least 6m, or remove the key`);
+  }
 }
 // checkContainerStores mirrors validate.checkContainerStores: docker
 // bind-mounts each existing store's PKCS12 into the compose file, so the path
@@ -4133,6 +4272,7 @@ function clearForm(){
    'i-img-user-env', 'i-img-pass-env'].forEach(id => setC(id, true));
   ['i-log', 'i-soldef', 'i-mqdef', 'i-le-queue', 'i-le-fo', 'i-le-props', 'i-le-extra', 'i-k8s-name', 'i-k8s-ns',
    'i-k8s-cpu', 'i-k8s-mem', 'i-k8s-nodesel', 'i-k8s-tol', 'i-k8s-aff', 'i-k8s-spread', 'i-k8s-ipull-name', 'i-k8s-runas', 'i-dk-runas', 'i-pd-runas',
+   'i-dk-cpu', 'i-dk-cpuset', 'i-dk-mem', 'i-pd-cpu', 'i-pd-cpuset', 'i-pd-mem', 'i-xh',
    'i-img-repo', 'i-img-name', 'i-img-tag', 'i-img-user', 'i-img-pass', 'i-tz', 'i-jto', 'i-jjo',
    'i-le-host', 'i-le-vpn', 'i-le-user', 'i-le-pass', 'i-le-ts', 'i-le-ks', 'i-le-alias'].forEach(id => setV(id, ''));
   setV('i-wf-dir', '.'); setV('i-wf-pat', '*');

@@ -1768,3 +1768,64 @@ target:
 		t.Errorf("the MQ binder must keep its bundle on its own store\n---\n%s", out)
 	}
 }
+
+// TestGenerateExtraHostsAndResourcesReachEachPlatform is the end-to-end pin for
+// the top-level extra-hosts: list and the docker and podman resources: blocks,
+// with ${VAR} references expanded on the way. Written once, extra-hosts reaches
+// the compose file, the quadlet unit and the kubernetes manifest; host-gateway
+// stops the kubernetes generation before anything renders.
+func TestGenerateExtraHostsAndResourcesReachEachPlatform(t *testing.T) {
+	const (
+		base   = "image:\n  name: img\n  tag: v1\nextra-hosts:\n  - ip: ${MQ_IP}\n    hostnames: [mq1.internal, mq1]\n"
+		gate   = "  - ip: host-gateway\n    hostnames: [host.docker.internal]\n"
+		kube   = "kubernetes:\n  command: kubectl\n  deployment:\n    name: solmq\n    namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n"
+		docker = "docker:\n  command: docker\n  name: solmq\n  resources:\n    cpu: \"1.5\"\n    cpuset: \"0-1\"\n    memory: ${MEM}\n"
+		podman = "podman:\n  command: podman\n  name: solmq\n  resources:\n    cpu: \"1.5\"\n    cpuset: \"0-1\"\n    memory: ${MEM}\n"
+	)
+	res := Resolver{Rand: fixedStatusRand, Env: func(name string) (string, bool) {
+		switch name {
+		case "MQ_IP":
+			return "10.0.0.5", true
+		case "MEM":
+			return "1g", true
+		}
+		return "", false
+	}}
+	req := func(env string) Request {
+		return Request{Env: &File{Name: "env.yaml", Data: []byte(env)}, Workflows: synthWorkflowFiles(1)}
+	}
+
+	k8s, errs, _ := GenerateKubernetes(req(base+kube), res, KubeOpts{})
+	if len(errs) > 0 {
+		t.Fatalf("kubernetes: unexpected errors: %v", errs)
+	}
+	if want := "      hostAliases:\n        - ip: \"10.0.0.5\"\n          hostnames:\n            - \"mq1.internal\"\n            - \"mq1\"\n"; !strings.Contains(k8s, want) {
+		t.Errorf("kubernetes hostAliases missing, want:\n%s\ngot:\n%s", want, k8s)
+	}
+
+	compose, errs, _ := GenerateDocker(req(base+gate+docker), res)
+	if len(errs) > 0 {
+		t.Fatalf("docker: unexpected errors: %v", errs)
+	}
+	for _, want := range []string{"    mem_limit: \"1g\"\n    cpus: 1.5\n    cpuset: \"0-1\"\n", "    extra_hosts:\n      - \"mq1.internal:10.0.0.5\"\n      - \"mq1:10.0.0.5\"\n      - \"host.docker.internal:host-gateway\"\n"} {
+		if !strings.Contains(compose.Compose, want) {
+			t.Errorf("compose missing %q:\n%s", want, compose.Compose)
+		}
+	}
+
+	quadlet, errs, _ := GeneratePodman(req(base+gate+podman), res)
+	if len(errs) > 0 {
+		t.Fatalf("podman: unexpected errors: %v", errs)
+	}
+	for _, want := range []string{"PodmanArgs=--memory=1g\nPodmanArgs=--cpus=1.5\nPodmanArgs=--cpuset-cpus=0-1\n", "PodmanArgs=--add-host=mq1.internal:10.0.0.5\n", "PodmanArgs=--add-host=host.docker.internal:host-gateway\n"} {
+		if !strings.Contains(quadlet.Unit.Content, want) {
+			t.Errorf("quadlet missing %q:\n%s", want, quadlet.Unit.Content)
+		}
+	}
+
+	// host-gateway is docker and podman only: kubernetes refuses it, and renders nothing.
+	manifest, errs, _ := GenerateKubernetes(req(base+gate+kube), res, KubeOpts{})
+	if manifest != "" || len(errs) == 0 || !strings.Contains(errs[0].Msg, "Kubernetes needs an address") {
+		t.Errorf("kubernetes must refuse host-gateway before rendering, got errs=%v manifest=%q", errs, manifest)
+	}
+}

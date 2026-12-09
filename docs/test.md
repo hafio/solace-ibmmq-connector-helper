@@ -50,7 +50,7 @@ measure coverage with the `cov` task.
 - Tests are cross-referenced by file and test name only -- no line numbers (they rot as
   tests move).
 
-_Snapshot: 1006 test functions, 1447 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
+_Snapshot: 1032 test functions, 1501 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
 
 ## internal/scan
 
@@ -234,6 +234,9 @@ Tests: [spec_test.go](../internal/spec/spec_test.go), [env_test.go](../internal/
 | TestParseTLSIsStrict | not a mapping / stores not a mapping | tls: and tls.stores as lists are errors; a valid store and one written with no block both parse |
 | TestParseCreateBlock | - | certs decode as a list (in order, unnamed) or a map (in written order, named), one key entry with its chain, a jks; a create: with nothing in it is no create block |
 | TestStoreKeyListsAreSorted | - | the store, create, key-entry, existing and existing.secret key lists come back sorted, for the generator page to be checked against |
+| TestParseEnvExtraHostsAndResources | - | the top-level extra-hosts list decodes in hostAliases shape (an IP literal or host-gateway, several names), and the same resources block, with its new cpuset, decodes under docker, podman and kubernetes.deployment |
+| TestParseEnvExtraHostsAndResourcesUnsetAreZero | - | leaving extra-hosts and docker/podman resources out leaves them nil and zero, which every renderer reads as omit |
+| TestExpandExtraHostsAndResources | - | a `${VAR}` or `${VAR:default}` in an extra-hosts ip or hostname and in docker/podman resources expands with no wiring of its own, proving Expand reaches a []string inside a slice of structs under Env |
 
 ## internal/consolidate
 
@@ -587,6 +590,7 @@ Tests: [deploy_test.go](../internal/deploy/deploy_test.go), [imagepull_test.go](
 | TestImagePullSecretPayloadIsOpaqueToDeploy | - | deploy places the already-encoded payload verbatim and the registry password appears nowhere outside it |
 | TestEnvBlockOmittedWhenEmpty | nothing to emit | env: is omitted entirely rather than rendered with nothing beneath it, since the timezone is one optional top-level key |
 | TestEnvBlockOmittedWhenEmpty | TZ only / MQTLS only | either entry alone opens the block, and no timezone means no TZ entry |
+| TestRenderDeploymentHostAliases | - | extra-hosts become the pod spec hostAliases: one item per entry with its names listed, IPv6 quoted, written after automountServiceAccountToken and before nodeSelector, and absent when unset |
 
 ## internal/dockergen
 
@@ -626,6 +630,8 @@ Tests: [dockergen_test.go](../internal/dockergen/dockergen_test.go)
 | TestRenderCreatedStoresRunAsImageAndNone | run-as image | the tmpfs names no uid or gid |
 | TestRenderCreatedStoresRunAsImageAndNone | no store selected | no entrypoint, command, tmpfs, script, label or encoded mount appears |
 | TestRenderCreatedStoresRunAsImageAndNone | existing stores alone | the stores digest label, written with a :- default, and none of the created-store machinery |
+| TestRenderResources | - | memory, cpu and cpuset render as mem_limit "1g", cpus 1.5 (a bare number) and cpuset "0-1" right after the posture block and before ports; each key alone writes only itself; unset writes none of them |
+| TestRenderExtraHosts | - | extra_hosts follows ports with one "host:ip" item per hostname, IPv4, IPv6 (host:::1) and host-gateway as written; unset writes no key |
 
 ## internal/podmangen
 
@@ -647,6 +653,8 @@ Tests: [podmangen_test.go](../internal/podmangen/podmangen_test.go)
 | TestQuadletJavaOptionsEnvironment | - | both JVM options variables are set in the unit, the MQ TLS flag first, a value with spaces quoted whole (or systemd would split it), and neither appears when nothing is set |
 | TestSystemdEnvEscapes | - | systemdEnv doubles '%' so systemd does not expand the %p of a JVM error-file path, quotes a value with a space, escapes quotes and backslashes inside the quotes, and leaves a single option unquoted |
 | TestSyslogAbsentEmitsNoMountOrEnv | - | no block, no mount, no env |
+| TestQuadletResources | - | memory, cpu and cpuset render as PodmanArgs=--memory=, --cpus= and --cpuset-cpus= lines in that order right after PublishPort=; each key alone writes only itself; unset writes no PodmanArgs= at all |
+| TestQuadletExtraHosts | - | one PodmanArgs=--add-host=host:ip line per hostname after the limits, IPv4, IPv6 (host:::1) and host-gateway as written |
 
 ## internal/runner
 
@@ -770,12 +778,15 @@ Tests: [runner_test.go](../internal/runner/runner_test.go)
 | TestParsingHelpersIgnoreAWarningOnStderr | KubernetesPodsJSON / KubernetesGetJSON / KubernetesListJSON / KubernetesTop / EngineInspectJSON / EngineImageInspectJSON / EngineStats / EngineList / SystemctlNRestarts / DockerImageCommand | every helper that parses rather than scans its output returns the payload alone when a warning sits on stderr, via the Splitter path |
 | TestParsingHelpersFallBackToRun | - | a Runner with no Splitter still works, on exactly the combined output Run has always returned |
 | TestParsedFailureCarriesBothStreams | - | a failed command still reports what it said, on whichever stream it said it on, so splitting the streams did not cost the error context |
+| TestPodmanSupportsHostGateway | - | 4.7 and newer (any suffix, a leading v) accept host-gateway as an --add-host address, older or unparsable versions do not |
+| TestPodmanHost | - | `podman info --format {{json .Host}}` is run with fixed arguments after the parsed command; the controllers and the CPU count are read from stdout alone, other fields are ignored, a cgroup v1 host decodes to no controllers, and command flags stay ahead of the fixed arguments |
+| TestPodmanHostErrors | - | a failing podman info is wrapped naming podman info with its output, output that is not JSON is an error naming the host section, and an unsafe command is rejected before anything runs |
 
 ## internal/validate
 
 Validate the parsed model -- per-side rules, connection refs, leader election, the docker/podman/kubernetes platform sections, ports, container names, TLS/stores wiring, and the safe-token charset.
 
-Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extra_test.go](../internal/validate/validate_extra_test.go), [validate_deploycommand_test.go](../internal/validate/validate_deploycommand_test.go), [validate_image_test.go](../internal/validate/validate_image_test.go), [validate_javaoptions_test.go](../internal/validate/validate_javaoptions_test.go), [validate_derivednames_test.go](../internal/validate/validate_derivednames_test.go), [validate_transform_test.go](../internal/validate/validate_transform_test.go), [validate_extrakeys_test.go](../internal/validate/validate_extrakeys_test.go), [validate_runas_test.go](../internal/validate/validate_runas_test.go), [validate_apiprops_test.go](../internal/validate/validate_apiprops_test.go)
+Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extra_test.go](../internal/validate/validate_extra_test.go), [validate_deploycommand_test.go](../internal/validate/validate_deploycommand_test.go), [validate_image_test.go](../internal/validate/validate_image_test.go), [validate_javaoptions_test.go](../internal/validate/validate_javaoptions_test.go), [validate_resources_test.go](../internal/validate/validate_resources_test.go), [validate_derivednames_test.go](../internal/validate/validate_derivednames_test.go), [validate_transform_test.go](../internal/validate/validate_transform_test.go), [validate_extrakeys_test.go](../internal/validate/validate_extrakeys_test.go), [validate_runas_test.go](../internal/validate/validate_runas_test.go), [validate_apiprops_test.go](../internal/validate/validate_apiprops_test.go)
 
 | Test | Case | Verifies |
 |------|------|----------|
@@ -1057,6 +1068,27 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 | TestCreatedStoreSelections | a key-alias on a created keystore | key-alias on a created keystore is an error: its one key needs no alias (Java names it 1) |
 | TestCreatedStoreSelections | fitting roles | roles that fit pass, and a jks-only store's role is left to deploy |
 | TestUnusedStoreWarns | - | a store nothing selects warns that it is not mounted; one a connection selects (even an unused connection) does not |
+| TestContainerResourcesAccepted | - | an empty block, decimal cpu quotas, cpuset lists of cores and ranges, and memory in bytes or with a b/k/m/g unit in either case (6m included, and a count too large to multiply) all pass, on docker and podman |
+| TestContainerResourcesRejected | cpu zero / zero decimal | a zero quota is one error naming the field, the value and "above 0", on docker and podman |
+| TestContainerResourcesRejected | cpu millicpu / negative / too many digits | a Kubernetes quantity, a sign or more than six digits is not a number of CPUs, and the message says docker and podman take a quota |
+| TestContainerResourcesRejected | cpu newline injection / cpu leftover variable | a newline that would add a compose key is refused with the value quoted; a ${...} left by an unset variable names the variable, :default and the fix |
+| TestContainerResourcesRejected | cpuset descending range / empty item / trailing comma / space / open range / too many digits | each is one error naming the field, quoting the value and showing a list such as 0-3,5 with ranges running low to high |
+| TestContainerResourcesRejected | cpuset newline injection / cpuset leftover variable | refused the same way, with the value quoted |
+| TestContainerResourcesRejected | memory kubernetes quantity / no digits / fraction / too many digits | 1Gi, g, 1.5g and a 19-digit count are not a container memory size, and the message shows 512m or 1g |
+| TestContainerResourcesRejected | memory newline injection / memory leftover variable | refused the same way, with the value quoted |
+| TestContainerResourcesRejected | memory below floor in m / bytes / k / zero | 5m, 6291455 bytes, 6143k and 0 are below the 6 MiB the engines accept, and the message says to write at least 6m |
+| TestKubernetesResourcesRefuseCPUSet | - | kubernetes.deployment.resources.cpuset is exactly one error saying Kubernetes has no field for it and to remove it; cpu and memory beside it keep the Kubernetes quantity grammar |
+| TestExtraHostsAccepted | - | IPv4, IPv6, several names to one address, a single-label name and an empty list pass on every platform; host-gateway passes on docker and podman |
+| TestExtraHostsRejected | missing ip / bad ip / ip is a name | each is one error naming the entry, quoting the value and showing 10.0.0.5 or host-gateway, on every platform |
+| TestExtraHostsRejected | ip newline injection | a newline in an address is refused as not an IP address, with the value quoted |
+| TestExtraHostsRejected | ip zone | fe80::1%eth0 is refused naming the zone and saying to remove the suffix |
+| TestExtraHostsRejected | no hostnames | an entry with no names is an error naming the entry and its address |
+| TestExtraHostsRejected | empty / uppercase / underscore / colon hostname | each is not a valid DNS-1123 hostname, naming the entry and name position |
+| TestExtraHostsRejected | hostname newline injection | a newline in a name is refused, with the value quoted |
+| TestExtraHostsRejected | label too long / hostname too long | a 64-character label and a name over 253 characters are refused |
+| TestExtraHostsRejected | duplicate across entries / within an entry | a name listed twice is an error naming where it was first listed and saying to use one entry |
+| TestExtraHostsHostGatewayRefusedOnKubernetes | - | host-gateway on kubernetes is exactly one error naming the entry and saying to give the node IP; an address beside it passes |
+| TestExtraHostsCheckedOnlyWhenAPlatformIsInPlay | - | a config-only run does not check extra-hosts; a platform run does |
 
 ## internal/examples
 
@@ -1075,6 +1107,7 @@ Tests: [examples_test.go](../internal/examples/examples_test.go)
 | TestEnvCreatedStoreExamplesValidWhenUncommented | - | uncommenting the store examples shipped in env.yaml (a certs list, a certs map, a key entry, a jks, a file beside a kubernetes Secret) still validates with no error (real PKCS12 stores sit where the selected stores are named, their passwords set, since validate reads and opens them as deploy does), each store read and reported only as not selected |
 | TestWorkflow0TransformExampleValidWhenUncommented | - | uncommenting the transform example shipped in workflow-0.yaml still generates, with no transform finding and the block rendered under workflow 0, so the example a new user copies cannot rot |
 | TestWorkflowExamplesMatchGoldenSpecs | workflow-0..3 | the four workflow files are byte-identical to testdata/golden/specs (go:embed cannot share one copy); env.yaml is excluded, it diverges on purpose |
+| TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented | - | uncommenting the extra-hosts and docker/podman resources examples shipped in env.yaml (sixteen lines) leaves one finding, the kubernetes refusal of the host-gateway entry the comments promise |
 
 ## internal/gen
 
@@ -1218,6 +1251,7 @@ Tests: [gen_extra_test.go](../internal/gen/gen_extra_test.go), [gen_runas_test.g
 | TestConfigRendersTransformUnderItsWorkflow | - | the second workflow file's transform renders verbatim under solace.connector.workflows.1 and nowhere under 0, a ${...} inside an expression is left as written with no warning, and the transform-headers shape under transform, a transform under a side, and both sections in one file each fail the render |
 | TestTransformHeadersDeprecationIsLintOnly | - | Validate warns that transform-headers is deprecated while Config renders the same file with no such warning |
 | TestValidateReportsValidationOffOnEveryCommand | - | gen.Validate and gen.Config both report a connection's SSL_VALIDATE_CERTIFICATE: false; generate renders it beside an MQ binder validating with its own store, with no tool-written true and no collision warning |
+| TestGenerateExtraHostsAndResourcesReachEachPlatform | - | extra-hosts written once with ${VAR} references reaches the kubernetes hostAliases, the compose extra_hosts and the quadlet --add-host lines, docker and podman resources reach mem_limit/cpus/cpuset and the PodmanArgs= lines, and host-gateway stops the kubernetes generation before anything renders |
 
 ## internal/libs
 
@@ -1404,6 +1438,26 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestUnreadableMountsJudgesRootByTheModeBits | image / uid 0 | root -- the image's own under run-as image, or uid 0 -- gets no pass with every capability dropped: a 0600 file another uid owns is named, a 0644 one is not; the platform gate checks on linux only |
 | TestRootlessReaderSeesTheInvokersGroup | gid 0 / gid 1000 / uid 0 / image | rootless podman's non-zero uid owns no host file and its gid 0 is the invoker's group, so a 0640 jar is readable and a 0600 one is not; a non-zero gid maps to no host group; container root -- uid 0 or image -- is the invoking user and reads its own 0600 file |
 | TestSubIDWarningsNeedARangeWideEnough | default / 65536 / 65537 / ranges add up / by uid / no range / no files / root / image / gid 0 / nsswitch files / nsswitch sss | a rootless run-as id needs a subordinate range at least that wide, matched by the invoker's name or uid, several ranges adding up: 65536 fits a stock range, 65537 warns with the widen remedy, no range warns with the add remedy (uid and gid each); root, image and gid 0 need none; an nsswitch subid source other than files skips the check; currentUserName never returns empty |
+| TestPodmanResourceProblems | every controller delegated / unset keys need no controller | a rootless host that delegates each controller a set key needs reports nothing, and a key left unset needs none |
+| TestPodmanResourceProblems | memory controller missing / cpu and cpuset missing | a missing controller is one error per key naming the controller, what is delegated, the delegate.conf drop-in with Delegate=cpu cpuset io memory pids, daemon-reload and a fresh login, or removing the key |
+| TestPodmanResourceProblems | cgroup v1 names every key set / cgroup v1 asks for cgroup v2 | an empty controller list is cgroup v1: each set key is an error saying cgroup v2 is required |
+| TestPodmanResourceProblems | rootful skips the controllers | run as root, no controller is required |
+| TestPodmanResourceProblems | cpu above the host / cpu equal to the host / cpu above the host, rootful | a quota above podman's CPU count is an error naming both numbers, one equal to it passes, and rootful is checked too |
+| TestPodmanResourceProblems | cpuset range past the host / cpuset single core past the host / cpuset last core of the host | a core number at or above the CPU count is an error naming it and the host range, the last core passes |
+| TestPodmanResourceProblems | unknown cpu count skips the range checks | a host reporting no CPU count is not range-checked |
+| TestCpusetMax | - | the highest core of a cpuset list is read from numbers and ranges, and anything unreadable gives -1 |
+| TestPodmanLiveChecks | nothing asked, nothing run | no resources and no host-gateway entry make no podman call |
+| TestPodmanLiveChecks | resources run one info | resources run one `podman info --format {{json .Host}}` and report the missing cpuset controller |
+| TestPodmanLiveChecks | rootful skips the controllers | a rootful scope reports no controller problem |
+| TestPodmanLiveChecks | an unreadable host is a warning | a failing podman info is a warning that podman.resources was not checked, never an error |
+| TestPodmanLiveChecks | an unsafe command is a warning and runs nothing | an unsafe podman command is a warning and no call is made |
+| TestPodmanLiveChecks | host-gateway below 4.7 is an error | one `podman version` call answers for every host-gateway entry, and 4.6.2 is an error naming the first entry, podman 4.7 and the fix |
+| TestPodmanLiveChecks | host-gateway from 4.7 passes | 4.7.0 reports nothing |
+| TestPodmanLiveChecks | an unreadable version is a warning | a failing podman version is a warning that host-gateway was not checked |
+| TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite | memory controller missing | rootless deploy with podman.resources.memory and no memory controller exits non-zero naming the controller, after only the preflight and the info probe, with no unit written |
+| TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite | host-gateway on an old podman | deploy with a host-gateway entry on podman 4.6.2 is refused the same way, after only the preflight and the version probe |
+| TestValidateReportsPodmanHostProblems | - | validate reports the missing controllers, the cpuset past the host and the host-gateway version error in one run as env.yaml errors and exits 1; a capable host exits 0 |
+| TestValidatePodmanHostProbesAreOptional | - | validate on a podman spec with no resources and no host-gateway runs nothing |
 | TestDispatchHandlersMatchModel | verbs / generate targets / deploy platforms / completion shells | the dispatch handler sets and cliVerbs agree in *both* directions, so a command added to one cannot drift from the other |
 | TestPlatformMapsCoverThreeNames | - | platformNames, platformGenerators and actTargets agree in both directions -- a modeled platform with no handler, or a handler with no modeled entry, fails |
 | TestExitCodeContract | nil args | run(nil) returns exit code 2 |

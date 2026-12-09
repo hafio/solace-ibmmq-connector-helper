@@ -41,7 +41,7 @@ workflows:
 | `connections` | reusable connections, referenced by `conn-ref` | [5](#5-connections) |
 | `tls.stores` | named truststores and keystores | [6](#6-tls-stores) |
 | `logging`, `management`, `security`, `leader-election`, `solace-defaults`, `mq-defaults` | connector defaults | [7](#7-connector-defaults) |
-| `image`, `timezone`, `java-options` | shared by every platform | [8](#8-image-timezone-and-jvm-options) |
+| `image`, `timezone`, `java-options`, `extra-hosts` | shared by every platform | [8](#8-image-timezone-and-jvm-options) |
 | `kubernetes`, `docker`, `podman` | one section per platform you deploy to | [9](#9-platform-sections) |
 
 Every section is optional. `env.yaml` holds no secret values, only literals you
@@ -649,6 +649,42 @@ java-options:
   it, so your value of the same property wins.
 - Both variables make the JVM print a `Picked up ...` line at start.
 - The run-as identity cannot write to `/`, so point a heap dump at `/tmp`.
+- docker and podman `resources.memory` is the container memory limit, and the
+  JVM sizes its default heap from it. Set `-Xmx` below it to leave headroom.
+
+### Extra hosts
+
+`extra-hosts` adds static entries to the container's `/etc/hosts`. It is
+top-level and applies to every platform in the file.
+
+```yaml
+extra-hosts:
+  - ip: 10.0.0.5
+    hostnames: [mq1.internal, mq1]
+  - ip: host-gateway             # docker and podman only
+    hostnames: [host.docker.internal]
+```
+
+| Key | Meaning |
+|---|---|
+| `ip` | required; an IPv4 or IPv6 address with no `%zone`, or `host-gateway` |
+| `hostnames` | required; at least one DNS-1123 hostname: lowercase, dot-separated labels of at most 63 characters, 253 in all |
+
+Rules:
+
+- A hostname listed twice, in one entry or two, is an error. An empty list is fine.
+- `host-gateway` is the host itself. It works on docker and podman only.
+- `host-gateway` on podman needs podman 4.7 or newer. `deploy` and `validate` check the
+  installed version.
+- `validate` refuses `host-gateway` when the `kubernetes` section is present,
+  so an `env.yaml` that also targets kubernetes cannot hold one. Give the
+  node's IP instead.
+
+| Platform | Where each hostname goes |
+|---|---|
+| docker | compose `extra_hosts:`, one `<hostname>:<ip>` item per hostname |
+| podman | one `PodmanArgs=--add-host=<hostname>:<ip>` line per hostname in the unit |
+| kubernetes | the pod's `hostAliases:`, one item per entry |
 
 ### Connector 2.x and 3.x
 
@@ -737,7 +773,7 @@ kubernetes:
 |---|---|
 | `deployment.name`, `namespace` | required DNS-1123 labels. A `kind: Namespace` document is always emitted first. `<name>-credentials` and `<namespace>-<name>-libs-pv` must stay within 63 characters |
 | `deployment.replicas` | default `1`; `standalone` requires `1` |
-| `deployment.resources` | `cpu` and `memory`, Kubernetes quantities, written as identical requests and limits |
+| `deployment.resources` | `cpu` and `memory`, Kubernetes quantities, written as identical requests and limits. `cpuset` is an error: Kubernetes cannot pin a pod to cores |
 | `deployment.node-selector` | node labels the node must carry; keys written sorted |
 | `deployment.tolerations` | Kubernetes' own fields; `validate` applies the API server's rules |
 | `deployment.spread` | pod anti-affinity on `kubernetes.io/hostname`. `required` leaves replicas beyond the node count `Pending` |
@@ -799,6 +835,7 @@ docker:
   project-name: solace-ibmmq-connectors   # the compose project
   restart: unless-stopped
   run-as: "1000:0"
+  resources: {cpu: "1.5", cpuset: "0-1", memory: 1g}
   ports:
     - 8090                       # publish 8090:8090
     - "8081:8090"                # or host:container
@@ -810,6 +847,9 @@ docker:
 |---|---|
 | `project-name` | the compose project, emitted as the file's `name:`; default `solace-ibmmq-connectors`; DNS-1123. `status` reads it back off the container and flags a mismatch |
 | `restart` | compose's words: `no`, `always`, `on-failure`, `on-failure:<n>`, `unless-stopped` (default) |
+| `resources.cpu` | a quota of CPUs, a plain number such as `1.5`, above 0. Not a Kubernetes quantity such as `500m`. Written as compose `cpus:` |
+| `resources.cpuset` | the cores to pin to, comma-separated numbers and `low-high` ranges such as `0-3,5`. Written as compose `cpuset:` |
+| `resources.memory` | `<n>[b|k|m|g]` in either case, at least `6m`. Not a Kubernetes quantity such as `1Gi`. Written as compose `mem_limit:`. This is the limit the JVM sees |
 | `ports` | bare port or `host:container`, each 1 to 65535. Omit it and nothing is published; the tool never needs one |
 | `libs.dir` | the only `libs` key: a host directory bind-mounted read-only |
 
@@ -852,6 +892,7 @@ podman:
   name: solmq-connector
   restart: always                # systemd's words; this is the default
   run-as: "1000:0"
+  resources: {cpu: "1.5", cpuset: "0-1", memory: 1g}
   ports:
     - 8090
     - "8081:8090"
@@ -863,6 +904,7 @@ podman:
 |---|---|
 | `restart` | systemd's `Restart=` values: `no`, `always` (default), `on-success`, `on-failure`, `on-abnormal`, `on-abort`, `on-watchdog`. `unless-stopped` is an error |
 | `ports`, `libs.dir` | as docker |
+| `resources` | `cpu`, `cpuset` and `memory` follow the docker rules. Each set key becomes a `PodmanArgs=` line: `--cpus`, `--cpuset-cpus`, `--memory` |
 
 What `deploy` produces: one `.container` quadlet unit, and nothing else on
 disk. Credentials, `application.yml`, the status script, the logback config and
@@ -886,6 +928,12 @@ every selected store are loaded into podman's secret store and mounted back by
   unit or restarts a running one. `remove` stops the unit, removes it, then
   removes the secrets.
 - Secrets hold 1 to 511999 bytes; an empty or larger store is refused.
+- When `resources` sets a key, `deploy` and `validate` ask podman about the host.
+  A `cpu` above the host's CPU count, or a `cpuset` naming a CPU the host lacks, is an error.
+- Rootless podman also needs the matching cgroup v2 controller delegated to your
+  user: `memory` for `memory`, `cpu` for `cpu`, `cpuset` for `cpuset`. A host on
+  cgroup v1 cannot delegate any. See
+  [troubleshooting.md](troubleshooting.md#platforms).
 - The unit carries a healthcheck (`HealthCmd=`, 30s) that fills the `HEALTH`
   column. Nothing restarts on failure.
 - `generate` writes nothing, so its unit is a preview naming secrets only

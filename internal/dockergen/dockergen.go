@@ -30,6 +30,8 @@ type Instance struct {
 	// JavaOptions is the top-level java-options: block, nil when absent. It is
 	// merged with the MQTLS flag by spec.JavaEnv, as on every platform.
 	JavaOptions *spec.JavaOptions
+	// ExtraHosts is the top-level extra-hosts: list, nil when absent.
+	ExtraHosts []spec.ExtraHost
 	// RunAs is the identity the container runs as, from docker.run-as. Its
 	// zero value is root, so the caller always sets it.
 	RunAs spec.RunAsID
@@ -185,10 +187,33 @@ func renderService(w *yw, in Input, inst Instance) {
 	w.Line(6, "- ALL")
 	w.Line(4, "security_opt:")
 	w.Line(6, "- no-new-privileges=true")
+	// Resource limits, each only when set. The values are held to a number
+	// grammar before they get here (validate's checkContainerResources); cpus is
+	// a bare number in compose, the others are strings.
+	if d.Resources.Memory != "" {
+		w.Line(4, "mem_limit: "+composeQuote(d.Resources.Memory))
+	}
+	if d.Resources.CPU != "" {
+		w.Line(4, "cpus: "+d.Resources.CPU)
+	}
+	if d.Resources.CPUSet != "" {
+		w.Line(4, "cpuset: "+composeQuote(d.Resources.CPUSet))
+	}
 	if len(d.Ports) > 0 {
 		w.Line(4, "ports:")
 		for _, p := range d.Ports {
 			w.Line(6, `- "`+p.String()+`"`)
+		}
+	}
+	// One host:ip item per hostname. The first colon is the separator, so a bare
+	// IPv6 address (h:::1) survives, which the host=ip spelling would need a
+	// newer Compose for.
+	if len(inst.ExtraHosts) > 0 {
+		w.Line(4, "extra_hosts:")
+		for _, h := range inst.ExtraHosts {
+			for _, name := range h.Hostnames {
+				w.Line(6, "- "+composeQuote(name+":"+h.IP))
+			}
 		}
 	}
 	// environment: TZ only when set, each JVM options variable only when it has

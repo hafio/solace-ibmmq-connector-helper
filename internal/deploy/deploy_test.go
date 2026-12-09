@@ -996,3 +996,34 @@ func TestLibsPVNameIsNamespaced(t *testing.T) {
 		t.Errorf("%q should carry the namespace", a)
 	}
 }
+
+// TestRenderDeploymentHostAliases pins the pod spec's hostAliases: one item
+// per entry with its names listed, IPv6 quoted, written after the image pull
+// secrets and before the node selector, and absent when unset.
+func TestRenderDeploymentHostAliases(t *testing.T) {
+	k := baseKube()
+	k.Deployment.NodeSelector = map[string]string{"zone": "a"}
+	inst := one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})
+	inst.ExtraHosts = []spec.ExtraHost{
+		{IP: "10.0.0.5", Hostnames: []string{"mq1.internal", "mq1"}},
+		{IP: "2001:db8::5", Hostnames: []string{"mq2"}},
+	}
+	out := Render(Input{Kube: k, Defaults: &spec.Defaults{}, Instance: inst})
+	want := "      automountServiceAccountToken: false\n" +
+		"      hostAliases:\n" +
+		"        - ip: \"10.0.0.5\"\n" +
+		"          hostnames:\n" +
+		"            - \"mq1.internal\"\n" +
+		"            - \"mq1\"\n" +
+		"        - ip: \"2001:db8::5\"\n" +
+		"          hostnames:\n" +
+		"            - \"mq2\"\n" +
+		"      nodeSelector:\n"
+	if !strings.Contains(out, want) {
+		t.Errorf("hostAliases missing or misplaced, want:\n%s\ngot:\n%s", want, out)
+	}
+	inst.ExtraHosts = nil
+	if out := Render(Input{Kube: k, Defaults: &spec.Defaults{}, Instance: inst}); strings.Contains(out, "hostAliases") {
+		t.Errorf("no extra hosts set, so no hostAliases may be written:\n%s", out)
+	}
+}

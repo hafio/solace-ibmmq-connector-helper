@@ -169,6 +169,34 @@ func TestEnvExtraKeysExampleValidWhenUncommented(t *testing.T) {
 	}
 }
 
+// TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented keeps the
+// extra-hosts and docker/podman resources examples shipped in env.yaml honest:
+// uncommented, the only finding is the one the comments promise -- host-gateway
+// is refused while the file's kubernetes: section is present.
+func TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented(t *testing.T) {
+	dir := t.TempDir()
+	req := shippedExamplesRequest(t, dir)
+	marker := regexp.MustCompile(`^(\s*)# ((?:  )*(?:extra-hosts:|- ip: |hostnames:|- (?:mq1(?:\.internal)?|host\.docker\.internal)\b|resources:|cpu: "1\.5"|cpuset: |memory: 1g))`)
+	lines := strings.Split(string(req.Env.Data), "\n")
+	uncommented := 0
+	for i, l := range lines {
+		if marker.MatchString(l) {
+			lines[i] = marker.ReplaceAllString(l, "${1}${2}")
+			uncommented++
+		}
+	}
+	// extra-hosts: 1 + 2 entries and their hostnames: 2 + 3 names, plus the
+	// four resources lines of each of docker and podman.
+	if uncommented != 16 {
+		t.Fatalf("env.yaml no longer carries the commented extra-hosts and resources examples, found %d lines", uncommented)
+	}
+	req.Env.Data = []byte(strings.Join(lines, "\n"))
+	errs, _ := gen.Validate(req, testResolver(dir))
+	if len(errs) != 1 || !strings.Contains(errs[0].Msg, "extra-hosts[1].ip") || !strings.Contains(errs[0].Msg, "Kubernetes needs an address") {
+		t.Fatalf("want only the kubernetes host-gateway refusal, got: %v", errs)
+	}
+}
+
 // TestEnvCreatedStoreExamplesValidWhenUncommented keeps the created-store
 // examples shipped in env.yaml honest: uncommented -- every line from
 // "# broker-ca:" to the end of the tls.stores block loses its "# " -- the set

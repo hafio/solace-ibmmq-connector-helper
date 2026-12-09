@@ -158,3 +158,24 @@ func TestExpandStorePathsNotPasswordsOrAliases(t *testing.T) {
 		t.Errorf("password-env %q, password %q, alias %q must stay as written", have.PasswordEnv, made.Password, c.Certs.Items[0].Name)
 	}
 }
+
+// TestExpandExtraHostsAndResources proves the new string fields are expanded
+// like the rest, with no wiring of their own: extra-hosts entries (a slice of
+// structs holding a []string) and docker/podman resources.
+func TestExpandExtraHostsAndResources(t *testing.T) {
+	e := &Env{
+		ExtraHosts: []ExtraHost{{IP: "${MQ_IP}", Hostnames: []string{"${MQ_HOST}"}}},
+		Docker:     &Docker{Resources: Resources{CPU: "${CPUS:1.5}", CPUSet: "${SET}", Memory: "${MEM}"}},
+		Podman:     &Podman{Resources: Resources{Memory: "${MEM}"}},
+	}
+	Expand(Expander{Lookup: lookupOf(map[string]string{"MQ_IP": "10.0.0.5", "MQ_HOST": "mq1", "SET": "0-1", "MEM": "1g"})}, e, nil)
+	if h := e.ExtraHosts[0]; h.IP != "10.0.0.5" || h.Hostnames[0] != "mq1" {
+		t.Errorf("extra-hosts = %+v", h)
+	}
+	if got := e.Docker.Resources; got != (Resources{CPU: "1.5", CPUSet: "0-1", Memory: "1g"}) {
+		t.Errorf("docker resources = %+v", got)
+	}
+	if e.Podman.Resources.Memory != "1g" {
+		t.Errorf("podman memory = %q", e.Podman.Resources.Memory)
+	}
+}
