@@ -1,17 +1,17 @@
-# Graph Report - solace-ibmmq-connector-helper  (2026-12-09)
+# Graph Report - solace-ibmmq-connector-helper  (2026-12-13)
 
 ## Corpus Check
-- 156 files · ~441,474 words
+- 157 files · ~456,000 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 10 file(s) not represented in the graph (top: (none) 4, .list 3, .graphify-bak 1)
 
 ## Summary
-- 2975 nodes · 11687 edges · 144 communities (124 shown, 20 thin omitted)
-- Extraction: 85% EXTRACTED · 15% INFERRED · 0% AMBIGUOUS · INFERRED: 1756 edges (avg confidence: 0.85)
+- 3086 nodes · 11769 edges · 157 communities (139 shown, 18 thin omitted)
+- Extraction: 85% EXTRACTED · 15% INFERRED · 0% AMBIGUOUS · INFERRED: 1747 edges (avg confidence: 0.85)
 - Token cost: 17,692 input · 1,241 output
 
 ## Graph Freshness
-- Built from commit: `eb0f2a19`
+- Built from commit: `78f2bf4b`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -20,7 +20,7 @@
 - .collectKubernetes
 - validate_extra_test.go
 - dockergen_test.go
-- Config
+- Validate
 - runner.go
 - checkExtraKeys
 - solmq-conn-util test catalogue
@@ -30,8 +30,9 @@
 - TestGoldenKubernetesNoSecrets
 - completion.go
 - testing.T
-- ParseWorkflow
+- deref
 - completion_test.go
+- Cred
 - removeNamespace
 - crypto/x509.Certificate
 - runAction
@@ -39,11 +40,11 @@
 - Go Module Definition
 - runner_test.go
 - RenderQuadlet
-- .Run
+- attachRunner
 - issueWith
 - .stop
 - Defaults
-- main_test.go
+- run
 - 4. Workflow files
 - statusreport.go
 - deploy_test.go
@@ -66,7 +67,7 @@
 - Command Reference Details
 - Golden Bash Completion
 - Model
-- Context
+- validate.go
 - Application
 - instanceSession
 - certfixture.go
@@ -79,20 +80,20 @@
 - parse_test.go
 - libs/image_test.go
 - Resolver
-- Defaults
+- CA
 - ScriptInstalled
-- Image
+- gen.Resolver
 - time.Time
 - statusreport/render.go
 - statusreport/render_test.go
-- Env
+- mq
 - solmq-conn-util configuration reference
 - scan_test.go
 - podmanDeploy
 - Writer
 - support_test.go
 - libs/image.go
-- Model
+- Build
 - runner_test.go
 - createdStoreDockerSpec
 - .step
@@ -103,17 +104,17 @@
 - TestSelectsStores
 - .name
 - solaceSide
-- GenerateDocker
+- runAsOf
 - SolaceProps
 - env.yaml
 - Expand
 - FormatScalar
 - solmq-conn-util design notes
 - repeatableName
-- dispatch
+- main_test.go
 - tailFlag
 - TestDownloadSetMapMatchesModel
-- SafeToken
+- mq
 - env
 - binaries
 - stores
@@ -125,13 +126,13 @@
 - jobs
 - mq
 - javaCtx
-- Env
+- resolveInstanceSession
 - GeneratePodman
 - buildLeaderElection
 - defsWithStores
 - 7. status
 - image
-- Docker
+- Env
 - solmq-conn-util abbreviations
 - solmq-conn-util command reference
 - filenameFromEscapedPath
@@ -142,19 +143,32 @@
 - solmq-conn-util -- Solace IBM MQ Connector config generator and deployer
 - Side
 - leader-election
-- checkValidatePosture
+- Config
 - kubernetes
 - deployment
 - connectorRelease
 - 9. Platform sections
-- WriteFile
+- Solace PubSub+ Connector for IBM MQ — Configuration Guide
 - docker
-- Input
+- Preflight
 - podman
-- XML
+- The spec generator (`solmq-conn-util-generator.html`)
 - solmq-conn-util -- development guide
-- TestBuildLeaderElectionWarningsReachBuild
-- TestRetiredCreateNamesReportedOnlyByValidate
+- vt_windows.go
+- 17. Framework Overrides and Other Settings Outside the Metadata
+- YAML & Spring Boot Essentials (For Non-Spring Users)
+- TestGeneratorPageKnownKeysInSync
+- TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite
+- Verification Checklist
+- 12. Spring Actuator / Management Endpoint
+- 10. Solace Connector — Management & Leader Election
+- 2. IBM MQ Connection
+- Solace Message Headers Reference
+- EngineInspectJSON
+- 16. Spring Profiles & Config Locations
+- 1. Solace Event Broker Connection
+- 6. JMS Binding-Level Options (Consumer & Producer)
+- 7. Solace Binding-Level Options (Consumer & Producer)
 
 ## God Nodes (most connected - your core abstractions)
 1. `dispatch()` - 157 edges
@@ -166,52 +180,52 @@
 7. `Download()` - 58 edges
 8. `imageOK()` - 54 edges
 9. `Defaults` - 49 edges
-10. `wf()` - 49 edges
+10. `vMQ()` - 47 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `The spec generator (`solmq-conn-util-generator.html`)` --references--> `Validate()`  [INFERRED]
-  docs/DEVELOPMENT.md → internal/gen/gen.go
-- `10. Status, logs and cli` --references--> `Attacher`  [INFERRED]
-  docs/DESIGN.md → internal/runner/runner.go
-- `12. Runner seams` --references--> `ScriptInstalled()`  [INFERRED]
-  docs/DESIGN.md → internal/runner/runner.go
-- `12. Runner seams` --references--> `RunStatusScript()`  [INFERRED]
-  docs/DESIGN.md → internal/runner/runner.go
-- `The spec generator (`solmq-conn-util-generator.html`)` --references--> `Run()`  [INFERRED]
-  docs/DEVELOPMENT.md → internal/validate/validate.go
+- `3. Deploy execution` --references--> `CheckDeployCommand()`  [INFERRED]
+  docs/DESIGN.md → internal/validate/validate.go
+- `Solace API Properties (`api-properties`)` --references--> `JKS()`  [INFERRED]
+  hafio-doc.md → internal/certfixture/certfixture.go
+- `11. Spring SSL Bundles` --references--> `JKS()`  [INFERRED]
+  hafio-doc.md → internal/certfixture/certfixture.go
+- `14. JVM System Properties` --references--> `JKS()`  [INFERRED]
+  hafio-doc.md → internal/certfixture/certfixture.go
+- `The spec generator (`solmq-conn-util-generator.html`)` --references--> `Build()`  [INFERRED]
+  docs/DEVELOPMENT.md → internal/consolidate/consolidate.go
 
 ## Import Cycles
 - None detected.
 
-## Communities (144 total, 20 thin omitted)
+## Communities (157 total, 18 thin omitted)
 
 ### Community 0 - "main.go"
-Cohesion: 0.11
-Nodes (25): resolveTarget(), absPath(), absResolver(), confirmRemove(), contains(), envPairs(), fileReader(), main() (+17 more)
+Cohesion: 0.10
+Nodes (17): absPath(), absResolver(), confirmRemove(), envPairs(), fileReader(), main(), platformSpellings(), promptPlatformMenu() (+9 more)
 
 ### Community 1 - ".collectKubernetes"
-Cohesion: 0.19
+Cohesion: 0.20
 Nodes (11): sortInstances(), confirmInstall(), instanceNames(), markMissing(), quoteAll(), MergeService(), ParseDeployment(), TestParseDeploymentAndService() (+3 more)
 
 ### Community 2 - "validate_extra_test.go"
-Cohesion: 0.09
-Nodes (78): TestCheckContainerCommandUnlistedBinaryRejected(), TestCheckKubeCommandDefaultKubectlUnvalidated(), TestCheckKubeCommandNowValidated(), TestContextAllowCommandsHonored(), TestDerivedNamesMustFitALabel(), TestRetiredCreateNamesNeedAKey(), baseKubeDeploy(), baseKubeService() (+70 more)
+Cohesion: 0.11
+Nodes (67): TestCheckContainerCommandUnlistedBinaryRejected(), TestCheckKubeCommandDefaultKubectlUnvalidated(), TestCheckKubeCommandNowValidated(), TestContextAllowCommandsHonored(), baseKubeDeploy(), baseKubeService(), dockerOK(), kubeWith() (+59 more)
 
 ### Community 3 - "dockergen_test.go"
 Cohesion: 0.08
 Nodes (40): CreatedStore, Input, Instance, yw, composeEscape(), composeQuote(), flowList(), Render() (+32 more)
 
-### Community 4 - "Config"
-Cohesion: 0.15
-Nodes (24): shippedExamplesRequest(), TestEnvCreatedStoreExamplesValidWhenUncommented(), TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented(), TestEnvExtraKeysExampleValidWhenUncommented(), testResolver(), TestShippedExamplesGenerateConfig(), TestWorkflow0TransformExampleValidWhenUncommented(), build() (+16 more)
+### Community 4 - "Validate"
+Cohesion: 0.14
+Nodes (19): File, shippedExamplesRequest(), TestEnvCreatedStoreExamplesValidWhenUncommented(), TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented(), TestEnvExtraKeysExampleValidWhenUncommented(), testResolver(), TestShippedExamplesGenerateConfig(), TestWorkflow0TransformExampleValidWhenUncommented() (+11 more)
 
 ### Community 5 - "runner.go"
-Cohesion: 0.11
-Nodes (42): checkImageCommand(), confirmNamespaceRemoval(), ownedNames(), removeNamespace(), firstLine(), probeOperatorSecrets(), 12. Runner seams, canIProbe() (+34 more)
+Cohesion: 0.14
+Nodes (38): checkImageCommand(), podmanLiveChecks(), podmanResourceProblems(), TestPodmanResourceProblems(), firstLine(), probeOperatorSecrets(), 12. Runner seams, Docker() (+30 more)
 
 ### Community 6 - "checkExtraKeys"
-Cohesion: 0.19
-Nodes (16): pageKeyList(), TestGeneratorPageKnownKeysInSync(), CanonicalKey(), CredentialKeys(), KnownKeys(), TestCanonicalKey(), TestToolManagedKeysAreSchemaKeys(), ToolManagedKeys() (+8 more)
+Cohesion: 0.29
+Nodes (11): CanonicalKey(), TestCanonicalKey(), canonicalMatch(), checkExtraKeys(), editDistance(), hasCipherKey(), isFalse(), isLiteral() (+3 more)
 
 ### Community 7 - "solmq-conn-util test catalogue"
 Cohesion: 0.08
@@ -226,72 +240,76 @@ Cohesion: 0.20
 Nodes (13): Get-Log(), Get-Now(), Invoke-Logged(), Task-build(), Task-cov(), Task-graphify(), Task-regen(), Task-scan() (+5 more)
 
 ### Community 10 - "wf"
-Cohesion: 0.12
-Nodes (44): postureConn(), postureIssues(), postureSolace(), TestValidatePostureBinderConflict(), TestValidatePostureConnectionWarnsOnceWithReach(), TestValidatePostureInlineSide(), TestValidatePostureSession(), connDefaults() (+36 more)
+Cohesion: 0.13
+Nodes (46): postureConn(), postureIssues(), postureSolace(), TestValidatePostureBinderConflict(), TestValidatePostureConnectionWarnsOnceWithReach(), TestValidatePostureDuplicateSpellings(), TestValidatePostureInlineSide(), TestValidatePostureSession() (+38 more)
 
 ### Community 11 - "TestGoldenKubernetesNoSecrets"
-Cohesion: 0.18
-Nodes (24): The spec generator (`solmq-conn-util-generator.html`), configMapDoc(), deploymentDoc(), dirReader(), envWithKube(), envWithKubeNoSyslog(), itoa(), lineDiff() (+16 more)
+Cohesion: 0.19
+Nodes (22): configMapDoc(), deploymentDoc(), dirReader(), envWithKube(), envWithKubeNoSyslog(), itoa(), lineDiff(), loadSpecs() (+14 more)
 
 ### Community 12 - "completion.go"
 Cohesion: 0.20
-Nodes (28): aliasPattern(), bashQuote(), completionFlags(), completionVerbs(), fishFlagSpec(), fishQuote(), fishSeenNames(), flagAliases() (+20 more)
+Nodes (27): aliasPattern(), bashQuote(), completionFlags(), completionVerbs(), fishFlagSpec(), fishQuote(), fishSeenNames(), flagAliases() (+19 more)
 
 ### Community 13 - "testing.T"
 Cohesion: 0.04
-Nodes (88): mustWrite(), TestWorkflowExamplesMatchGoldenSpecs(), TestWriteCreatesSkipsForces(), TestWriteMkdirError(), Write(), TestGeneratorPageSelfTestNormalizesEmptyFindings(), TestContainerPathAndFileNameAgree(), TestStoreConfigured() (+80 more)
+Nodes (101): TestWorkflowExamplesMatchGoldenSpecs(), TestGeneratorPageSelfTestNormalizesEmptyFindings(), TestContainerPathAndFileNameAgree(), TestStoreConfigured(), ParseEnv(), TestParseEnvEmpty(), TestParseEnvExtraHostsAndResources(), TestParseEnvExtraHostsAndResourcesUnsetAreZero() (+93 more)
 
-### Community 14 - "ParseWorkflow"
-Cohesion: 0.06
-Nodes (50): checkCreateBlock(), checkExistingBlock(), checkKeyEntry(), checkStoreBlock(), defaultsFromRaw(), Security, StoreSources, isNull() (+42 more)
+### Community 14 - "deref"
+Cohesion: 0.21
+Nodes (16): checkCreateBlock(), checkExistingBlock(), checkKeyEntry(), checkStoreBlock(), envTransforms(), isNull(), deref(), extraKeys() (+8 more)
 
 ### Community 15 - "completion_test.go"
 Cohesion: 0.15
 Nodes (23): completionShells(), assertShellSafeName(), assertStrings(), between(), downloadJarTarget(), firstLineContaining(), hasWord(), linesContaining() (+15 more)
 
+### Community 16 - "Cred"
+Cohesion: 0.10
+Nodes (10): storePasswordValue(), Security, Image, Cred, TestSideUsernameSecretBothSystems(), TestStoreSecretNilSafe(), TestUserSecretLiteralAndEnv(), placeholderSecretRef() (+2 more)
+
 ### Community 17 - "removeNamespace"
-Cohesion: 0.20
-Nodes (14): nsItemJSON(), nsList(), TestNamespaceOccupantsAreSortedAndLabelled(), TestNamespaceOccupantsRejectsUnreadableOutput(), TestNamespaceOccupantsRules(), TestRemoveNamespaceEmptyPromptsSeparately(), TestRemoveNamespaceNonTTYFailsFastNamingTheFlag(), TestRemoveNamespaceOccupiedLeavesItAlone() (+6 more)
+Cohesion: 0.16
+Nodes (18): nsItemJSON(), nsList(), TestNamespaceOccupantsAreSortedAndLabelled(), TestNamespaceOccupantsRejectsUnreadableOutput(), TestNamespaceOccupantsRules(), TestOwnedNamesCoversEverythingThisReleaseCreates(), TestRemoveNamespaceNonTTYFailsFastNamingTheFlag(), TestRemoveNamespaceOccupiedLeavesItAlone() (+10 more)
 
 ### Community 18 - "crypto/x509.Certificate"
 Cohesion: 0.10
-Nodes (32): readJKS(), SniffJKS(), build(), certAlias(), day(), dedupe(), encryptedKey(), entry() (+24 more)
+Nodes (34): joinAliases(), readJKS(), SniffJKS(), build(), certAlias(), day(), dedupe(), encryptedKey() (+26 more)
 
 ### Community 19 - "runAction"
-Cohesion: 0.29
-Nodes (19): runLifecycle(), runLogs(), allowCommandFlag(), collectFlagsAndDirs(), downloadDeployedImage(), envFlag(), flagExit(), loadEnvFile() (+11 more)
+Cohesion: 0.18
+Nodes (32): resolveTarget(), verbUsage(), runLifecycle(), runLogs(), allowCommandFlag(), collectFlagsAndDirs(), contains(), downloadDeployedImage() (+24 more)
 
 ### Community 21 - "Cmd"
-Cohesion: 0.13
-Nodes (12): clearScreen(), enableVirtualTerminal(), How the suite is built, applyCmdEnv(), applyCmdInput(), resolveArgv0(), regularFile(), TestHelperProcess() (+4 more)
+Cohesion: 0.12
+Nodes (11): clearScreen(), enableVirtualTerminal(), applyCmdEnv(), applyCmdInput(), resolveArgv0(), call, Cmd, fakeRunner (+3 more)
 
 ### Community 23 - "runner_test.go"
-Cohesion: 0.12
-Nodes (61): isClusterDefault(), isOurs(), cpusetMax(), currentUserName(), subIDCount(), subIDsFromFiles(), subIDWarnings(), fakeHostFiles() (+53 more)
+Cohesion: 0.13
+Nodes (49): isClusterDefault(), isOurs(), cpusetMax(), currentUserName(), subIDCount(), subIDsFromFiles(), subIDWarnings(), fakeHostFiles() (+41 more)
 
 ### Community 24 - "RenderQuadlet"
 Cohesion: 0.13
-Nodes (23): leaderLabels(), RenderQuadlet(), seconds(), secretMount(), systemdEnv(), fullInput(), minimalInput(), syslogInput() (+15 more)
+Nodes (22): leaderLabels(), RenderQuadlet(), seconds(), secretMount(), systemdEnv(), fullInput(), minimalInput(), syslogInput() (+14 more)
 
-### Community 25 - ".Run"
-Cohesion: 0.13
-Nodes (8): PodmanSecretCreate(), TestPodmanSecretCreateRejectsUnsafeCommand(), TestPodmanSecretCreateRemovesThenCreatesValueOnStdin(), TestPodmanSecretCreateReplacesInOneCall(), TestPodmanSecretCreateReportsCreateFailure(), TestPodmanSecretCreateSkipsCreateWhenRmFails(), fakeRunner, liveRunner
+### Community 25 - "attachRunner"
+Cohesion: 0.22
+Nodes (8): attached, attachRunner, fakeCall, fakeRunner, queuedResp, queueRunner, streamed, streamRunner
 
 ### Community 26 - "issueWith"
-Cohesion: 0.14
-Nodes (28): extraMQ(), extraSolace(), runExtra(), siteIssues(), TestConnRefSideRejectsExtraKeys(), TestExtraKeysCheckedOnConnectionsSessionAndDefaults(), TestExtraKeysCipherSuiteClashesWithCipher(), TestExtraKeysCredentialSpellingIsAnError() (+20 more)
+Cohesion: 0.13
+Nodes (29): extraMQ(), extraSolace(), runExtra(), siteIssues(), TestConnRefSideRejectsExtraKeys(), TestExtraKeysCheckedOnConnectionsSessionAndDefaults(), TestExtraKeysCipherSuiteClashesWithCipher(), TestExtraKeysCredentialSpellingIsAnError() (+21 more)
 
 ### Community 27 - ".stop"
 Cohesion: 0.19
 Nodes (15): newPipeReader(), progressErase(), TestNewProgressPicksOneRendering(), TestProgressOffAndNilWriteNothing(), TestProgressPauseHandsBackTheStream(), TestProgressSpinnerGoroutineAdvancesAndCountsSeconds(), TestProgressSpinnerNeverExceedsOneRow(), TestProgressSpinnerRewritesOneLineAndErases() (+7 more)
 
 ### Community 28 - "Defaults"
-Cohesion: 0.12
-Nodes (30): leaderMode(), synthWorkflows(), Defaults, Workflow, inlineSession(), leaderConnRef(), postureSites(), checkAllExtraKeys() (+22 more)
+Cohesion: 0.16
+Nodes (27): synthWorkflows(), Defaults, SameAPIPropertyKey(), TestSameAPIPropertyKey(), Workflow, checkSessionPosture(), checkValidateConflicts(), checkValidatePosture() (+19 more)
 
-### Community 29 - "main_test.go"
-Cohesion: 0.05
-Nodes (77): run(), captureStdout(), containsToken(), manyWorkflowsDir(), TestAbsPath(), TestAllowCommandFlagRejectedOnGenerateAndValidate(), TestAutoCompleteDispatchPrintsScript(), TestExamplesDefaultDir() (+69 more)
+### Community 29 - "run"
+Cohesion: 0.15
+Nodes (17): run(), manyWorkflowsDir(), TestAllowCommandFlagRejectedOnGenerateAndValidate(), TestExamplesDefaultDir(), TestExamplesWriteSkipForceThenGenerate(), TestGenerateConfigEmitWriteError(), TestGenerateConfigStdoutAndFileMatch(), TestGenerateConfigTargetAliasResolves() (+9 more)
 
 ### Community 30 - "4. Workflow files"
 Cohesion: 0.22
@@ -299,19 +317,19 @@ Nodes (9): 4.1 Top-level keys, 4.2 `solace:` side, 4.3 `mq:` side, 4.4 Reusing a
 
 ### Community 31 - "statusreport.go"
 Cohesion: 0.07
-Nodes (40): ApplyTop(), heapValue(), parseHeap(), TestApplyTop(), withUsed(), stateCell(), Banner(), banner() (+32 more)
+Nodes (39): heapValue(), parseHeap(), withUsed(), Banner(), banner(), Bytes(), canonicalRef(), Cores() (+31 more)
 
 ### Community 32 - "deploy_test.go"
-Cohesion: 0.05
-Nodes (81): Input, Instance, KV, PullSecret, StoreFile, storeItem, storeSource, yw (+73 more)
+Cohesion: 0.07
+Nodes (67): yw, needsQuote(), QuoteScalar(), envValueQuote(), leaderMode(), ManagementPort(), nameOnlySecret(), NamespaceManifest() (+59 more)
 
 ### Community 43 - "Runner"
-Cohesion: 0.26
-Nodes (21): actDocker(), actKubernetes(), actPodman(), emit(), errExit(), failAll(), failFast(), genConfig() (+13 more)
+Cohesion: 0.29
+Nodes (20): actDocker(), actKubernetes(), actPodman(), emit(), errExit(), failAll(), failFast(), genConfig() (+12 more)
 
 ### Community 44 - "storebuild_test.go"
-Cohesion: 0.16
-Nodes (43): CA(), KeyPKCS8(), PEM(), Validity(), TestCheckExistingStoreFromOpenSSL(), createdCA(), createdEnv(), hasIssue() (+35 more)
+Cohesion: 0.23
+Nodes (30): KeyPKCS8(), NotCA(), PEM(), Build(), aliases(), chain(), derOf(), hasWarning() (+22 more)
 
 ### Community 45 - "testcatalog_test.go"
 Cohesion: 0.32
@@ -326,8 +344,8 @@ Cohesion: 0.07
 Nodes (28): with, cache-from, cache-to, context, exit-code, fetch-depth, file, if-no-files-found (+20 more)
 
 ### Community 48 - "Kubernetes"
-Cohesion: 0.23
-Nodes (10): KubeOpts, SecretProbe, secretProbes(), TestKubernetesDeployApplyOnStdin(), TestKubernetesRejectsUnsafeCommand(), TestKubernetesRemoveUsesDeleteVerb(), TestKubernetesUnknownAction(), checkRetiredCreateNames() (+2 more)
+Cohesion: 0.13
+Nodes (17): Input, KV, PullSecret, StoreFile, KubeOpts, SecretProbe, secretProbes(), TestKubernetesDeployApplyOnStdin() (+9 more)
 
 ### Community 49 - "Command Reference Details"
 Cohesion: 0.10
@@ -341,77 +359,81 @@ Nodes (8): solmq-conn-util.bash script, _solmq_conn_util(), _solmq_conn_util_fla
 Cohesion: 0.12
 Nodes (19): acc, Binder, JMSBinding, MQBinder, SolaceBinder, SolaceBinding, appendPassthrough(), binderOwner() (+11 more)
 
-### Community 52 - "Context"
-Cohesion: 0.09
-Nodes (32): ParseRunAs(), parseRunAsID(), TestDefaultRunAsIsNonRootAndParses(), TestParseRunAs(), badAffinityNode(), checkContainerStores(), checkContainerTarget(), checkDocker() (+24 more)
+### Community 52 - "validate.go"
+Cohesion: 0.07
+Nodes (61): checkStoreDefinition(), badAffinityNode(), checkContainerResources(), checkContainerStores(), checkContainerTarget(), checkCred(), checkDefaultsCredentials(), CheckDeployCommand() (+53 more)
 
 ### Community 54 - "Application"
-Cohesion: 0.10
-Nodes (39): Opts, Build(), TestApplyStatusAccessCarriesOperatorRoles(), TestApplyStatusAccessExposureIsFixed(), TestBuildCreatedStores(), TestBuildLeaderElectionSharesBinderSecretNames(), TestBuildMQKeystoreOnlyBundle(), TestBuildMQmTLSBundle() (+31 more)
+Cohesion: 0.09
+Nodes (37): Application(), blockKeys(), buildRich(), lineDiff(), renderLeaderFixture(), TestApplicationBlockScalarPassthrough(), TestApplicationConfigImport(), TestApplicationEmitsExactlyTheToolManagedKeys() (+29 more)
 
 ### Community 55 - "instanceSession"
-Cohesion: 0.13
-Nodes (31): anyIndex(), configuredInstanceName(), engineNames(), instanceCandidates(), instanceNoun(), isIndex(), kubeDiscovery(), namedInstance() (+23 more)
+Cohesion: 0.15
+Nodes (27): anyIndex(), configuredInstanceName(), engineNames(), instanceCandidates(), instanceNoun(), isIndex(), kubeDiscovery(), namedInstance() (+19 more)
 
 ### Community 56 - "certfixture.go"
-Cohesion: 0.11
-Nodes (29): Key, Option, params, Trusted, AsCA(), DER(), Cert, Issue() (+21 more)
+Cohesion: 0.13
+Nodes (24): Key, Option, params, Trusted, AsCA(), DER(), Cert, Issue() (+16 more)
 
 ### Community 57 - "renderCommandsDoc"
-Cohesion: 0.24
-Nodes (10): abbrevFlagByShort(), abbrevTable(), addTargetAbbreviations(), countCells(), modeledAbbreviations(), renderedAbbreviations(), TestAbbreviationDocCoversModel(), TestAbbreviationDocTableShape() (+2 more)
+Cohesion: 0.13
+Nodes (20): abbrevFlagByShort(), abbrevTable(), addTargetAbbreviations(), countCells(), modeledAbbreviations(), renderedAbbreviations(), TestAbbreviationDocCoversModel(), TestAbbreviationDocTableShape() (+12 more)
 
 ### Community 58 - "verbUsage"
-Cohesion: 0.18
-Nodes (26): assertHelpWidth(), assertNoAliases(), TestCommandsModelMatchesUsage(), TestInvocationTargetArgs(), TestVerbUsagePages(), flagEntries(), flagsLine(), flagSpan() (+18 more)
+Cohesion: 0.20
+Nodes (16): assertHelpWidth(), assertNoAliases(), TestCommandsModelMatchesUsage(), TestVerbUsagePages(), flagEntries(), pad(), targetEntries(), usageText() (+8 more)
 
 ### Community 59 - "maven_test.go"
 Cohesion: 0.22
 Nodes (37): TestDownloadMQOmitsAgainstTheDeployedLine(), TestDownloadSyslogEncoderFollowsConnectorLine(), TestDownloadSyslogWithNoReleaseOnTheLineIsSystemic(), metadataURL(), pomURL(), resolveClosure(), assertClosure(), dep() (+29 more)
 
 ### Community 60 - "write"
-Cohesion: 0.06
-Nodes (62): TestLifecycleVerbsActInPlace(), TestLifecycleVerbsRefuseBeforeActing(), downloadEnvWithImage(), podmanEnv(), podmanEnvSudo(), podmanQuadletHome(), TestAllowCommandFlagBadValueExitsUsageError(), TestAllowCommandFlagRepeatableThreadsToRunner() (+54 more)
+Cohesion: 0.13
+Nodes (40): TestLifecycleVerbsActInPlace(), podmanEnv(), podmanQuadletHome(), TestAllowCommandFlagRepeatableThreadsToRunner(), TestDeployDockerPreflightFailureStopsBeforeWrite(), TestDeployDockerRefusesAMissingStoreFile(), TestDeployDockerSeamChildEnvCarriesCredentials(), TestDeployDockerSeamFailedRunLeavesNoComposeFile() (+32 more)
 
 ### Community 61 - "decodeCreate"
-Cohesion: 0.20
-Nodes (8): decodeCreate(), TestCredCreateRemovedKeys(), CredCreate, CredentialsSecret, Deployment, StoreCreate, StoresSecret, Toleration
+Cohesion: 0.18
+Nodes (9): decodeCreate(), TestCredCreateRemovedKeys(), checkTolerations(), CredCreate, CredentialsSecret, Deployment, StoreCreate, StoresSecret (+1 more)
 
 ### Community 63 - "parse_test.go"
-Cohesion: 0.12
-Nodes (25): EngineNamesByImage(), ObjectExists(), ParseApplication(), ParsePods(), SecretDataKeys(), splitKV(), keys(), TestEngineNamesByImage() (+17 more)
+Cohesion: 0.09
+Nodes (31): ApplyStats(), ApplyTop(), ObjectExists(), ParseApplication(), ParseInspect(), ParsePods(), SecretDataKeys(), splitKV() (+23 more)
 
 ### Community 64 - "libs/image_test.go"
 Cohesion: 0.29
 Nodes (12): loadImageLibs(), splitJarBasename(), TestEmbeddedListsMatchTheirConnectorLine(), TestEmbeddedOmitListFullyParses(), TestLoadImageLibsBadPathIsError(), TestLoadImageLibsEmbeddedDefault(), TestLoadImageLibsSkipsCommentsAndBlankLines(), TestLoadImageLibsSkipsUnsplittableLineWithoutFailing() (+4 more)
 
 ### Community 65 - "Resolver"
-Cohesion: 0.10
-Nodes (36): DockerExisting, DockerStore, PodmanFile, StoreBuild, StoreUse, TestResolvePodmanFilesOpensExistingStores(), b64(), TestResolvePodmanFiles() (+28 more)
+Cohesion: 0.15
+Nodes (28): DockerStore, PodmanFile, StoreBuild, StoreUse, TestResolvePodmanFiles(), TestResolveStores(), kubeStoresSizeError(), podmanSecretSizeError() (+20 more)
+
+### Community 66 - "CA"
+Cohesion: 0.19
+Nodes (20): CA(), Validity(), TestCheckExistingStoreFromOpenSSL(), TestResolvePodmanFilesOpensExistingStores(), b64(), TestSelectedStoreIsTheRequestOnKubernetes(), createdCA(), createdEnv() (+12 more)
 
 ### Community 67 - "ScriptInstalled"
-Cohesion: 0.15
-Nodes (13): ExecArgv(), InstallScript(), RunStatusScript(), TestExecArgvPerPlatform(), TestExecArgvRefusesATTYWithoutStdin(), TestExecArgvUnknownPlatform(), TestInstallScriptArgv(), TestInstallScriptPassesScriptOnStdinNotArgv() (+5 more)
+Cohesion: 0.11
+Nodes (18): ExecArgv(), InstallScript(), RunStatusScript(), ScriptInstalled(), TestExecArgvPerPlatform(), TestExecArgvRefusesATTYWithoutStdin(), TestExecArgvUnknownPlatform(), TestInstallScriptArgv() (+10 more)
 
-### Community 68 - "Image"
-Cohesion: 0.18
-Nodes (9): dockerConfigJSON(), TestResolveCredentials(), ResolveCredentials(), resolvePullSecret(), decodeAuths(), TestDockerConfigJSON(), TestDockerConfigJSONEscapesAwkwardValues(), TestResolvePullSecret() (+1 more)
+### Community 68 - "gen.Resolver"
+Cohesion: 0.11
+Nodes (18): SecretRef, dockerConfigJSON(), TestResolveCredentials(), TestResolveStatusPasswordEmptyEnvFallsBackToRand(), TestResolveStatusPasswordEnvOverride(), TestResolveStatusPasswordFixedRand(), TestResolveStatusPasswordRandError(), podmanSecretRefs() (+10 more)
 
 ### Community 69 - "time.Time"
-Cohesion: 0.09
-Nodes (27): ApplyStats(), connectorIndex(), digestFrom(), engineComponents(), exitCode(), healthStatus(), instanceFromInspect(), instanceFromPod() (+19 more)
+Cohesion: 0.12
+Nodes (21): connectorIndex(), digestFrom(), engineComponents(), exitCode(), healthStatus(), instanceFromInspect(), instanceFromPod(), kubeItems() (+13 more)
 
 ### Community 70 - "statusreport/render.go"
-Cohesion: 0.14
-Nodes (20): DockerStorePlaceholders(), TestDockerStorePlaceholders(), groupOf(), JSON(), namespaceScope(), noteLine(), Render(), renderApplication() (+12 more)
+Cohesion: 0.20
+Nodes (18): DockerStorePlaceholders(), TestDockerStorePlaceholders(), View, groupOf(), JSON(), namespaceScope(), noteLine(), Render() (+10 more)
 
 ### Community 71 - "statusreport/render_test.go"
-Cohesion: 0.24
-Nodes (15): assertNoticeAtTop(), TestSupportNoticeInGeneratedDocs(), render(), sample(), TestJSONEmptyRunIsAnEmptyList(), TestJSONIsTheSameModelTheTablesRender(), TestRenderApplicationViewBasicAndDetails(), TestRenderContainerViewAllNamespacesLeadsWithNamespace() (+7 more)
+Cohesion: 0.22
+Nodes (16): assertNoticeAtTop(), TestSupportNoticeInGeneratedDocs(), render(), sample(), TestJSONEmptyRunIsAnEmptyList(), TestJSONIsTheSameModelTheTablesRender(), TestRenderApplicationViewBasicAndDetails(), TestRenderContainerViewAllNamespacesLeadsWithNamespace() (+8 more)
 
-### Community 72 - "Env"
-Cohesion: 0.24
-Nodes (10): removeTarget(), PodmanServiceName(), workflowsFromRaw(), JavaOptions, Instance, Env, ExtraHost, rawEnv (+2 more)
+### Community 72 - "mq"
+Cohesion: 0.11
+Nodes (17): channel, cipher, conn-name, key-alias, keystore, password-env, queue, queue-manager (+9 more)
 
 ### Community 73 - "solmq-conn-util configuration reference"
 Cohesion: 0.10
@@ -422,8 +444,8 @@ Cohesion: 0.18
 Nodes (23): isYAML(), matchStar(), sameFile(), Scan(), bases(), TestIsYAML(), TestMatchStar(), TestScanEmptyPatternDefaultsToStar() (+15 more)
 
 ### Community 75 - "podmanDeploy"
-Cohesion: 0.09
-Nodes (35): hostChecks(), podmanDeploy(), podmanRemove(), previousStoreSecrets(), podmanHostChecks(), podmanLiveChecks(), podmanResourceProblems(), TestPodmanResourceProblems() (+27 more)
+Cohesion: 0.12
+Nodes (26): podmanDeploy(), podmanRemove(), previousStoreSecrets(), PodmanPlan, TestPodmanFileSecretNames(), TestPodmanUnitStoreSecrets(), PodmanFileSecretNames(), PodmanSecretStoreName() (+18 more)
 
 ### Community 76 - "Writer"
 Cohesion: 0.33
@@ -437,29 +459,29 @@ Nodes (8): TestAbbreviationDocInSync(), normLF(), TestCommandsDocInSync(), TestC
 Cohesion: 0.25
 Nodes (8): imageSatisfies(), TestImageSatisfies(), TestValidateImageVersionQualifiers(), trimJarClassifier(), validateImageVersion(), versionComponent(), imageLibs, loadedImageLibs
 
-### Community 79 - "Model"
-Cohesion: 0.15
-Nodes (18): Binding, WorkflowEnable, built, binderNames(), binderOf(), eqStrs(), TestBinderDedupAcrossWorkflows(), TestConnRefDedupCollapsesToOneBinder() (+10 more)
+### Community 79 - "Build"
+Cohesion: 0.08
+Nodes (33): Model, Opts, applyStatusAccess(), Build(), containsSub(), TestApplyStatusAccessAppendsAfterExistingUsers(), TestApplyStatusAccessExposureIsFixed(), TestApplyStatusAccessNoOperatorUsers() (+25 more)
 
 ### Community 80 - "runner_test.go"
-Cohesion: 0.06
-Nodes (58): canIDenied(), Preflight(), ScriptInstalled(), attachFiles(), contains(), helperProcessArgv(), readFile(), TestDockerImageCommand() (+50 more)
+Cohesion: 0.05
+Nodes (59): How the suite is built, PodmanSecretCreate(), attachFiles(), contains(), helperProcessArgv(), readFile(), regularFile(), TestDockerImageCommand() (+51 more)
 
 ### Community 81 - "createdStoreDockerSpec"
 Cohesion: 0.38
 Nodes (7): createdStoreDockerSpec(), envValue(), imageStartReply(), TestDeployDockerCarriesCreatedStores(), TestDeployDockerPullsAnImageItCannotInspect(), TestDeployDockerRefusesAnImageStartingOtherwise(), TestRemoveDockerNeedsNoCreatedStoreSources()
 
 ### Community 82 - ".step"
-Cohesion: 0.14
-Nodes (10): newProgress(), progressElapsed(), progressTrim(), actStatus(), watchStatus(), View, progress, progressMode (+2 more)
+Cohesion: 0.13
+Nodes (9): newProgress(), progressElapsed(), progressTrim(), actStatus(), watchStatus(), progress, progressMode, statusOpts (+1 more)
 
 ### Community 83 - "maven.go"
 Cohesion: 0.11
 Nodes (32): acceptDependency(), compareVersions(), compareVersionSegment(), coordKey(), extractProperties(), fetchPOM(), groupPath(), highestStable() (+24 more)
 
 ### Community 85 - "jks.go"
-Cohesion: 0.18
-Nodes (6): jksCert(), joinAliases(), sniff(), TestSniff(), format, jksKey
+Cohesion: 0.20
+Nodes (4): jksCert(), sniff(), TestSniff(), format
 
 ### Community 86 - "solmq-conn-util operations reference"
 Cohesion: 0.15
@@ -470,24 +492,24 @@ Cohesion: 0.11
 Nodes (25): defaultClient(), downloadOne(), downloadWithVerification(), fetchSHA1Sidecar(), Input, Report, isRedirectStatus(), parseSHA1Sidecar() (+17 more)
 
 ### Community 88 - "TestSelectsStores"
-Cohesion: 0.67
-Nodes (4): kubeNoSecrets(), TestCredentialsNotWiredIsAnError(), TestCredentialsWiredNoError(), vSolacePlainTCP()
+Cohesion: 0.40
+Nodes (6): kubeNoSecrets(), TestCredentialsFoundOutsideAWorkflowSide(), TestCredentialsNotWiredIsAnError(), TestCredentialsWiredNoError(), TestNoCredentialsNoError(), vSolacePlainTCP()
 
 ### Community 89 - ".name"
 Cohesion: 0.31
 Nodes (7): builtinList(), listRanges(), omitListProvenance(), TestBuiltinList(), TestBuiltinListPicksTheNearestLine(), TestEmbeddedListRange(), embeddedList
 
 ### Community 90 - "solaceSide"
-Cohesion: 0.20
-Nodes (20): propsNode(), TestApplyStatusAccessAppendsAfterExistingUsers(), TestApplyStatusAccessNoOperatorUsers(), TestBuildCarriesEachWorkflowsTransformBlocks(), binderOfKind(), extraWF(), TestBuildCarriesExtraKeysOntoBothBinders(), TestBuildDropsExtraKeysTheToolManages() (+12 more)
+Cohesion: 0.26
+Nodes (16): propsNode(), TestApplyStatusAccessCarriesOperatorRoles(), TestBuildCarriesEachWorkflowsTransformBlocks(), TestBuildSolaceBinderPassesValidateCertificateThrough(), binderOfKind(), extraWF(), TestBuildCarriesExtraKeysOntoBothBinders(), TestBuildDropsExtraKeysTheToolManages() (+8 more)
 
-### Community 91 - "GenerateDocker"
-Cohesion: 0.14
-Nodes (20): Mount, 7. Container posture, mount, Request, Resolver, TestParseExpandsNonCredentialAndWarnsOnUnsetDefaultless(), TestTargetMounts(), GenerateDocker() (+12 more)
+### Community 91 - "runAsOf"
+Cohesion: 0.33
+Nodes (6): TestRunAsOfRefusesWhatValidateRefuses(), runAsOf(), ParseRunAs(), parseRunAsID(), TestDefaultRunAsIsNonRootAndParses(), TestParseRunAs()
 
 ### Community 92 - "SolaceProps"
-Cohesion: 0.15
-Nodes (17): Store, StoreSecret, TestStoreSecretNilSafe(), SolaceProps(), defaults(), existing(), TestSolacePropsAlwaysWritePKCS12(), TestSolacePropsSkipsSecretRefWhenNothingSelected() (+9 more)
+Cohesion: 0.12
+Nodes (20): Store, StoreSecret, StoreSources, TestStoreSecretParses(), SolaceProps(), defaults(), existing(), keys() (+12 more)
 
 ### Community 93 - "env.yaml"
 Cohesion: 0.11
@@ -498,24 +520,24 @@ Cohesion: 0.16
 Nodes (20): Expand(), expandMap(), expandString(), expandValue(), lookupOf(), TestExpandBareDollarVarUntouched(), TestExpandBracedVar(), TestExpandCredentialFieldLeftAlone() (+12 more)
 
 ### Community 95 - "FormatScalar"
-Cohesion: 0.22
-Nodes (7): TestMergeProp(), TestNodeToProps(), TestMergePropNestedValues(), TestSameNode(), mergeProp(), nodeToProps(), sameNode()
+Cohesion: 0.28
+Nodes (8): TestFormatScalarQuoting(), TestMergeProp(), TestNodeToProps(), TestMergePropNestedValues(), FormatScalar(), mergeProp(), nodeToProps(), sameNode()
 
 ### Community 96 - "solmq-conn-util design notes"
-Cohesion: 0.18
-Nodes (11): 10. Status, logs and cli, 11. download jar, 1. Architecture, 2. CLI, 4. Kubernetes, 5. Docker, 6. Podman, 8. TLS (+3 more)
+Cohesion: 0.15
+Nodes (13): 10. Status, logs and cli, 11. download jar, 13. Open questions against the 3.2.4 reference, 1. Architecture, 2. CLI, 3. Deploy execution, 4. Kubernetes, 5. Docker (+5 more)
 
-### Community 98 - "dispatch"
-Cohesion: 0.07
-Nodes (65): dispatch(), captureStderr(), TestCliEngineArgvShape(), TestCliIndexSelectsFromTheSortedList(), TestCliKubernetesArgvShape(), TestCliNeedsAnAttachingRunner(), TestCliOneShotAttachesStdinWhenSomethingIsPiped(), TestCliOneShotRunsTheCommandWithNoTerminal() (+57 more)
+### Community 98 - "main_test.go"
+Cohesion: 0.04
+Nodes (132): TestLifecycleVerbsRefuseBeforeActing(), dispatch(), captureStderr(), captureStdout(), containsToken(), downloadEnvWithImage(), podmanEnvSudo(), TestAbsPath() (+124 more)
 
 ### Community 100 - "TestDownloadSetMapMatchesModel"
 Cohesion: 0.60
 Nodes (6): assertSameNameSet(), keySet(), nameSet(), TestDispatchHandlersMatchModel(), TestDownloadSetMapMatchesModel(), TestPlatformMapsCoverThreeNames()
 
-### Community 101 - "SafeToken"
-Cohesion: 0.12
-Nodes (15): 3. Deploy execution, CheckDeployCommand(), checkImage(), checkSecurityUserRoles(), TestCheckDeployCommandAcceptReject(), TestCheckDeployCommandEndOfFlagsMarkerMidCommand(), TestCheckDeployCommandErrorTexts(), TestSafeActuatorUser() (+7 more)
+### Community 101 - "mq"
+Cohesion: 0.11
+Nodes (17): channel, cipher, conn-name, key-alias, keystore, password-env, queue, queue-manager (+9 more)
 
 ### Community 102 - "env"
 Cohesion: 0.18
@@ -530,20 +552,20 @@ Cohesion: 0.16
 Nodes (15): pkcs12, existing, password-env, existing, password-env, existing, password-env, existing (+7 more)
 
 ### Community 105 - "RunAsID"
-Cohesion: 0.09
-Nodes (24): fileOwner(), fileOwner(), dockerHostChecks(), missingStoreFiles(), mountChecks(), podmanReader(), rootlessIDs(), sharedIDs() (+16 more)
+Cohesion: 0.12
+Nodes (26): hostChecks(), dockerHostChecks(), missingStoreFiles(), mountChecks(), podmanHostChecks(), podmanReader(), rootlessIDs(), sharedIDs() (+18 more)
 
 ### Community 106 - ".add"
-Cohesion: 0.33
-Nodes (12): YAMLKind(), checkContentType(), checkMisplacedTransform(), checkPayloadBlock(), checkTransform(), checkTransformExpressions(), checkTransformHeaders(), checkTransformItem() (+4 more)
+Cohesion: 0.28
+Nodes (13): YAMLKind(), checkContentType(), checkMisplacedTransform(), checkPayloadBlock(), checkTransform(), checkTransformEnabled(), checkTransformExpressions(), checkTransformHeaders() (+5 more)
 
 ### Community 107 - "Getting started with solmq-conn-util"
 Cohesion: 0.25
 Nodes (8): 1. Install, 2. Write a spec, 3. Validate and preview, 4. Add a platform section, 5. Deploy, 6. Check, read logs, tear down, Getting started with solmq-conn-util, Where next
 
 ### Community 108 - "yw"
-Cohesion: 0.25
-Nodes (16): TestFormatScalarQuoting(), FormatScalar(), blockIndicator(), Node(), q(), renderBundles(), renderCloudStream(), renderConnector() (+8 more)
+Cohesion: 0.15
+Nodes (24): Binding, Session, WorkflowEnable, built, Bundle, LeaderElectionModel, Management, Model (+16 more)
 
 ### Community 109 - "solmq-conn-util troubleshooting"
 Cohesion: 0.22
@@ -561,21 +583,21 @@ Nodes (12): connections, mq-archive, prod-solace, mq, channel, cipher, conn-name
 Cohesion: 0.67
 Nodes (3): javaCtx(), TestJavaOptionsAcceptsJVMSyntax(), TestJavaOptionsRejectsWhatThePlatformsReadDifferently()
 
-### Community 114 - "Env"
-Cohesion: 0.40
-Nodes (5): instanceCommand(), instanceNamespace(), loadInstanceEnv(), resolveInstanceSession(), instanceRequest
+### Community 114 - "resolveInstanceSession"
+Cohesion: 0.23
+Nodes (11): instanceCommand(), instanceNamespace(), loadInstanceEnv(), resolveInstanceSession(), actShell(), attachShell(), checkShellFlags(), ignoreInterruptWhileAttached() (+3 more)
 
 ### Community 115 - "GeneratePodman"
-Cohesion: 0.11
-Nodes (41): File, synthTLSWorkflowFiles(), synthWorkflowFiles(), TestConfigCarriesSecurityUserRoles(), TestConfigNoSecretsLeak(), TestConfigNumbersWorkflowsInLsOrder(), TestGenerateDockerBasics(), TestGenerateDockerCarriesStatusScript() (+33 more)
+Cohesion: 0.08
+Nodes (42): Mount, 7. Container posture, mount, synthTLSWorkflowFiles(), TestGenerateDockerBasics(), TestGenerateDockerCarriesStatusScript(), TestGenerateExtraHostsAndResourcesReachEachPlatform(), TestGenerateJavaOptionsReachEveryPlatform() (+34 more)
 
 ### Community 116 - "buildLeaderElection"
-Cohesion: 0.15
-Nodes (17): leaderNameFn, secretFn, Session, applyStatusAccess(), buildBundle(), buildLeaderElection(), dropManaged(), TestBuildLeaderElection() (+9 more)
+Cohesion: 0.23
+Nodes (12): leaderNameFn, secretFn, buildBundle(), buildLeaderElection(), TestBuildLeaderElection(), TestBuildLeaderElectionSessionPassthroughCollision(), TestBuildSeparateStoresPerConnection(), testSecretRef() (+4 more)
 
 ### Community 117 - "defsWithStores"
-Cohesion: 0.24
-Nodes (19): TestClusterOnlyStoreNeedsAHostSource(), TestRetiredStoresBlockTiers(), tlsSelectingWF(), certsOf(), defsWithStores(), leWorkflows(), mgmtSide(), TestDeployNameTooLong() (+11 more)
+Cohesion: 0.11
+Nodes (28): registryImage(), retiredNamesKube(), TestDerivedNamesMustFitALabel(), TestRetiredCreateNamesNeedAKey(), TestRetiredCreateNamesReportedOnlyByValidate(), TestClusterOnlyStoreNeedsAHostSource(), TestConnectionDefinitionValidation(), TestNoStoresWiringWarning() (+20 more)
 
 ### Community 118 - "7. status"
 Cohesion: 0.29
@@ -585,9 +607,9 @@ Nodes (7): 7.1 Container view, 7.2 Application view, 7.3 Installing the status s
 Cohesion: 0.18
 Nodes (11): env, DOCKERFILE, NO_COLOR, PLATFORMS, env, if, needs, outputs (+3 more)
 
-### Community 120 - "Docker"
-Cohesion: 0.24
-Nodes (10): TestDockerRejectsUnsafeCommand(), TestDockerUnknownAction(), TestDockerUpAndDown(), applyDockerDefaults(), Docker, ImagePullSecret, LibsMount, Secrets (+2 more)
+### Community 120 - "Env"
+Cohesion: 0.09
+Nodes (29): Instance, TestDockerRejectsUnsafeCommand(), TestDockerUnknownAction(), TestDockerUpAndDown(), workflowsFromRaw(), JavaOptions, applyDockerDefaults(), applyPodmanDefaults() (+21 more)
 
 ### Community 121 - "solmq-conn-util abbreviations"
 Cohesion: 0.33
@@ -622,16 +644,16 @@ Cohesion: 0.50
 Nodes (4): Commands, Documentation, Quick start, solmq-conn-util -- Solace IBM MQ Connector config generator and deployer
 
 ### Community 129 - "Side"
-Cohesion: 0.09
-Nodes (22): fixedLeaderNames(), TLSConfig, TestLeaderElectionEffectiveMode(), TestTLSConfigStoreLookup(), TestResolveCarriesTheConnectionsExtraKeys(), Side, TestConnRefSideMayTuneBinding(), TestResolveConnRef() (+14 more)
+Cohesion: 0.13
+Nodes (18): fixedLeaderNames(), leaderSession(), TLSConfig, TestLeaderElectionEffectiveMode(), TestTLSConfigStoreLookup(), Side, TestConnRefSideMayTuneBinding(), TestResolveConnRef() (+10 more)
 
 ### Community 130 - "leader-election"
 Cohesion: 0.22
 Nodes (9): back-off-initial-interval, back-off-max-interval, back-off-multiplier, max-attempts, leader-election, conn-ref, fail-over, mode (+1 more)
 
-### Community 131 - "checkValidatePosture"
-Cohesion: 0.44
-Nodes (8): checkSessionPosture(), checkValidateConflicts(), checkValidatePosture(), isTCPSHost(), stated(), statedOff(), statedText(), validateLiteral()
+### Community 131 - "Config"
+Cohesion: 0.24
+Nodes (17): Config(), issuesContain(), synthWorkflowFiles(), TestConfigCarriesExtraKeysEndToEnd(), TestConfigCarriesSecurityUserRoles(), TestConfigNoSecretsLeak(), TestConfigNumbersWorkflowsInLsOrder(), TestConfigRejectsExtraKeysBesideConnRef() (+9 more)
 
 ### Community 132 - "kubernetes"
 Cohesion: 0.25
@@ -649,57 +671,109 @@ Nodes (7): connectorRelease(), imageNameTag(), releaseTag(), TestConnectorReleas
 Cohesion: 0.33
 Nodes (6): 9.1 Keys common to every platform, 9.2 kubernetes, 9.3 docker, 9.4 podman, 9.5 Run-as and hardening, 9. Platform sections
 
-### Community 136 - "WriteFile"
-Cohesion: 0.33
-Nodes (5): TestWriteFileCreatesDirsAndMode(), TestWriteFileDoesNotTightenExistingFileMode(), TestWriteFileParentIsFileReturnsError(), TestWriteFileTargetIsDirectoryReturnsError(), WriteFile()
+### Community 136 - "Solace PubSub+ Connector for IBM MQ — Configuration Guide"
+Cohesion: 0.12
+Nodes (15): 11. Spring SSL Bundles, 13. Logging, 14. JVM System Properties, 15. Environment Variable Overrides, 3. Spring Cloud Stream — Binders, 4. Spring Cloud Stream — Bindings (Workflows), 5. JMS Binder Options, 8. Solace Connector — Workflow Configuration (+7 more)
 
 ### Community 137 - "docker"
 Cohesion: 0.33
 Nodes (6): docker, command, name, ports, project-name, restart
 
-### Community 138 - "Input"
-Cohesion: 0.33
-Nodes (6): podmanSecretRefs(), toPodmanMount(), FileSecret, Input, Mount, SecretRef
+### Community 138 - "Preflight"
+Cohesion: 0.12
+Nodes (15): canIDenied(), canIProbe(), Preflight(), TestPreflightDockerArgvIsInfo(), TestPreflightExtraAllowedThreadsThrough(), TestPreflightFailureWrapsPlatformHint(), TestPreflightKubernetesArgvDeployNoNamespace(), TestPreflightKubernetesArgvRemoveWithNamespace() (+7 more)
 
 ### Community 139 - "podman"
 Cohesion: 0.40
 Nodes (5): podman, command, name, ports, restart
 
-### Community 140 - "XML"
-Cohesion: 0.40
-Nodes (5): syslogXML(), TestBothConfigsReadTheSameThreeProperties(), TestXMLDefaultsToUDP(), TestXMLPicksTheAppenderTheProtocolNames(), XML()
+### Community 140 - "The spec generator (`solmq-conn-util-generator.html`)"
+Cohesion: 0.21
+Nodes (13): The spec generator (`solmq-conn-util-generator.html`), defaultsFromRaw(), applyDest(), nodePtr(), presentBlock(), rawDefaults, rawLeader, rawManagement (+5 more)
 
 ### Community 141 - "solmq-conn-util -- development guide"
 Cohesion: 0.50
 Nodes (4): Build, Release checklist, Release (CI), solmq-conn-util -- development guide
 
-### Community 142 - "TestBuildLeaderElectionWarningsReachBuild"
-Cohesion: 0.50
-Nodes (4): containsSub(), TestBuildCipherConflictWarning(), TestBuildLeaderElectionWarningsReachBuild(), TestBuildMessageLoopWarning()
+### Community 142 - "vt_windows.go"
+Cohesion: 0.22
+Nodes (3): fileOwner(), fileOwner(), enableVirtualTerminal()
 
-### Community 143 - "TestRetiredCreateNamesReportedOnlyByValidate"
+### Community 143 - "17. Framework Overrides and Other Settings Outside the Metadata"
+Cohesion: 0.25
+Nodes (8): 17.1 Framework default overrides, 17.2 Connector id and log rate limiting, 17.3 JMS listener receive timeout, 17.4 Launcher settings (`loader.*`), 17.5 Profiles and logback variables, 17.6 `endpoint-access.custom-filters`, 17.7 Keys not enumerated here, 17. Framework Overrides and Other Settings Outside the Metadata
+
+### Community 144 - "YAML & Spring Boot Essentials (For Non-Spring Users)"
+Cohesion: 0.25
+Nodes (8): Converting YAML Keys to Environment Variables, Property Placeholders (`${}`), Property Precedence (Highest → Lowest), Relaxed Binding (kebab-case vs camelCase), Single Binder vs Multi-Binder Syntax, The `undefined` Binder, YAML Indentation, YAML & Spring Boot Essentials (For Non-Spring Users)
+
+### Community 145 - "TestGeneratorPageKnownKeysInSync"
+Cohesion: 0.38
+Nodes (7): dropManaged(), pageKeyList(), TestGeneratorPageKnownKeysInSync(), CredentialKeys(), KnownKeys(), TestToolManagedKeysAreSchemaKeys(), ToolManagedKeys()
+
+### Community 146 - "TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite"
+Cohesion: 0.40
+Nodes (6): hostInfoJSON(), podmanLiveEnv(), TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite(), TestPodmanLiveChecks(), TestValidatePodmanHostProbesAreOptional(), TestValidateReportsPodmanHostProblems()
+
+### Community 147 - "Verification Checklist"
+Cohesion: 0.33
+Nodes (6): 1. Mechanical diff against the bundled property catalog (recommended), 2. Live actuator introspection (verifies the JSON samples in [Section 12](#12-spring-actuator--management-endpoint)), 3. GitHub source spot-check, 4. Transform-expression smoke test (for [Section 8](#8-solace-connector--workflow-configuration)), Verification Checklist, What to update after verifying
+
+### Community 148 - "12. Spring Actuator / Management Endpoint"
+Cohesion: 0.40
+Nodes (5): 12. Spring Actuator / Management Endpoint, Connector Metrics, Sample Responses, Solace Binder Health Statuses, Solace Binder Metrics
+
+### Community 149 - "10. Solace Connector — Management & Leader Election"
+Cohesion: 0.50
+Nodes (4): 10. Solace Connector — Management & Leader Election, Active-Standby Configuration, Failover Configuration, Leader Election Mode
+
+### Community 150 - "2. IBM MQ Connection"
+Cohesion: 0.50
+Nodes (4): 2. IBM MQ Connection, Additional Properties (`additional-properties`), Core Connection Properties, JNDI Configuration (Alternative to Manual)
+
+### Community 151 - "Solace Message Headers Reference"
+Cohesion: 0.50
+Nodes (4): Header availability in transform expressions, Solace Binder Headers (`solace_scst_*`), Solace Message Headers Reference, Solace Message Headers (`solace_*`)
+
+### Community 152 - "EngineInspectJSON"
+Cohesion: 0.50
+Nodes (4): EngineInspectJSON(), TestEngineInspectJSONArgv(), TestEngineInspectJSONFailureNamesTheTargets(), TestEngineInspectJSONNoNamesIsAnErrorAndRunsNothing()
+
+### Community 153 - "16. Spring Profiles & Config Locations"
 Cohesion: 0.67
-Nodes (3): registryImage(), retiredNamesKube(), TestRetiredCreateNamesReportedOnlyByValidate()
+Nodes (3): 16. Spring Profiles & Config Locations, Config File Locations, Spring Profiles
+
+### Community 154 - "1. Solace Event Broker Connection"
+Cohesion: 0.67
+Nodes (3): 1. Solace Event Broker Connection, Core Connection Properties, Solace API Properties (`api-properties`)
+
+### Community 155 - "6. JMS Binding-Level Options (Consumer & Producer)"
+Cohesion: 0.67
+Nodes (3): 6. JMS Binding-Level Options (Consumer & Producer), Consumer Options, Producer Options
+
+### Community 156 - "7. Solace Binding-Level Options (Consumer & Producer)"
+Cohesion: 0.67
+Nodes (3): 7. Solace Binding-Level Options (Consumer & Producer), Consumer Options, Producer Options
 
 ## Knowledge Gaps
 - **11 isolated node(s):** `github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn`, `NO_COLOR`, `internal/consolidate`, `internal/deploy`, `internal/gen` (+6 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 348 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **20 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 426 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **18 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `solmq-conn-util test catalogue` connect `solmq-conn-util test catalogue` to `Cmd`, `runner_test.go`?**
-  _High betweenness centrality (0.025) - this node is a cross-community bridge._
+- **Why does `JKS()` connect `certfixture.go` to `Solace PubSub+ Connector for IBM MQ — Configuration Guide`, `1. Solace Event Broker Connection`, `storebuild_test.go`, `CA`?**
+  _High betweenness centrality (0.056) - this node is a cross-community bridge._
 - **Are the 152 inferred relationships involving `dispatch()` (e.g. with `TestLifecycleVerbsActInPlace()` and `TestLifecycleVerbsRefuseBeforeActing()`) actually correct?**
   _`dispatch()` has 152 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn`, `NO_COLOR`, `internal/consolidate` to the rest of the system?**
   _11 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `main.go` be split into smaller, more focused modules?**
-  _Cohesion score 0.11182795698924732 - nodes in this community are weakly interconnected._
-- **Why does `solmq-conn-util operations reference` connect `solmq-conn-util operations reference` to `getting-started.md`, `7. status`?**
-  _High betweenness centrality (0.023) - this node is a cross-community bridge._
+  _Cohesion score 0.10333333333333333 - nodes in this community are weakly interconnected._
+- **Why does `Solace PubSub+ Connector for IBM MQ — Configuration Guide` connect `Solace PubSub+ Connector for IBM MQ — Configuration Guide` to `17. Framework Overrides and Other Settings Outside the Metadata`, `YAML & Spring Boot Essentials (For Non-Spring Users)`, `Verification Checklist`, `12. Spring Actuator / Management Endpoint`, `10. Solace Connector — Management & Leader Election`, `2. IBM MQ Connection`, `Solace Message Headers Reference`, `16. Spring Profiles & Config Locations`, `1. Solace Event Broker Connection`, `6. JMS Binding-Level Options (Consumer & Producer)`, `7. Solace Binding-Level Options (Consumer & Producer)`?**
+  _High betweenness centrality (0.044) - this node is a cross-community bridge._
 - **Are the 82 inferred relationships involving `hasErr()` (e.g. with `TestCheckContainerCommandUnlistedBinaryRejected()` and `TestCheckKubeCommandDefaultKubectlUnvalidated()`) actually correct?**
   _`hasErr()` has 82 INFERRED edges - model-reasoned connections that need verification._
 - **Should `validate_extra_test.go` be split into smaller, more focused modules?**
-  _Cohesion score 0.09380071405387862 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.11237928007023705 - nodes in this community are weakly interconnected._
