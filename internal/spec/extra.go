@@ -106,6 +106,12 @@ func CanonicalKey(k string) string {
 	}, k)
 }
 
+// SameAPIPropertyKey reports whether two Solace api-properties keys name one
+// JCSMP property. The Solace API matches the key text case-insensitively
+// against the property's constant name, so ssl_validate_certificate and
+// SSL_VALIDATE_CERTIFICATE are one; dashes and camelCase are not folded.
+func SameAPIPropertyKey(a, b string) bool { return strings.EqualFold(a, b) }
+
 // solaceBlock and mqBlock are the raw structs without their methods, so the
 // typed decode inside UnmarshalYAML cannot recurse into itself.
 type (

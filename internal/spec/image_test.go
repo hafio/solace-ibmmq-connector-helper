@@ -29,6 +29,38 @@ func TestImageRef(t *testing.T) {
 	}
 }
 
+// TestImageRelease pins which tags name a release: a leading <digits>.<digits>
+// does, anything else (digest, latest, v1, empty, nil image) names none.
+func TestImageRelease(t *testing.T) {
+	tests := []struct {
+		name         string
+		img          *Image
+		major, minor int
+		ok           bool
+	}{
+		{"full version", &Image{Tag: "3.2.0"}, 3, 2, true},
+		{"older release", &Image{Tag: "2.14.1"}, 2, 14, true},
+		{"two parts", &Image{Tag: "3.10"}, 3, 10, true},
+		{"suffix after the minor", &Image{Tag: "3.2.4-rc1"}, 3, 2, true},
+		{"name is not checked", &Image{Name: "mirror/other", Tag: "3.3.0"}, 3, 3, true},
+		{"digest", &Image{Tag: "sha256:abc123"}, 0, 0, false},
+		{"latest", &Image{Tag: "latest"}, 0, 0, false},
+		{"v prefix", &Image{Tag: "v1"}, 0, 0, false},
+		{"major only", &Image{Tag: "3"}, 0, 0, false},
+		{"missing minor", &Image{Tag: "3."}, 0, 0, false},
+		{"empty", &Image{}, 0, 0, false},
+		{"nil", nil, 0, 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			major, minor, ok := tt.img.Release()
+			if major != tt.major || minor != tt.minor || ok != tt.ok {
+				t.Errorf("Release() = %d, %d, %v; want %d, %d, %v", major, minor, ok, tt.major, tt.minor, tt.ok)
+			}
+		})
+	}
+}
+
 // TestImageRegistry pins the auths key credentials are stored under. The Docker
 // Hub case matters because the key is the historical v1 URL, not a hostname --
 // get it wrong and the kubelet looks up credentials that are not there.

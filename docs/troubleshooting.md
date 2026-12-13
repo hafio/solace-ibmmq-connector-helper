@@ -27,12 +27,16 @@ in [configuration.md](configuration.md), the verbs in
 - **`workflow-10.yaml` is workflow 2, not 10.** Files sort in byte order, so
   `10` comes before `2`. Zero-pad past 9. Renaming or adding a file renumbers
   everything after it, and the `input-<N>`/`output-<N>` bindings move too.
-- **More than 20 workflows is an error.** The connector binds ids 0 to 19 and
-  silently ignores the rest. Split the folder; each folder is one connector.
+- **Too many workflows is an error.** The limit is 20 before connector 3.2 and
+  100 from 3.2, read from `image.tag`. The connector silently ignores the rest.
+  Split the folder; each folder is one connector.
 - **Renaming a workflow file orphans its MQ durable subscription.** The file
   name is part of the derived name.
 - **A Solace `topic:` source is rejected.** The connector would start cleanly
   and never consume. Consume from a queue subscribed to the topic.
+- **A `transform:` block does nothing without `enabled: true`.** The connector
+  leaves it off by default. `validate` warns when the block has content and no
+  `enabled: true`.
 - **The `undefined` binder is always emitted.** Multi-binder syntax is always
   used; this is expected.
 
@@ -134,6 +138,15 @@ in [configuration.md](configuration.md), the verbs in
   administrator runs `sudo loginctl enable-linger <user>`. A missing
   `/run/user/<uid>` means no login session: run as the user in its own session
   (not `sudo` or `su`), or enable linger first.
+- **Rootless podman: `podman.resources.<key> needs the <controller> cgroup
+  controller, which is not delegated to this user`.** systemd does not hand
+  `memory`, `cpu` or `cpuset` to a user by default. Create
+  `/etc/systemd/system/user@.service.d/delegate.conf` containing `[Service]` and
+  `Delegate=cpu cpuset io memory pids`, run `systemctl daemon-reload`, and log in
+  again; or remove `podman.resources.<key>`.
+- **Rootless podman: `this host reports none: it runs cgroup v1`.** Rootless
+  limits need cgroup v2. Switch the host to cgroup v2, or remove
+  `podman.resources.<key>`.
 - **OpenShift assigns its own ids.** Set `kubernetes.run-as: image`.
 - **The safe-charset gate covers more than `command:`.** `image`, `restart`,
   `timezone`, bind-mounted store files, `libs.dir`, referenced Secret names and

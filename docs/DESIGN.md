@@ -29,6 +29,7 @@ shared with the sibling `solace-util` on Docker, Podman and Kubernetes, read
 10. [Status, logs and cli](#10-status-logs-and-cli)
 11. [download jar](#11-download-jar)
 12. [Runner seams](#12-runner-seams)
+13. [Open questions against the 3.2.4 reference](#13-open-questions-against-the-324-reference)
 
 ## 1. Architecture
 
@@ -52,11 +53,13 @@ reference, numbers and the tool's own constants stay bare. A quadlet
 depends on the environment the tool runs in.
 
 **One folder is one connector instance.** The connector binds workflow ids 0 to
-19 and silently ignores anything higher. A 21st workflow would generate, deploy
-and never run, with nothing saying why. The tool therefore refuses a folder with
-more than 20 workflows instead of warning. Which flows belong together is a
-deployment decision: an instance shares one leader election, one credential set
-and one resource budget, so the tool never splits a folder for you.
+19 before release 3.2 and 0 to 99 from 3.2, and silently ignores anything higher.
+One workflow past the cap would generate, deploy and never run, with nothing
+saying why. The tool therefore refuses a folder over the cap instead of warning.
+The release comes from `image.tag` alone, as its leading `major.minor`. Which
+flows belong together is a deployment decision: an instance shares one leader
+election, one credential set and one resource budget, so the tool never splits a
+folder for you.
 
 **Workflow ids follow byte order.** Files are numbered in the order `LC_ALL=C
 ls` lists them, so the ids are identical on every machine. A UTF-8 locale can
@@ -259,6 +262,14 @@ would still start, since the configtree import is optional, and fail later
 against whatever it could not authenticate to. `remove` only warns: a teardown
 needs no credential.
 
+**`host-gateway` is left out with a warning, and `cpuset` is refused.** One
+`env.yaml` serves every platform, so an entry meant for docker and podman should
+not block a file that also has a `kubernetes` section. A pod has no static host
+address, and `hostAliases` takes an address only, so the entry is skipped and
+`validate` warns. A pod spec has no field that pins to cores, so a `cpuset`
+would be dropped silently; refusing it keeps the pinning you asked for from
+going missing.
+
 ## 5. Docker
 
 **The compose file is handed to compose on stdin.** It inlines
@@ -318,6 +329,22 @@ project after the directory, which would make `status`'s grouping an accident of
 where `env.yaml` lives. Compose resolves `-p`, then `COMPOSE_PROJECT_NAME`, then
 the file, so an exported variable silently wins. `container_name` is host-unique
 regardless of project, so two stacks need different `name` values too.
+
+**`resources` uses the engine's grammar, not Kubernetes'.** Docker reads a
+memory size as `<n>[b|k|m|g]` and takes the `i` of `1Gi` as a malformed unit,
+so `memory` is checked against that grammar and `1Gi` is refused with the fix.
+`cpu` is a quota in the same sense as on Kubernetes, but a plain number, since
+neither engine reads `500m`. `cpuset` is a separate key because a quota limits
+CPU time and does not choose cores; pinning needs both.
+
+**`extra-hosts` is written as `host:ip`.** Compose, docker and podman all split
+at the first colon, so a bare IPv6 address survives. The `host=ip` separator
+needs Compose 2.24.1, above the Compose 2.23.1 floor.
+
+**Docker has no host probe for `resources`.** `docker.command` can name a remote
+`--context` or podman's docker shim, so the host this tool can inspect need not
+be the host the container lands on. An answer from the wrong machine is worse
+than none, so the engine reports an unmet limit when it creates the container.
 
 **`name` and `project-name` are DNS-1123 labels**, stricter than compose's own
 rule, which also allows an underscore and a trailing hyphen. One grammar for
@@ -413,6 +440,26 @@ restarts a unit. Nothing is written before the answer:
 The `systemctl`, `loginctl` and `podman` argv come from the shared `systemd` and
 `podman` packages, and the docker commands from `containercli`.
 
+**`resources` and `extra-hosts` use `PodmanArgs=`, not native keys.** The
+quadlet `Memory=` key needs podman 5.5, and `AddHost=` is newer than the podman
+4.5 floor. `PodmanArgs=` dates from 4.4, so one spelling works on every
+supported release. Each argument gets its own line, in the order memory, cpus,
+cpuset, add-host, after `PublishPort=`. `memory` and `cpuset` follow the docker
+grammar and the `host:ip` separator, for the reasons in
+[section 5](#5-docker).
+
+**Podman checks the host for `resources`.** A rootless user gets only the cgroup
+v2 controllers systemd delegates, and `memory`, `cpu` and `cpuset` are not among
+the defaults, so the container would fail to start with a message that does not
+name the cause. `deploy` and `validate` read the delegated controllers and the
+CPU count from `podman info` and refuse a limit the host cannot honour. A probe
+that cannot run is a warning, since `validate` may run on another machine.
+
+**`host-gateway` needs podman 4.7.** Podman's `--add-host` accepts the
+`host-gateway` address from 4.7.0 (podman `RELEASE_NOTES.md`, read 2026-12-09).
+Before that it fails as an invalid IP, so `deploy` and `validate` compare the
+installed version when an entry uses it.
+
 **`HealthOnFailure=` is left unset.** The check reports a verdict and never
 restarts, kills or stops anything.
 
@@ -465,6 +512,17 @@ connection selects is neither mounted nor built.
 and dropped a connection's own `false`. Now the Solace API's default (validate)
 applies unless the connection's `api-properties` say otherwise, and every
 command warns when one turns it off.
+
+**Solace `api-properties` keys are compared without regard to letter case.**
+The Solace API matches a key's text against the property's constant name
+case-insensitively, so `ssl_validate_certificate: false` turns validation off.
+Dashes and camelCase are not folded, so `ssl-validate-certificate` still has no
+effect and keeps its warning. The posture checks, the binder conflict check and
+the passthrough collision with a tool-managed key (`SSL_TRUST_STORE`) all use
+that comparison, for the Solace binder and the leader-election session. Two
+entries of one block that differ only in case are an error, because the API
+would read them as one property and keep one of them. MQ additional-properties
+keys keep exact matching.
 
 **Every MQ binder carries `spring.main.sources:
 org.springframework.boot.autoconfigure.ssl.SslAutoConfiguration`.** Spring Cloud
@@ -783,3 +841,53 @@ the package only builds `Cmd` values. Names read back from the engine are held t
 
 Every runner prints nothing of its own. The child's output is returned to the
 caller, which reports it followed by `ok: <action> <platform>` or `error: ...`.
+
+## 13. Open questions against the 3.2.4 reference
+
+The owner's configuration reference was re-verified against the `3.2.4` jar.
+Where it disagrees with what the tool does and the difference is not proven, the
+tool is unchanged and the question is recorded here.
+
+**`transform.enabled` is the operator's to write.** Confirmed on 2026-12-13
+against the images `solace/solace-pubsub-connector-ibmmq` 2.14.1, 3.1.0, 3.2.0,
+3.2.4 and 3.3.0: each ships `solace.connector.default.workflow.transform.enabled:
+false` in `/app/resources/application.yml`, commented "[INTERNAL] For backwards
+compatibility with legacy transforms". Each `application-solaceCloud.yml` sets it
+to `true`, to override the override in `application.yml`. The tool writes the
+`transform:` block verbatim, so a block without `enabled: true` is not applied
+outside that profile. The tool does not add the
+key. `validate` warns when a block has expressions or a payload content-type and
+no `enabled: true`, and stays quiet for `enabled: false`, a legal state.
+
+**Resolved: workflow cap.** Counting lines containing `input-bindings` in
+`/app/resources/application.yml` of each image gave 21 for 2.14.1, 20 for 3.1.0
+and 100 for 3.2.0, 3.2.4 and 3.3.0. The cap is therefore 20 before release 3.2
+and 100 from 3.2. The 2.14.1 count of 21 was not broken down and is held to 20,
+as before. A tag naming no release (a digest, `latest`, empty, no image) leaves
+the count unchecked. Owner decision, 2026-12-13: do nothing for now, document it.
+
+**Resolved: MQCSP key.** The reference lists `use-authentication-m-q-c-s-p`;
+the tool's examples used `user-authentication-mqcsp`. Checked on 2026-12-13 in
+`com.ibm.mq.spring.boot.MQConfigurationProperties` of the IBM starter in images
+2.13.0 and 2.14.1 (starter 3.4.3), 3.2.4 (4.1.0) and 3.3.0 (4.1.2). Each has the
+property `useAuthenticationMQCSP` with getter and setter, plus a setter-only
+`setUserAuthenticationMQCSP`. Spring Boot binds a setter-only property, so both
+spellings work on every release; the metadata lists only the first. The docs,
+the starter `env.yaml` and the generator page now show
+`use-authentication-mqcsp`. Passthrough tests keep the older spelling, which is
+still a valid key.
+
+**Open questions.**
+
+- **`session.api-properties` for the leader-election session's TLS.** The tool
+  writes the session's store wiring there. Whether the 3.2.4 session reads it is
+  unproven.
+- **`transform-headers` deprecation.** The tool says "since connector 2.9.0".
+  The reference says "since 2.12.13". The warning text is unchanged.
+- **Actuator port.** The tool writes `management.server.port`. The reference
+  names root-level `server.port` as the connector's HTTP port and treats
+  `management.server.port` as a way to move the actuator endpoints only.
+- **Syslog logback file.** The tool's `logback-spring.xml` replaces the
+  connector's own. Whether that drops settings the connector's file carries,
+  such as its rate-limit and profile switches, is unproven.
+- **Built-in lib lists.** The tool has no built-in jar list for 3.2.4.

@@ -103,7 +103,7 @@ confirmed by the next `cov` run.
 - Tests are cross-referenced by file and test name only -- no line numbers (they rot as
   tests move).
 
-_Snapshot: 1074 test functions, 1534 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
+_Snapshot: 1106 test functions, 1610 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
 
 ## internal/scan
 
@@ -164,6 +164,7 @@ Tests: [spec_test.go](../internal/spec/spec_test.go), [env_test.go](../internal/
 | TestKnownKeysReadsYAMLTags | - | the schema is read off a raw struct's yaml tags the way yaml.v3 names them: the tag's first element, options dropped, an untagged field lower-cased, a "-" tag or an unexported field skipped |
 | TestToolManagedKeysAreSchemaKeys | solace / mq / unknown system | every credential key is tool-managed and every tool-managed key is a sorted schema key -- except mq's ssl-bundle, which is derived rather than read; an unknown system has no keys |
 | TestCanonicalKey | kebab / camelCase with an acronym / upper snake / mixed / dots and brackets | CanonicalKey folds case and the - and _ separators the way Spring's relaxed binding does, and nothing else |
+| TestSameAPIPropertyKey | same spelling / lower case / mixed case / dash form / camelCase / another property | SameAPIPropertyKey ignores letter case only, the JCSMP rule for api-properties keys; dashes, underscores and camelCase are not folded |
 | TestParseWorkflowCapturesExtraKeys | block style / flow style / known keys only | every key a side's block carries that the schema does not name is captured in file order with its value as written -- a bool, a camelCase name, a double-quoted string, a nested mapping and a list whole -- known keys and a transform key (the scan's) left out, and a block of known keys alone captures nothing |
 | TestParseWorkflowExtraKeysFollowAliasesAndMergeKeys | - | a << merge is expanded in place with the block's own key winning over a merged one and a merge source's own key over what it merges in turn, a block written as an alias reads as the block it names, and an aliased value is the value it names |
 | TestParseDefaultsCapturesExtraKeys | connection mq / connection solace / both systems / session / mq-defaults / empty | each env.yaml site read through the side structs captures its other keys, a connection naming both systems carries nothing, mq-defaults parses as a block of its own, and an empty env.yaml has none |
@@ -250,6 +251,9 @@ Tests: [spec_test.go](../internal/spec/spec_test.go), [env_test.go](../internal/
 | TestUserSecretLiteralAndEnv | - | a security user's Secret() carries the literal or the -env variable, matching what was set |
 | TestCredCreateRemovedKeys | - | RemovedKeys reports each of source, variables, values-file alone and all three in order; a nil receiver and a bare create.name report none |
 | TestImageRef | hub / private registry / digest / trailing slash / no tag / no name / nil | Ref() assembles repo/name:tag, drops an unset repo, and joins a sha256: tag with `@` so a digest pin is a reference an engine accepts |
+| TestImageRelease | full / older / two-part / suffixed version, mirror name | Release() reads the leading major.minor of the tag and ignores the image name |
+| TestImageRelease | digest / latest / v1 / major only / missing minor | no release, ok false |
+| TestImageRelease | empty tag / nil image | no release, ok false, nil-safe |
 | TestImageRegistry | hub fallback / private / nil / trailing slash | the auths key is the registry host, falling back to Docker Hub's v1 URL -- a Hub namespace lives in name and never reaches the lookup |
 | TestRetiredPerPlatformImageStillParses | - | kubernetes.deployment.image, docker.image and podman.image parse into their fields, which is what lets validate reject them instead of yaml dropping them silently |
 | TestImagePullSecretCreateDefaultsFalse | absent / explicit true | create defaults to false so naming a Secret only references it; an explicit true is honoured |
@@ -287,6 +291,9 @@ Tests: [spec_test.go](../internal/spec/spec_test.go), [env_test.go](../internal/
 | TestParseTLSIsStrict | not a mapping / stores not a mapping | tls: and tls.stores as lists are errors; a valid store and one written with no block both parse |
 | TestParseCreateBlock | - | certs decode as a list (in order, unnamed) or a map (in written order, named), one key entry with its chain, a jks; a create: with nothing in it is no create block |
 | TestStoreKeyListsAreSorted | - | the store, create, key-entry, existing and existing.secret key lists come back sorted, for the generator page to be checked against |
+| TestParseEnvExtraHostsAndResources | - | the top-level extra-hosts list decodes in hostAliases shape (an IP literal or host-gateway, several names), and the same resources block, with its new cpuset, decodes under docker, podman and kubernetes.deployment |
+| TestParseEnvExtraHostsAndResourcesUnsetAreZero | - | leaving extra-hosts and docker/podman resources out leaves them nil and zero, which every renderer reads as omit |
+| TestExpandExtraHostsAndResources | - | a `${VAR}` or `${VAR:default}` in an extra-hosts ip or hostname and in docker/podman resources expands with no wiring of its own, proving Expand reaches a []string inside a slice of structs under Env |
 
 ## internal/consolidate
 
@@ -331,18 +338,19 @@ Tests: [consolidate_test.go](../internal/consolidate/consolidate_test.go), [cons
 | TestBuildLeaderElectionSessionCarriesExtraKeys | - | the session's connection's other keys lay over solace-defaults as a binder's do, and a managed-key spelling is dropped under the session's own label |
 | TestBuildMQDefaultsOverriddenByConnection | - | mq-defaults reach every MQ binder, a connection's own key replaces a default in place, and a managed key in the block is dropped once rather than once per binder |
 | TestAppendPassthroughCollision | passthrough T collides with existing T | output has 2 props and 1 collision warning reading `binder "bndr": passthrough overrides tool-managed key "T"; tool value kept` byte for byte, since the owner label is caller-supplied now |
+| TestAppendPassthroughCollision | a case variant of a tool-managed key, Solace comparison | ssl_trust_store against SSL_TRUST_STORE is dropped with the warning naming the key as written, and the other passthrough key survives |
+| TestAppendPassthroughCollision | a case variant, exact comparison | an MQ binder keeps exact equality, so t beside T is kept with no warning |
 | TestNodeToProps | mapping with scalar and nested keys | 2 props, first key k1/val v1, second has Sub set |
 | TestNodeToProps | nil node | nodeToProps returns nil |
 | TestBuildMQmTLSBundle | mq TLS side selecting mq-ca and mq-client with keyAlias plus a solace target selecting mq-ca | MQTLS true, 1 bundle with truststore and keystore, KeyAlias mc, both typed PKCS12; Stores lists mq-ca (Trusted) then mq-client (Private); the shared mq-ca password is one secret |
 | TestBuildCipherConflictWarning | two mq sources with different ciphers C1/C2 | warnings contain conflicting cipher |
 | TestBuildMessageLoopWarning | same side used as source and target dest `SAME` | warnings contain message loop |
-| TestBuildSolaceTopicSourceEmitsConsumerTopic | solace topic source -> mq queue target | input-0 solace binding is consumer with DestType topic; consolidate renders whatever it is given, so this stays covered even though validate now rejects the combination |
 | TestBuildStorePathsAreMountPaths | - | TruststoreLoc and KeystoreLoc are /app/external/classpath/truststores/mq-ca and .../mq-client, the selected stores' names, never the PKCS12 paths env.yaml gives |
 | TestBuildLeaderElection | dangling conn-ref missing | le non-nil with Mode/Queue set but Session nil, no guard warning |
 | TestBuildLeaderElection | conn-ref happy path tcps host | Session host/vpn set and APIProps has SSL_TRUST_STORE, SSL_KEY_STORE, SSL_PRIVATE_KEY_ALIAS mounted paths and alias sc; Extras carry solace-defaults in authored order and the connection api-properties land last, after the tool TLS keys |
 | TestBuildLeaderElection | inline session non-tcps host | Session set from inline fields with no TLS APIProps, but the inline api-properties and solace-defaults still come through |
 | TestBuildLeaderElection | leader election truststore | the session's store is at /app/external/classpath/truststores/edge-ca, not its env.yaml path |
-| TestBuildLeaderElectionSessionPassthroughCollision | - | a session passthrough key colliding with a tool TLS key keeps the tool value and warns as `leader-election session`, never as a binder |
+| TestBuildLeaderElectionSessionPassthroughCollision | SSL_TRUST_STORE / ssl_trust_store | a session passthrough key colliding with a tool TLS key, in either letter case, keeps the tool value and warns as `leader-election session`, never as a binder |
 | TestBuildLeaderElectionWarningsReachBuild | - | the session collision warning escapes Build, proving the warns slice is threaded into buildLeaderElection |
 | TestBuildLeaderElectionSharesBinderSecretNames | shared connection | a session resolving to a workflow binder carries that binder CLIENT_USERNAME/PASSWORD and mounts no second secret |
 | TestBuildLeaderElectionSharesBinderSecretNames | management-only broker | a session no workflow binds falls back to the fixed LEADER_ELECTION_* pair |
@@ -648,6 +656,9 @@ Tests: [deploy_test.go](../internal/deploy/deploy_test.go), [imagepull_test.go](
 | TestImagePullSecretPayloadIsOpaqueToDeploy | - | deploy places the already-encoded payload verbatim and the registry password appears nowhere outside it |
 | TestEnvBlockOmittedWhenEmpty | nothing to emit | env: is omitted entirely rather than rendered with nothing beneath it, since the timezone is one optional top-level key |
 | TestEnvBlockOmittedWhenEmpty | TZ only / MQTLS only | either entry alone opens the block, and no timezone means no TZ entry |
+| TestRenderDeploymentHostAliases | - | extra-hosts become the pod spec hostAliases: one item per entry with its names listed, IPv6 quoted, written after automountServiceAccountToken and before nodeSelector, and absent when unset |
+| TestRenderDeploymentHostAliasesSkipsHostGateway | - | a host-gateway entry is left out of hostAliases while an address entry beside it still renders |
+| TestRenderDeploymentHostAliasesOnlyHostGateway | - | a list of only host-gateway entries writes no hostAliases block |
 
 ## internal/dockergen
 
@@ -686,6 +697,8 @@ Tests: [dockergen_test.go](../internal/dockergen/dockergen_test.go)
 | TestRenderCreatedStoresRunAsImageAndNone | run-as image | the tmpfs names no uid or gid |
 | TestRenderCreatedStoresRunAsImageAndNone | no store selected | no entrypoint, command, tmpfs, script, stores label or encoded mount appears; the deploy digest label (`solace-connector/deploy-sha256`, `${_GEN_DEPLOY_SHA256:-}`) does, since it does not depend on a store |
 | TestRenderCreatedStoresRunAsImageAndNone | existing stores alone | the stores digest label, written with a :- default, and none of the created-store machinery |
+| TestRenderResources | - | memory, cpu and cpuset render as mem_limit "1g", cpus 1.5 (a bare number) and cpuset "0-1" right after the posture block and before ports; each key alone writes only itself; unset writes none of them |
+| TestRenderExtraHosts | - | extra_hosts follows ports with one "host:ip" item per hostname, IPv4, IPv6 (host:::1) and host-gateway as written; unset writes no key |
 
 ## internal/podmangen
 
@@ -706,6 +719,8 @@ Tests: [podmangen_test.go](../internal/podmangen/podmangen_test.go)
 | TestQuadletSyslogMountsAndSetsEnv | - | podman cannot inline file content, so the unit mounts the logback config from podman's secret store via Secret= and sets the three LOGGING_SYSLOG_* vars via quoted Environment= lines |
 | TestQuadletJavaOptionsEnvironment | - | both JVM options variables are set in the unit, the MQ TLS flag first, every assignment quoted whole through quadlet.Environment (a value with spaces would otherwise split), and neither appears when nothing is set |
 | TestSyslogAbsentEmitsNoMountOrEnv | - | no block, no mount, no env |
+| TestQuadletResources | - | memory, cpu and cpuset render as PodmanArgs=--memory=, --cpus= and --cpuset-cpus= lines in that order right after PublishPort=; each key alone writes only itself; unset writes no PodmanArgs= at all |
+| TestQuadletExtraHosts | - | one PodmanArgs=--add-host=host:ip line per hostname after the limits, IPv4, IPv6 (host:::1) and host-gateway as written |
 
 ## internal/runner
 
@@ -834,19 +849,26 @@ Tests: [runner_test.go](../internal/runner/runner_test.go)
 | TestHelpersPassTheCallersContextToTheRunner | KubernetesGetJSON (split) | the same through the parsed-output path |
 | TestHelpersPassTheCallersContextToTheRunner | PodmanDeploy (several commands) | the first of several commands is refused, so none of the sequence starts |
 | TestHelpersPassTheCallersContextToTheRunner | Preflight | the read-only probe is refused too, so a cancelled run reaches the platform with nothing |
+| TestPodmanSupportsHostGateway | - | 4.7 and newer (any suffix, a leading v) accept host-gateway as an --add-host address, older or unparsable versions do not |
+| TestPodmanHost | - | `podman info --format {{json .Host}}` is run with fixed arguments after the parsed command; the controllers and the CPU count are read from stdout alone, other fields are ignored, a cgroup v1 host decodes to no controllers, and command flags stay ahead of the fixed arguments |
+| TestPodmanHostErrors | - | a failing podman info is wrapped naming podman info with its output, output that is not JSON is an error naming the host section, and an unsafe command is rejected before anything runs |
 
 ## internal/validate
 
 Validate the parsed model -- per-side rules, connection refs, leader election, the docker/podman/kubernetes platform sections, ports, container names, TLS/stores wiring, and the safe-token charset.
 
-Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extra_test.go](../internal/validate/validate_extra_test.go), [validate_deploycommand_test.go](../internal/validate/validate_deploycommand_test.go), [validate_image_test.go](../internal/validate/validate_image_test.go), [validate_javaoptions_test.go](../internal/validate/validate_javaoptions_test.go), [validate_derivednames_test.go](../internal/validate/validate_derivednames_test.go), [validate_transform_test.go](../internal/validate/validate_transform_test.go), [validate_extrakeys_test.go](../internal/validate/validate_extrakeys_test.go), [validate_runas_test.go](../internal/validate/validate_runas_test.go), [validate_apiprops_test.go](../internal/validate/validate_apiprops_test.go)
+Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extra_test.go](../internal/validate/validate_extra_test.go), [validate_deploycommand_test.go](../internal/validate/validate_deploycommand_test.go), [validate_image_test.go](../internal/validate/validate_image_test.go), [validate_javaoptions_test.go](../internal/validate/validate_javaoptions_test.go), [validate_resources_test.go](../internal/validate/validate_resources_test.go), [validate_derivednames_test.go](../internal/validate/validate_derivednames_test.go), [validate_transform_test.go](../internal/validate/validate_transform_test.go), [validate_extrakeys_test.go](../internal/validate/validate_extrakeys_test.go), [validate_runas_test.go](../internal/validate/validate_runas_test.go), [validate_apiprops_test.go](../internal/validate/validate_apiprops_test.go)
 
 | Test | Case | Verifies |
 |------|------|----------|
 | TestBinderIdentityUsesTheCredentialPair | different -env usernames | two -env usernames on one host are different binders, so no false key-alias conflict |
 | TestBinderIdentityUsesTheCredentialPair | same -env username | one binder with two key-aliases still conflicts |
-| TestWorkflowCap | 21 workflows | fatal error naming the count, the 20 cap, and the split-into-separate-folders remedy |
-| TestWorkflowCap | 20 workflows | exactly at the cap does not error |
+| TestWorkflowCap | tag 3.1.0 / 2.14.1, 21 workflows | fatal error naming the count, the tag, the 20 cap, and the split-into-separate-folders remedy |
+| TestWorkflowCap | tag 3.2.0 / 3.3.0, 101 workflows | fatal error naming the count, the tag, the 100 cap, and the same remedy |
+| TestWorkflowCap | each tag, exactly the cap | does not error |
+| TestWorkflowCap | no image / sha256: digest / latest, 101 workflows | no workflow-count finding, since no release is readable |
+| TestWorkflowCapValues | 3.1.0 / 2.14.1 / 3.2.0 / 4.0.0 | WorkflowCap returns 20 before 3.2 and 100 from 3.2, ok true |
+| TestWorkflowCapValues | latest / empty tag / nil image | WorkflowCap returns ok false |
 | TestDeployNameTooLong | 57-char name | deployment.name + "-config", the shortest name derived from it, exceeds the 63-char DNS-1123 limit |
 | TestDeployNameTooLong | short name | a short deployment name has no length error |
 | TestValidGoldenLikeInputPasses | - | valid solace->mq workflow selecting stores produces no errors and no unused-store warning |
@@ -1080,9 +1102,10 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 | TestTransformHeadersShapeErrors | not a mapping / no expressions / expressions as a list / an expression that is not a string / a header set twice | each shape the connector would not apply is an error on every run |
 | TestTransformHeadersWarnings | - | a key beside expressions (a likely typo, passed through) and an empty expressions mapping are warnings, not errors |
 | TestMisplacedTransformsAreErrors | - | a misplaced transform or transform-headers is told to move to the top level of its file, the legacy transform-payload section (either spelling) how payload transforms are written now, any other transform key that it is not a key (naming both valid spellings), and a transform in env.yaml that it belongs in a workflow file -- each an error naming its file and path |
-| TestTransformLegitimateBlocksStayQuiet | header copy / payload mapping / IBM MQ migration example / content types alone / placeholders / empty payload values | the transform blocks Solace documents -- variables, functions, the dynamic destination header, Solace's own enabled: true (passed through unchecked for now) -- and ${...} placeholders raise nothing, even under Lint, and a top-level transform is not misplaced |
-| TestTransformShapeErrors | not a mapping / a list / expressions as a mapping / as a scalar / a scalar item / an item without transform / a later item / a non-scalar expression / an empty expression / an unquoted expression cut at its # / a payload block that is not a mapping / a content-type that is not one value / a key set twice / a content-type set twice | each shape the connector would not apply is an error on every run, saying what was found and how to write it; the transform-headers shape carried over under transform gets the migration hint, and an unquoted expression YAML cut off at " #" is caught by the "=" it is left ending in |
-| TestTransformWarnings | an unknown key / in a payload block / in an item / an undocumented content type / xml / empty expressions / an empty block / enabled alone | what is passed through but probably not meant is a warning, never an error, and enabled draws no warning of its own |
+| TestTransformLegitimateBlocksStayQuiet | header copy / payload mapping / IBM MQ migration example / content types alone / placeholders / empty payload values / switched off / enabled as a placeholder | the transform blocks Solace documents -- variables, functions, the dynamic destination header -- with enabled: true, enabled: false or a ${...} enabled, and ${...} placeholders raise nothing, even under Lint, and a top-level transform is not misplaced |
+| TestTransformShapeErrors | not a mapping / a list / expressions as a mapping / as a scalar / a scalar item / an item without transform / a later item / a non-scalar expression / an empty expression / an unquoted expression cut at its # / a payload block that is not a mapping / a content-type that is not one value / a key set twice / a content-type set twice / enabled as a mapping / enabled as a list | each shape the connector would not apply is an error on every run, saying what was found and how to write it; the transform-headers shape carried over under transform gets the migration hint, and an unquoted expression YAML cut off at " #" is caught by the "=" it is left ending in |
+| TestTransformWarnings | an unknown key / in a payload block / in an item / an undocumented content type / xml / empty expressions / an empty block / enabled alone / expressions without enabled / a content-type without enabled / enabled with no value / enabled not a literal | what is passed through but probably not meant is a warning, never an error, including a block with content and no enabled: true, which the connector leaves off by default |
+| TestTransformEnabledQuietCases | an empty block / enabled alone / false / true in capitals / a placeholder | no enabled finding for a block with nothing to apply, for true or false in any case, or for a ${...} value |
 | TestTransformAndTransformHeadersCannotBeCombined | - | both blocks in one file is an error on every run quoting Solace's rule, each block's own shape is still checked beside it, and either alone is fine |
 | TestTransformHeadersDeprecatedOnlyUnderLint | - | transform-headers draws no deprecation notice on a generate or deploy run and exactly one under Lint, naming the timeline and section 6.7; a transform-only file draws none, and both blocks still draw it |
 | TestRetiredPerPlatformImageRejected | kubernetes / docker / podman | each per-platform image key errors, and the message names the top-level image: block to use instead |
@@ -1102,15 +1125,23 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 | TestValidatePostureInlineSide | false in any case warns | FALSE is the same literal |
 | TestValidatePostureInlineSide | true is the default, silent | an explicit true reports nothing |
 | TestValidatePostureInlineSide | non-literal is unknown | a value other than true/false (no) warns that the posture cannot be reported |
-| TestValidatePostureInlineSide | another spelling | ssl_validate_certificate warns that the Solace API likely ignores it |
+| TestValidatePostureInlineSide | lower-case key is the same property | ssl_validate_certificate: false warns as the exact spelling does, since the Solace API reads keys case-insensitively |
+| TestValidatePostureInlineSide | mixed-case key with a non-literal value | Ssl_Validate_Certificate: no warns that the posture cannot be reported |
+| TestValidatePostureInlineSide | another spelling | ssl-validate-certificate warns that the Solace API likely ignores it |
 | TestValidatePostureInlineSide | tcp:// host is silent | no TLS, no posture finding |
 | TestValidatePostureConnectionWarnsOnceWithReach | - | a connection warns once in env.yaml, never per conn-ref side, naming the workflow sides it reaches and the leader-election session |
 | TestValidatePostureBinderConflict | inline sides disagree | two inline sides on one binder stating false and true are an error at the later file |
 | TestValidatePostureBinderConflict | conn-ref side is reported by its connection | a quoted 'false' against a connection's false is a conflict, and the earlier value is located as env.yaml connections.edge |
+| TestValidatePostureBinderConflict | a lower-case key joins the conflict check | ssl_validate_certificate: true against SSL_VALIDATE_CERTIFICATE: false on one binder is an error |
 | TestValidatePostureBinderConflict | stated beside absent is not a conflict | no error; the warning counts both sides the false applies to |
 | TestValidatePostureSession | standalone session is not a site | an unrendered inline session reports nothing |
 | TestValidatePostureSession | session off, sides validate | the session's false warns, and its divergence from the workflow sides on its tuple warns |
+| TestValidatePostureSession | a lower-case key on the session counts as off | the session's ssl_validate_certificate: false is read as off, so its divergence from the validating sides warns |
 | TestValidatePostureSession | sides off, session validates | the reverse divergence warns too |
+| TestValidatePostureDuplicateSpellings | tcps site | two spellings of SSL_VALIDATE_CERTIFICATE in one api-properties block are an error naming both as written |
+| TestValidatePostureDuplicateSpellings | tcp site | the error applies on a tcp:// site too |
+| TestValidatePostureDuplicateSpellings | one spelling | distinct properties raise nothing |
+| TestValidatePostureDuplicateSpellings | dash form is another property | a dash spelling is not the same property, so it is not a duplicate |
 | TestStoreDefinitions | no block / no source | a store with neither create: nor existing: is an error naming both, and the Secret form |
 | TestStoreDefinitions | both | create: and existing.pkcs12 together is an error: one host-side source per store |
 | TestStoreDefinitions | existing naming nothing | existing: with neither pkcs12 nor secret is an error |
@@ -1128,6 +1159,27 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 | TestCreatedStoreSelections | a key-alias on a created keystore | key-alias on a created keystore is an error: its one key needs no alias (Java names it 1) |
 | TestCreatedStoreSelections | fitting roles | roles that fit pass, and a jks-only store's role is left to deploy |
 | TestUnusedStoreWarns | - | a store nothing selects warns that it is not mounted; one a connection selects (even an unused connection) does not |
+| TestContainerResourcesAccepted | - | an empty block, decimal cpu quotas, cpuset lists of cores and ranges, and memory in bytes or with a b/k/m/g unit in either case (6m included, and a count too large to multiply) all pass, on docker and podman |
+| TestContainerResourcesRejected | cpu zero / zero decimal | a zero quota is one error naming the field, the value and "above 0", on docker and podman |
+| TestContainerResourcesRejected | cpu millicpu / negative / too many digits | a Kubernetes quantity, a sign or more than six digits is not a number of CPUs, and the message says docker and podman take a quota |
+| TestContainerResourcesRejected | cpu newline injection / cpu leftover variable | a newline that would add a compose key is refused with the value quoted; a ${...} left by an unset variable names the variable, :default and the fix |
+| TestContainerResourcesRejected | cpuset descending range / empty item / trailing comma / space / open range / too many digits | each is one error naming the field, quoting the value and showing a list such as 0-3,5 with ranges running low to high |
+| TestContainerResourcesRejected | cpuset newline injection / cpuset leftover variable | refused the same way, with the value quoted |
+| TestContainerResourcesRejected | memory kubernetes quantity / no digits / fraction / too many digits | 1Gi, g, 1.5g and a 19-digit count are not a container memory size, and the message shows 512m or 1g |
+| TestContainerResourcesRejected | memory newline injection / memory leftover variable | refused the same way, with the value quoted |
+| TestContainerResourcesRejected | memory below floor in m / bytes / k / zero | 5m, 6291455 bytes, 6143k and 0 are below the 6 MiB the engines accept, and the message says to write at least 6m |
+| TestKubernetesResourcesRefuseCPUSet | - | kubernetes.deployment.resources.cpuset is exactly one error saying Kubernetes has no field for it and to remove it; cpu and memory beside it keep the Kubernetes quantity grammar |
+| TestExtraHostsAccepted | - | IPv4, IPv6, several names to one address, a single-label name and an empty list pass on every platform; host-gateway passes on docker and podman |
+| TestExtraHostsRejected | missing ip / bad ip / ip is a name | each is one error naming the entry, quoting the value and showing 10.0.0.5 or host-gateway, on every platform |
+| TestExtraHostsRejected | ip newline injection | a newline in an address is refused as not an IP address, with the value quoted |
+| TestExtraHostsRejected | ip zone | fe80::1%eth0 is refused naming the zone and saying to remove the suffix |
+| TestExtraHostsRejected | no hostnames | an entry with no names is an error naming the entry and its address |
+| TestExtraHostsRejected | empty / uppercase / underscore / colon hostname | each is not a valid DNS-1123 hostname, naming the entry and name position |
+| TestExtraHostsRejected | hostname newline injection | a newline in a name is refused, with the value quoted |
+| TestExtraHostsRejected | label too long / hostname too long | a 64-character label and a name over 253 characters are refused |
+| TestExtraHostsRejected | duplicate across entries / within an entry | a name listed twice is an error naming where it was first listed and saying to use one entry |
+| TestExtraHostsHostGatewayWarnsOnKubernetes | - | host-gateway on kubernetes is no error and exactly one warning naming the entry, saying it is left out and to give the node IP; an address beside it adds nothing |
+| TestExtraHostsCheckedOnlyWhenAPlatformIsInPlay | - | a config-only run does not check extra-hosts; a platform run does |
 
 ## internal/examples
 
@@ -1146,6 +1198,7 @@ Tests: [examples_test.go](../internal/examples/examples_test.go)
 | TestEnvCreatedStoreExamplesValidWhenUncommented | - | uncommenting the store examples shipped in env.yaml (a certs list, a certs map, a key entry, a jks, a file beside a kubernetes Secret) still validates with no error (real PKCS12 stores sit where the selected stores are named, their passwords set, since validate reads and opens them as deploy does), each store read and reported only as not selected |
 | TestWorkflow0TransformExampleValidWhenUncommented | - | uncommenting the transform example shipped in workflow-0.yaml still generates, with no transform finding and the block rendered under workflow 0, so the example a new user copies cannot rot |
 | TestWorkflowExamplesMatchGoldenSpecs | workflow-0..3 | the four workflow files are byte-identical to testdata/golden/specs (go:embed cannot share one copy); env.yaml is excluded, it diverges on purpose |
+| TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented | - | uncommenting the extra-hosts and docker/podman resources examples shipped in env.yaml (sixteen lines) leaves no error and one warning, that the kubernetes Deployment leaves out the host-gateway entry, as the comments promise |
 
 ## internal/gen
 
@@ -1232,9 +1285,11 @@ Tests: [gen_extra_test.go](../internal/gen/gen_extra_test.go), [gen_runas_test.g
 | TestConfigCarriesExtraKeysEndToEnd | - | an inline side's other keys land under its own binder after the mq-defaults entry as siblings of the tool's keys, a connection's other key reaches the binder a conn-ref side builds from it and the management session, and a ${...} inside one reaches application.yml as typed |
 | TestConfigRejectsExtraKeysBesideConnRef | - | another key beside conn-ref fails the render with the strict conn-ref error |
 | TestConfigWarnsOnANearMissKeyButStillRenders | - | a probable typo warns "did you mean" and still passes through to a rendered config |
-| TestConfigWorkflowCap | 21 workflows | Config produces no output and one error naming the count, the 20 cap, and the split-into-folders remedy |
-| TestConfigWorkflowCap | 20 workflows | exactly at the cap does not error |
-| TestGenerateKubernetesWorkflowCap | 21 workflows | GenerateKubernetes produces no manifest and the same workflow-cap error |
+| TestConfigWorkflowCap | env with tag 3.1.0, 21 workflows | Config produces no output and one error naming the count, the tag, the 20 cap, and the split-into-folders remedy |
+| TestConfigWorkflowCap | env with tag 3.1.0, 20 workflows | exactly at the cap does not error |
+| TestConfigWorkflowCap | env with tag 3.2.0, 100 workflows | exactly at the 3.2 cap does not error |
+| TestConfigWorkflowCap | no env, 101 workflows | no image means no release, so the count is not checked |
+| TestGenerateKubernetesWorkflowCap | tag 3.2.0, 101 workflows | GenerateKubernetes produces no manifest and the 100-workflow cap error |
 | TestGenerateKubernetesOmitNamespaceAndWritten | - | KubeOpts.OmitNamespace renders a deploy without the Namespace document while the default (generate) keeps it first, and Written receives the kinds the manifest writes for the probes |
 | TestConfigCarriesSecurityUserRoles | - | end-to-end: a roles-bearing env.yaml validates clean and its role reaches the rendered application.yml, while the reserved account still renders none |
 | TestConfigNoSecretsLeak | - | every rendered password is a ${STABLE} placeholder except the one permitted literal: the reserved spec.StatusUserName account, whose value the override pins for the test |
@@ -1298,6 +1353,7 @@ Tests: [gen_extra_test.go](../internal/gen/gen_extra_test.go), [gen_runas_test.g
 | TestConfigRendersTransformUnderItsWorkflow | - | the second workflow file's transform renders verbatim under solace.connector.workflows.1 and nowhere under 0, a ${...} inside an expression is left as written with no warning, and the transform-headers shape under transform, a transform under a side, and both sections in one file each fail the render |
 | TestTransformHeadersDeprecationIsLintOnly | - | Validate warns that transform-headers is deprecated while Config renders the same file with no such warning |
 | TestValidateReportsValidationOffOnEveryCommand | - | gen.Validate and gen.Config both report a connection's SSL_VALIDATE_CERTIFICATE: false; generate renders it beside an MQ binder validating with its own store, with no tool-written true and no collision warning |
+| TestGenerateExtraHostsAndResourcesReachEachPlatform | - | extra-hosts written once with ${VAR} references reaches the kubernetes hostAliases, the compose extra_hosts and the quadlet --add-host lines, docker and podman resources reach mem_limit/cpus/cpuset and the PodmanArgs= lines, and the kubernetes generation warns that host-gateway is left out and renders the other entries |
 
 ## internal/libs
 
@@ -1495,6 +1551,26 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestPodmanRunAsAgainstTheSubIDRanges | inside / uid outside / gid outside / no allocation / id 0 / image / unreadable files / probe fails, deploy and validate | podman is asked for the uid map then the gid map and the run-as id is checked against it: a refusal names the range and the usermod fix naming both ranges computed from the subid files (`not computed` when they cannot be read), then the run-as alternative; deploy exits 1 before storing or writing, validate reports a host error (exit 1); id 0 and run-as image run no probe |
 | TestPodmanRootfulRule | non-root asking for rootful / root without it x deploy / remove / start / validate; root asking for rootful | the refusal is exit 2 naming `podman.rootful` with no command run, in every verb; root asking for rootful drives the system manager with no session |
 | TestPodmanScopeRefusals | relative XDG_CONFIG_HOME / no user runtime directory | a relative XDG_CONFIG_HOME is exit 2 with nothing run, deploy and validate; a missing runtime directory is exit 1 before the preflight, and a host error in validate |
+| TestPodmanResourceProblems | every controller delegated / unset keys need no controller | a rootless host that delegates each controller a set key needs reports nothing, and a key left unset needs none |
+| TestPodmanResourceProblems | memory controller missing / cpu and cpuset missing | a missing controller is one error per key naming the controller, what is delegated, the delegate.conf drop-in with Delegate=cpu cpuset io memory pids, daemon-reload and a fresh login, or removing the key |
+| TestPodmanResourceProblems | cgroup v1 names every key set / cgroup v1 asks for cgroup v2 | an empty controller list is cgroup v1: each set key is an error saying cgroup v2 is required |
+| TestPodmanResourceProblems | rootful skips the controllers | run as root, no controller is required |
+| TestPodmanResourceProblems | cpu above the host / cpu equal to the host / cpu above the host, rootful | a quota above podman's CPU count is an error naming both numbers, one equal to it passes, and rootful is checked too |
+| TestPodmanResourceProblems | cpuset range past the host / cpuset single core past the host / cpuset last core of the host | a core number at or above the CPU count is an error naming it and the host range, the last core passes |
+| TestPodmanResourceProblems | unknown cpu count skips the range checks | a host reporting no CPU count is not range-checked |
+| TestCpusetMax | - | the highest core of a cpuset list is read from numbers and ranges, and anything unreadable gives -1 |
+| TestPodmanLiveChecks | nothing asked, nothing run | no resources and no host-gateway entry make no podman call |
+| TestPodmanLiveChecks | resources run one info | resources run one `podman info --format {{json .Host}}` and report the missing cpuset controller |
+| TestPodmanLiveChecks | rootful skips the controllers | a rootful scope reports no controller problem |
+| TestPodmanLiveChecks | an unreadable host is a warning | a failing podman info is a warning that podman.resources was not checked, never an error |
+| TestPodmanLiveChecks | an unsafe command is a warning and runs nothing | an unsafe podman command is a warning and no call is made |
+| TestPodmanLiveChecks | host-gateway below 4.7 is an error | one `podman version` call answers for every host-gateway entry, and 4.6.2 is an error naming the first entry, podman 4.7 and the fix |
+| TestPodmanLiveChecks | host-gateway from 4.7 passes | 4.7.0 reports nothing |
+| TestPodmanLiveChecks | an unreadable version is a warning | a failing podman version is a warning that host-gateway was not checked |
+| TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite | memory controller missing | rootless deploy with podman.resources.memory and no memory controller exits non-zero naming the controller, after only the preflight and the info probe, with no unit written |
+| TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite | host-gateway on an old podman | deploy with a host-gateway entry on podman 4.6.2 is refused the same way, after only the preflight and the version probe |
+| TestValidateReportsPodmanHostProblems | - | validate reports the missing controllers, the cpuset past the host and the host-gateway version error in one run as env.yaml errors and exits 1; a capable host exits 0 |
+| TestValidatePodmanHostProbesAreOptional | - | validate on a podman spec with no resources and no host-gateway runs nothing |
 | TestDispatchHandlersMatchModel | verbs / generate targets / deploy platforms / completion shells | the dispatch handler sets and cliVerbs agree in *both* directions, so a command added to one cannot drift from the other |
 | TestPlatformMapsCoverThreeNames | - | platformNames, platformGenerators and actTargets agree in both directions -- a modeled platform with no handler, or a handler with no modeled entry, fails |
 | TestExitCodeContract | nil args | run(nil) returns exit code 2 |
@@ -1518,7 +1594,7 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestGenerateConfigTargetAliasResolves | - | `cfg` resolves to the `config` target and `gen cfg` emits application.yml (exit 0, stdout has `spring:`) -- pins that the positional goes through resolveTarget, so a modeled target alias is not documented-but-rejected |
 | TestGenerateFlagsBeforeAndAfterPositional | flags before positional target | exit 0 and output file written |
 | TestGenerateFlagsBeforeAndAfterPositional | flags after positional target | exit 0 and output file written |
-| TestGenerateConfigWorkflowCapExceeded | - | a folder over validate.MaxWorkflows (20) is a fatal error (exit 2) naming the count and the cap, and writes no `-o` output file |
+| TestGenerateConfigWorkflowCapExceeded | - | a folder of 21 workflows with image tag 3.1.0 is a fatal error (exit 2) naming the count, the tag and the 20 cap, and writes no `-o` output file |
 | TestGenerateConfigEmitWriteError | - | emit to path with missing parent dir returns exit code 1 |
 | TestLoadEnvWorkflowsDirRelativeToEnvFile | - | workflows.dir resolved relative to env file not cwd; exit 0 and stdout has spring: |
 | TestLoadEnvExcludesEnvFileFromWorkflowSet | - | env.yaml excluded from its own workflow scan; exit code 0 |

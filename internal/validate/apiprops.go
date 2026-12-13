@@ -34,17 +34,18 @@ type postureSite struct {
 	conn  string // the connection's name for a connections.<name> site, else ""
 }
 
-// stated returns the SSL_VALIDATE_CERTIFICATE entry of s's api-properties in its
-// exact spelling, or nil. Pairs are walked directly, the way consolidate reads
-// them, rather than through mappingEntries, whose duplicate-key error would be
-// new for specs that generate today.
+// stated returns the SSL_VALIDATE_CERTIFICATE entry of s's api-properties, in
+// any letter case (the Solace API reads the key case-insensitively), or nil.
+// Pairs are walked directly, the way consolidate reads them, rather than
+// through mappingEntries, whose duplicate-key error would be new for specs that
+// generate today.
 func stated(s spec.Side) *yaml.Node {
 	m := s.APIProps
 	if m == nil || m.Kind != yaml.MappingNode {
 		return nil
 	}
 	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == validateCertificateKey {
+		if spec.SameAPIPropertyKey(m.Content[i].Value, validateCertificateKey) {
 			return m.Content[i+1]
 		}
 	}
@@ -165,14 +166,23 @@ func checkValidatePosture(add, warn func(string, string, ...any), wfs, resolved 
 	leaderRef := leaderConnRef(d)
 
 	for _, st := range postureSites(wfs, d) {
-		if !isTCPSHost(st.side) {
-			continue
-		}
 		where := st.label + " solace"
 		if m := st.side.APIProps; m != nil && m.Kind == yaml.MappingNode {
 			for i := 0; i+1 < len(m.Content); i += 2 {
+				for j := 0; j < i; j += 2 {
+					if a, b := m.Content[j].Value, m.Content[i].Value; a != b && spec.SameAPIPropertyKey(a, b) {
+						add(st.file, "%s: api-properties sets %q and %q, which the Solace API reads as one property; keep one", where, a, b)
+					}
+				}
+			}
+		}
+		if !isTCPSHost(st.side) {
+			continue
+		}
+		if m := st.side.APIProps; m != nil && m.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(m.Content); i += 2 {
 				k := m.Content[i].Value
-				if k != validateCertificateKey && spec.CanonicalKey(k) == spec.CanonicalKey(validateCertificateKey) {
+				if !spec.SameAPIPropertyKey(k, validateCertificateKey) && spec.CanonicalKey(k) == spec.CanonicalKey(validateCertificateKey) {
 					warn(st.file, "%s: api-properties %q is another spelling of %s; the Solace API ignores property names it does not recognise, so this entry likely has no effect -- write %s", where, k, validateCertificateKey, validateCertificateKey)
 				}
 			}

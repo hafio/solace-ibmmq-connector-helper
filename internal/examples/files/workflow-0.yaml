@@ -50,5 +50,6 @@ target:
 # header over to the target unless an expression sets it. (transform-headers:
 # still works but is deprecated by Solace; see user guide section 6.7.)
 # transform:
+#   enabled: true
 #   expressions:
 #     - transform: "target['headers']['scst_targetDestination'] = #joinString('/', 'orders/from-mq', source['headers']['region'])"

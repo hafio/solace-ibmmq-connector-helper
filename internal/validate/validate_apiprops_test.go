@@ -55,8 +55,12 @@ func TestValidatePostureInlineSide(t *testing.T) {
 		{"true is the default, silent", "", "SSL_VALIDATE_CERTIFICATE: true\n", nil},
 		{"non-literal is unknown", "", "SSL_VALIDATE_CERTIFICATE: no\n",
 			[]string{`x.yaml: source solace: api-properties SSL_VALIDATE_CERTIFICATE is "no", not the literal true or false, so whether tcps://b:55443 validates the broker certificate cannot be reported; write true or false`}},
-		{"another spelling", "", "ssl_validate_certificate: false\n",
-			[]string{`x.yaml: source solace: api-properties "ssl_validate_certificate" is another spelling of SSL_VALIDATE_CERTIFICATE; the Solace API ignores property names it does not recognise, so this entry likely has no effect -- write SSL_VALIDATE_CERTIFICATE`}},
+		{"lower-case key is the same property", "", "ssl_validate_certificate: false\n",
+			[]string{"x.yaml: source solace: api-properties SSL_VALIDATE_CERTIFICATE: false turns server-certificate validation off for tcps://b:55443" + p1Tail}},
+		{"mixed-case key with a non-literal value", "", "Ssl_Validate_Certificate: no\n",
+			[]string{`x.yaml: source solace: api-properties SSL_VALIDATE_CERTIFICATE is "no", not the literal true or false, so whether tcps://b:55443 validates the broker certificate cannot be reported; write true or false`}},
+		{"another spelling", "", "ssl-validate-certificate: false\n",
+			[]string{`x.yaml: source solace: api-properties "ssl-validate-certificate" is another spelling of SSL_VALIDATE_CERTIFICATE; the Solace API ignores property names it does not recognise, so this entry likely has no effect -- write SSL_VALIDATE_CERTIFICATE`}},
 		{"tcp:// host is silent", "tcp://b:55555", "SSL_VALIDATE_CERTIFICATE: false\n", nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -122,6 +126,17 @@ func TestValidatePostureBinderConflict(t *testing.T) {
 			t.Errorf("errs = %q, want exactly [%q]", got, want)
 		}
 	})
+	t.Run("a lower-case key joins the conflict check", func(t *testing.T) {
+		wfs := []spec.Workflow{
+			wf("a.yaml", postureSolace(t, "Q1", "SSL_VALIDATE_CERTIFICATE: false\n"), vMQ("M1", spec.DestQueue, false)),
+			wf("b.yaml", postureSolace(t, "Q2", "ssl_validate_certificate: true\n"), vMQ("M2", spec.DestQueue, false)),
+		}
+		errs, _ := Run(Context{Workflows: wfs, Defaults: &spec.Defaults{}})
+		want := "b.yaml: conflicting api-properties SSL_VALIDATE_CERTIFICATE true vs false for the same binder (also in a.yaml): the sides share one connection, so they must agree -- set the same value on every side, or define the connection once under connections: and use conn-ref"
+		if got := postureIssues(errs); len(got) != 1 || got[0] != want {
+			t.Errorf("errs = %q, want exactly [%q]", got, want)
+		}
+	})
 	t.Run("stated beside absent is not a conflict", func(t *testing.T) {
 		wfs := []spec.Workflow{
 			wf("a.yaml", postureSolace(t, "Q1", "SSL_VALIDATE_CERTIFICATE: false\n"), vMQ("M1", spec.DestQueue, false)),
@@ -164,6 +179,14 @@ func TestValidatePostureSession(t *testing.T) {
 			t.Errorf("warns =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 		}
 	})
+	t.Run("a lower-case key on the session counts as off", func(t *testing.T) {
+		d := &spec.Defaults{LeaderElection: spec.LeaderElection{Present: true, Mode: spec.LeaderActiveStby, Queue: "mgmt-q", Session: sess("ssl_validate_certificate: false\n")}}
+		_, warns := Run(Context{Workflows: []spec.Workflow{wf("x.yaml", vSolace("Q", spec.DestQueue, ""), vMQ("M", spec.DestQueue, false))}, Defaults: d})
+		got := postureIssues(warns)
+		if len(got) != 2 || !strings.Contains(got[1], "the leader-election session does not validate the broker certificate") {
+			t.Errorf("warns = %q, want P1 then the session-disagrees warning", got)
+		}
+	})
 	t.Run("sides off, session validates", func(t *testing.T) {
 		s := postureConn(t, "REAPPLY_SUBSCRIPTIONS: true\n")
 		d := &spec.Defaults{LeaderElection: spec.LeaderElection{Present: true, Mode: spec.LeaderActiveActive, Queue: "mgmt-q", Session: &s}}
@@ -174,4 +197,44 @@ func TestValidatePostureSession(t *testing.T) {
 			t.Errorf("warns = %q, want P1 for x.yaml then %q", got, want)
 		}
 	})
+}
+
+// TestValidatePostureDuplicateSpellings pins that two api-properties entries
+// the Solace API reads as one property are an error at every Solace site,
+// whatever the host scheme, naming both spellings as written. One spelling is
+// quiet, and so are two names that differ by more than case.
+func TestValidatePostureDuplicateSpellings(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		host  string
+		props string
+		want  string
+	}{
+		{"tcps site", "", "SSL_VALIDATE_CERTIFICATE: true\nssl_validate_certificate: false\n",
+			`x.yaml: source solace: api-properties sets "SSL_VALIDATE_CERTIFICATE" and "ssl_validate_certificate", which the Solace API reads as one property; keep one`},
+		{"tcp site", "tcp://b:55555", "Reapply_Subscriptions: true\nREAPPLY_SUBSCRIPTIONS: true\n",
+			`x.yaml: source solace: api-properties sets "Reapply_Subscriptions" and "REAPPLY_SUBSCRIPTIONS", which the Solace API reads as one property; keep one`},
+		{"one spelling", "", "SSL_VALIDATE_CERTIFICATE: true\nREAPPLY_SUBSCRIPTIONS: true\n", ""},
+		{"dash form is another property", "", "SSL_VALIDATE_CERTIFICATE: true\nssl-validate-certificate: true\n", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			src := postureSolace(t, "Q", c.props)
+			if c.host != "" {
+				src.Host = c.host
+			}
+			errs, _ := Run(Context{Workflows: []spec.Workflow{wf("x.yaml", src, vMQ("M", spec.DestQueue, false))}, Defaults: &spec.Defaults{}})
+			var got []string
+			for _, e := range errs {
+				if strings.Contains(e.Msg, "which the Solace API reads as one property") {
+					got = append(got, e.String())
+				}
+			}
+			switch {
+			case c.want == "" && len(got) != 0:
+				t.Errorf("errs = %q, want none", got)
+			case c.want != "" && (len(got) != 1 || got[0] != c.want):
+				t.Errorf("errs = %q, want exactly [%q]", got, c.want)
+			}
+		})
+	}
 }

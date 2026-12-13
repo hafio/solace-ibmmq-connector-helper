@@ -907,6 +907,16 @@ func actPodman(o actionOpts, r gdurunner.Runner) int {
 	for _, w := range podmanHostChecks(plan, sc) {
 		fmt.Fprintln(os.Stderr, "warning:", w)
 	}
+	// Before anything is created: a limit this host cannot honour, or an
+	// extra-hosts address this podman rejects, would otherwise fail only when
+	// the unit starts, after its secrets are already in podman's store.
+	lerrs, lwarns := podmanLiveChecks(r, e.Podman, e.ExtraHosts, sc, approvals)
+	for _, w := range lwarns {
+		fmt.Fprintln(os.Stderr, "warning:", w)
+	}
+	if len(lerrs) > 0 {
+		return failAll(lerrs)
+	}
 	return podmanDeploy(sc, plan, e.Podman, res, r, approvals, o)
 }
 
@@ -1271,6 +1281,17 @@ func hostChecks(req gen.Request, e *spec.Env, res gen.Resolver, r gdurunner.Runn
 				for _, err := range rootlessHostErrors(r, e.Podman, plan.RunAs, sc, h) {
 					errs = append(errs, issue(err.Error()))
 				}
+			}
+			// validate takes no --allow-command, so a podman.command that needs an
+			// approval is not probed here; podmanLiveChecks warns that it could not
+			// check, as it does for any probe that cannot run.
+			var noApprovals execguard.Approvals
+			lerrs, lwarns := podmanLiveChecks(r, e.Podman, e.ExtraHosts, sc, noApprovals)
+			for _, err := range lerrs {
+				errs = append(errs, issue(err.Error()))
+			}
+			for _, w := range lwarns {
+				warns = append(warns, issue(w))
 			}
 		}
 	}

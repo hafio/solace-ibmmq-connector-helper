@@ -84,3 +84,57 @@ func TestParseEnvWrongScalarTypeErrors(t *testing.T) {
 		t.Errorf("error should name the type mismatch: %v", err)
 	}
 }
+
+// TestParseEnvExtraHostsAndResources reads the new keys: the top-level
+// extra-hosts list in hostAliases' shape, and the same resources block under
+// docker, podman and kubernetes with its new cpuset.
+func TestParseEnvExtraHostsAndResources(t *testing.T) {
+	e, err := ParseEnv([]byte(`extra-hosts:
+  - ip: 10.0.0.5
+    hostnames: [mq1.internal, mq1]
+  - ip: host-gateway
+    hostnames: [host.docker.internal]
+docker:
+  resources: {cpu: "1.5", cpuset: "0-1", memory: 1g}
+podman:
+  resources: {cpu: "2", cpuset: "2,3", memory: 512m}
+kubernetes:
+  deployment:
+    resources: {cpu: "1", cpuset: "0", memory: 1Gi}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []ExtraHost{
+		{IP: "10.0.0.5", Hostnames: []string{"mq1.internal", "mq1"}},
+		{IP: HostGateway, Hostnames: []string{"host.docker.internal"}},
+	}
+	if len(e.ExtraHosts) != 2 || e.ExtraHosts[0].IP != want[0].IP || strings.Join(e.ExtraHosts[0].Hostnames, ",") != "mq1.internal,mq1" ||
+		e.ExtraHosts[1].IP != want[1].IP || strings.Join(e.ExtraHosts[1].Hostnames, ",") != "host.docker.internal" {
+		t.Errorf("extra-hosts = %+v, want %+v", e.ExtraHosts, want)
+	}
+	if got := e.Docker.Resources; got != (Resources{CPU: "1.5", CPUSet: "0-1", Memory: "1g"}) {
+		t.Errorf("docker resources = %+v", got)
+	}
+	if got := e.Podman.Resources; got != (Resources{CPU: "2", CPUSet: "2,3", Memory: "512m"}) {
+		t.Errorf("podman resources = %+v", got)
+	}
+	if got := e.Kubernetes.Deployment.Resources; got != (Resources{CPU: "1", CPUSet: "0", Memory: "1Gi"}) {
+		t.Errorf("kubernetes resources = %+v", got)
+	}
+}
+
+// TestParseEnvExtraHostsAndResourcesUnsetAreZero pins that leaving the new
+// keys out leaves them zero, which is what every renderer reads as "omit".
+func TestParseEnvExtraHostsAndResourcesUnsetAreZero(t *testing.T) {
+	e, err := ParseEnv([]byte("docker:\n  name: x\npodman:\n  name: y\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.ExtraHosts != nil {
+		t.Errorf("extra-hosts = %+v, want nil", e.ExtraHosts)
+	}
+	if e.Docker.Resources != (Resources{}) || e.Podman.Resources != (Resources{}) {
+		t.Errorf("resources should be zero: docker=%+v podman=%+v", e.Docker.Resources, e.Podman.Resources)
+	}
+}

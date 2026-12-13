@@ -152,15 +152,18 @@ func transformIssues(issues []Issue) []Issue {
 // documents -- header copy, payload mapping with variables, functions and the
 // dynamic destination header, the IBM MQ migration guide's example, content
 // types alone -- plus ${...} placeholders, and pins that none raises anything,
-// even under Lint. The migration example carries Solace's enabled: true, which
-// is passed through without a word while the key is left unchecked.
+// even under Lint. Each carries enabled: true, which the connector needs to
+// apply the block. A block that is switched off (enabled: false) or written as
+// a ${...} placeholder is quiet too.
 func TestTransformLegitimateBlocksStayQuiet(t *testing.T) {
 	for _, c := range []struct{ name, text string }{
 		{"header copy", `transform:
+  enabled: true
   expressions:
     - transform: "target['headers']['my-header'] = source['headers']['my-header']"
 `},
 		{"payload mapping", `transform:
+  enabled: true
   source-payload:
     content-type: application/json
   target-payload:
@@ -180,21 +183,34 @@ func TestTransformLegitimateBlocksStayQuiet(t *testing.T) {
     - transform: "target['headers']['count'] = #convertNumberToString(source['headers']['count'])"
 `},
 		{"content types alone", `transform:
+  enabled: true
   source-payload:
     content-type: application/vnd.solace.micro-integration.unspecified
   target-payload:
     content-type: application/json
 `},
 		{"placeholders", `transform:
+  enabled: true
   source-payload:
     content-type: ${PAYLOAD_TYPE}
   expressions:
     - transform: "target['headers']['region'] = '${REGION}'"
 `},
 		{"empty payload values", `transform:
+  enabled: true
   source-payload:
   target-payload:
     content-type:
+  expressions:
+    - transform: "target['payload'] = source['payload']"
+`},
+		{"switched off", `transform:
+  enabled: false
+  expressions:
+    - transform: "target['payload'] = source['payload']"
+`},
+		{"enabled as a placeholder", `transform:
+  enabled: ${TRANSFORM_ON}
   expressions:
     - transform: "target['payload'] = source['payload']"
 `},
@@ -228,6 +244,8 @@ func TestTransformShapeErrors(t *testing.T) {
 		{"a content-type that is not one value", "transform:\n  target-payload:\n    content-type: [a, b]\n", "transform.target-payload.content-type must be one value such as application/json, got a list"},
 		{"a key set twice", "transform:\n  expressions:\n    - transform: a\n  expressions:\n    - transform: b\n", `transform sets "expressions" twice; keep one`},
 		{"a content-type set twice", "transform:\n  source-payload:\n    content-type: application/json\n    content-type: application/json\n", `transform.source-payload sets "content-type" twice; keep one`},
+		{"enabled as a mapping", "transform:\n  enabled: {a: b}\n  expressions:\n    - transform: x\n", "transform.enabled must be true or false, got a mapping"},
+		{"enabled as a list", "transform:\n  enabled: [true]\n  expressions:\n    - transform: x\n", "transform.enabled must be true or false, got a list"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			errs, _ := runParsed(t, c.text, false)
@@ -241,8 +259,9 @@ func TestTransformShapeErrors(t *testing.T) {
 // TestTransformWarnings covers what is passed through but probably not meant:
 // a key this tool does not know at each level (a later connector release might
 // read it, so it is not refused), a content type the IBM MQ connector is not
-// documented to read, and a block that does nothing. None is an error, and
-// enabled -- left unchecked for now -- draws no warning of its own.
+// documented to read, a block that does nothing, a block with content and no
+// enabled: true (the connector's default is off), and an enabled that is not
+// the literal true or false. None is an error.
 func TestTransformWarnings(t *testing.T) {
 	for _, c := range []struct{ name, text, want string }{
 		{"an unknown key", "transform:\n  expresions:\n    - transform: x\n", "transform.expresions is not a key this tool knows: it is passed through as written, but the connector reads a transform from source-payload, target-payload and expressions -- check the spelling"},
@@ -253,6 +272,10 @@ func TestTransformWarnings(t *testing.T) {
 		{"empty expressions", "transform:\n  expressions: []\n", "transform.expressions is empty, so this workflow applies no transform expressions"},
 		{"an empty block", "transform: {}\n", "transform sets no expressions and no payload content-type, so it does nothing"},
 		{"enabled alone", "transform:\n  enabled: true\n", "transform sets no expressions and no payload content-type, so it does nothing"},
+		{"expressions without enabled", "transform:\n  expressions:\n    - transform: x\n", "transform sets no enabled: true, and the connector's default is transform.enabled: false, so this block is not applied -- add enabled: true"},
+		{"a content-type without enabled", "transform:\n  source-payload:\n    content-type: application/json\n", "transform sets no enabled: true, and the connector's default is transform.enabled: false, so this block is not applied -- add enabled: true"},
+		{"enabled with no value", "transform:\n  enabled:\n  expressions:\n    - transform: x\n", "transform sets no enabled: true, and the connector's default is transform.enabled: false, so this block is not applied -- add enabled: true"},
+		{"enabled not a literal", "transform:\n  enabled: yes\n  expressions:\n    - transform: x\n", `transform.enabled is "yes", not the literal true or false, so whether the connector applies this block cannot be reported; write true or false`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			errs, warns := runParsed(t, c.text, false)
@@ -262,8 +285,25 @@ func TestTransformWarnings(t *testing.T) {
 			if !issueWith(warns, c.want) {
 				t.Errorf("want a warning containing %q, got %v", c.want, warns)
 			}
-			if issueWith(warns, "transform.enabled") {
-				t.Errorf("enabled is passed through unchecked, got %v", warns)
+		})
+	}
+}
+
+// TestTransformEnabledQuietCases pins where the enabled finding stays away: a
+// block with nothing to apply (only the does-nothing warning), enabled: true or
+// false in any case, and a ${...} placeholder.
+func TestTransformEnabledQuietCases(t *testing.T) {
+	for _, c := range []struct{ name, text string }{
+		{"an empty block", "transform: {}\n"},
+		{"enabled alone", "transform:\n  enabled: true\n"},
+		{"false", "transform:\n  enabled: false\n  expressions:\n    - transform: x\n"},
+		{"true in capitals", "transform:\n  enabled: TRUE\n  expressions:\n    - transform: x\n"},
+		{"a placeholder", "transform:\n  enabled: ${ON}\n  expressions:\n    - transform: x\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			errs, warns := runParsed(t, c.text, false)
+			if issueWith(errs, "transform.enabled") || issueWith(warns, "transform.enabled") || issueWith(warns, "sets no enabled") {
+				t.Errorf("want no enabled finding, got errors %v, warnings %v", errs, warns)
 			}
 		})
 	}

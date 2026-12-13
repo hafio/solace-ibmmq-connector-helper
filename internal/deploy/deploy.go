@@ -112,6 +112,9 @@ type Instance struct {
 	// JavaOptions is the top-level java-options: block, nil when absent. It is
 	// merged with Model.MQTLS by spec.JavaEnv, as on every platform.
 	JavaOptions *spec.JavaOptions
+	// ExtraHosts is the top-level extra-hosts: list, nil when absent. It
+	// becomes the pod's hostAliases.
+	ExtraHosts []spec.ExtraHost
 	// RunAs is the identity the pod runs as, from kubernetes.run-as. Its zero
 	// value is root, so the caller always sets it.
 	RunAs spec.RunAsID
@@ -569,6 +572,27 @@ func renderDeployment(w *yw, in Input, inst Instance, ns, credRef string, hasSto
 	if ip := in.ImagePull; ip != nil && ip.Name != "" {
 		w.Line(6, "imagePullSecrets:")
 		w.Line(8, "- name: "+ip.Name)
+	}
+	// Static /etc/hosts entries, in the shape the pod spec takes them. Validated
+	// before it gets here (an IP literal and DNS-1123 names), so the values need
+	// only the quoting a YAML scalar wants. host-gateway is docker and podman
+	// only (validate warns), so it is skipped here, and a list holding nothing
+	// else writes no block.
+	var aliases []spec.ExtraHost
+	for _, h := range inst.ExtraHosts {
+		if h.IP != spec.HostGateway {
+			aliases = append(aliases, h)
+		}
+	}
+	if len(aliases) > 0 {
+		w.Line(6, "hostAliases:")
+		for _, h := range aliases {
+			w.Line(8, `- ip: "`+h.IP+`"`)
+			w.Line(10, "hostnames:")
+			for _, name := range h.Hostnames {
+				w.Line(12, `- "`+name+`"`)
+			}
+		}
 	}
 	// The labels a node must carry to run the pod. Keys are sorted so an
 	// unchanged selector renders the same manifest on every run, and a key or

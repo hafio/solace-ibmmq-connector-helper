@@ -109,11 +109,13 @@ type Issue = validate.Issue
 // Config parses+validates the request and returns the application.yml -- the
 // same document deploy ships on every platform: each store at its mount path,
 // each credential a placeholder resolved from the mounted secrets. One folder
-// is one connector instance: validate rejects a folder holding more than
-// validate.MaxWorkflows workflows rather than splitting it.
+// is one connector instance: validate rejects a folder holding more workflows
+// than the image's release runs (validate.WorkflowCap) rather than splitting it.
 func Config(r Request, res Resolver) (out string, errs, warns []Issue) {
 	wfs, e, pissues, ewarns := parse(r, res)
-	verrs, w := validate.Run(validate.Context{Workflows: wfs, Defaults: &e.Defaults, Env: res.Env})
+	// Image carries the release the workflow cap follows; with no platform flag
+	// set, checkImage still skips the image block itself.
+	verrs, w := validate.Run(validate.Context{Workflows: wfs, Defaults: &e.Defaults, Image: e.Image, Env: res.Env})
 	errs = append(pissues, verrs...)
 	warns = append(ewarns, w...)
 	if len(errs) > 0 {
@@ -146,6 +148,7 @@ func Validate(r Request, res Resolver) (errs, warns []Issue) {
 		Image:           e.Image,
 		Timezone:        e.Timezone,
 		JavaOptions:     e.JavaOptions,
+		ExtraHosts:      e.ExtraHosts,
 		Kube:            e.Kubernetes,
 		Docker:          e.Docker,
 		Podman:          e.Podman,
@@ -242,6 +245,7 @@ func GenerateKubernetes(r Request, res Resolver, opts KubeOpts) (out string, err
 		Image:           e.Image,
 		Timezone:        e.Timezone,
 		JavaOptions:     e.JavaOptions,
+		ExtraHosts:      e.ExtraHosts,
 		Kube:            k,
 		CheckKubernetes: true,
 		Teardown:        opts.Teardown,
@@ -311,6 +315,7 @@ func GenerateKubernetes(r Request, res Resolver, opts KubeOpts) (out string, err
 		StatusScript: statusscript.Render(deploy.ManagementPort(in), spec.StatusUserName),
 		Model:        b.model,
 		JavaOptions:  e.JavaOptions,
+		ExtraHosts:   e.ExtraHosts,
 		RunAs:        runAs,
 	}
 	if !opts.Teardown {
@@ -413,7 +418,7 @@ func GenerateDocker(r Request, res Resolver) (plan DockerPlan, errs, warns []Iss
 		pissues = append(pissues, Issue{File: fileEnv, Msg: "docker target requires a 'docker:' section in env.yaml"})
 	}
 	verrs, w := validate.Run(validate.Context{
-		Workflows: wfs, Defaults: &e.Defaults, Image: e.Image, Timezone: e.Timezone, JavaOptions: e.JavaOptions, Docker: d, CheckDocker: true, Env: res.Env,
+		Workflows: wfs, Defaults: &e.Defaults, Image: e.Image, Timezone: e.Timezone, JavaOptions: e.JavaOptions, ExtraHosts: e.ExtraHosts, Docker: d, CheckDocker: true, Env: res.Env,
 		AllowCommands: res.Approvals,
 	})
 	errs = append(pissues, verrs...)
@@ -457,6 +462,7 @@ func GenerateDocker(r Request, res Resolver) (plan DockerPlan, errs, warns []Iss
 			StatusScript: statusscript.Render(e.Defaults.EffectiveManagementPort(), spec.StatusUserName),
 			LeaderMode:   e.Defaults.LeaderElection.EffectiveMode(),
 			JavaOptions:  e.JavaOptions,
+			ExtraHosts:   e.ExtraHosts,
 			RunAs:        runAs,
 		},
 	}
@@ -697,7 +703,7 @@ func GeneratePodman(r Request, res Resolver) (plan PodmanPlan, errs, warns []Iss
 		pissues = append(pissues, Issue{File: fileEnv, Msg: "podman target requires a 'podman:' section in env.yaml"})
 	}
 	verrs, w := validate.Run(validate.Context{
-		Workflows: wfs, Defaults: &e.Defaults, Image: e.Image, Timezone: e.Timezone, JavaOptions: e.JavaOptions, Podman: p, CheckPodman: true, Env: res.Env,
+		Workflows: wfs, Defaults: &e.Defaults, Image: e.Image, Timezone: e.Timezone, JavaOptions: e.JavaOptions, ExtraHosts: e.ExtraHosts, Podman: p, CheckPodman: true, Env: res.Env,
 		AllowCommands: res.Approvals,
 	})
 	errs = append(pissues, verrs...)
@@ -767,6 +773,7 @@ func GeneratePodman(r Request, res Resolver) (plan PodmanPlan, errs, warns []Iss
 			LogbackSecret:      logbackSecret,
 			LeaderMode:         e.Defaults.LeaderElection.EffectiveMode(),
 			JavaOptions:        e.JavaOptions,
+			ExtraHosts:         e.ExtraHosts,
 			RunAs:              runAs,
 		},
 	}
@@ -909,9 +916,9 @@ func appendField(b []byte, s string) []byte {
 // ---- config building ---------------------------------------------------------
 
 // built is the consolidated model and its rendered application.yml. One folder
-// yields exactly one of these: a connector instance runs at most
-// validate.MaxWorkflows workflows, and validate rejects a folder holding more
-// rather than splitting it.
+// yields exactly one of these: a connector instance runs at most the
+// validate.WorkflowCap of its release, and validate rejects a folder holding
+// more rather than splitting it.
 type built struct {
 	appYAML string
 	model   *consolidate.Model

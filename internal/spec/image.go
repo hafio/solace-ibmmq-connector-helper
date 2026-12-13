@@ -1,6 +1,9 @@
 package spec
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // DefaultRegistry is the auths key both docker and the kubelet use for Docker
 // Hub when an image names no registry. It is the historical v1 URL rather than
@@ -52,6 +55,36 @@ func (i *Image) PassCred() Cred {
 		return Cred{}
 	}
 	return Cred{i.Pass, i.PassEnv}
+}
+
+// Release reads the connector release from the leading <digits>.<digits> of the
+// tag, so 3.2.0, 3.2.4-rc1 and 3.10 name releases and a digest, latest, v1 or an
+// empty tag do not. The image name is not consulted: mirrors may rename it.
+func (i *Image) Release() (major, minor int, ok bool) {
+	if i == nil {
+		return 0, 0, false
+	}
+	t := i.Tag
+	j := 0
+	for j < len(t) && t[j] >= '0' && t[j] <= '9' {
+		j++
+	}
+	if j == 0 || j == len(t) || t[j] != '.' {
+		return 0, 0, false
+	}
+	k := j + 1
+	for k < len(t) && t[k] >= '0' && t[k] <= '9' {
+		k++
+	}
+	if k == j+1 {
+		return 0, 0, false
+	}
+	major, err1 := strconv.Atoi(t[:j])
+	minor, err2 := strconv.Atoi(t[j+1 : k])
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return major, minor, true
 }
 
 // Ref assembles the reference the container engines pull -- repo/name:tag, with

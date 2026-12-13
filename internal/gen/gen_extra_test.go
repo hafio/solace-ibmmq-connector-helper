@@ -579,37 +579,49 @@ func TestConfigWarnsOnANearMissKeyButStillRenders(t *testing.T) {
 	}
 }
 
-// TestConfigWorkflowCap pins the new hard cap: a folder holding more than
-// validate.MaxWorkflows workflows is a fatal error through the real
-// gen.Config path (no sharding, no output).
+// TestConfigWorkflowCap pins the hard cap: a folder holding more workflows than
+// the image's release runs is a fatal error through the real gen.Config path
+// (no sharding, no output). The release comes from image.tag in env.yaml, and a
+// request with no image leaves the count unchecked.
 func TestConfigWorkflowCap(t *testing.T) {
-	out, errs, _ := Config(Request{Workflows: synthWorkflowFiles(21)}, Resolver{})
+	envFor := func(tag string) *File {
+		return &File{Name: "env.yaml", Data: []byte("image:\n  name: img\n  tag: " + tag + "\n")}
+	}
+	out, errs, _ := Config(Request{Env: envFor("3.1.0"), Workflows: synthWorkflowFiles(21)}, Resolver{})
 	if out != "" {
 		t.Errorf("expected no output over the cap, got:\n%s", out)
 	}
-	want := "21 workflows found, but one connector instance runs at most 20 (workflow ids 0..19). Split them across separate folders, each with its own env.yaml and its own deployment.name/docker.name/podman.name, and deploy each as its own connector"
+	want := "21 workflows found, but connector 3.1.0 runs at most 20 (workflow ids 0..19). Split them across separate folders, each with its own env.yaml and its own deployment.name/docker.name/podman.name, and deploy each as its own connector"
 	if !issuesContain(errs, want) {
 		t.Fatalf("errs = %v, want one containing %q", errs, want)
 	}
 	// At the cap is still fine.
-	if _, errs, _ := Config(Request{Workflows: synthWorkflowFiles(20)}, Resolver{}); len(errs) > 0 {
+	if _, errs, _ := Config(Request{Env: envFor("3.1.0"), Workflows: synthWorkflowFiles(20)}, Resolver{}); issuesContain(errs, "workflows found") {
 		t.Errorf("20 workflows should not hit the cap: %v", errs)
+	}
+	// 3.2 and later run 100.
+	if _, errs, _ := Config(Request{Env: envFor("3.2.0"), Workflows: synthWorkflowFiles(100)}, Resolver{}); issuesContain(errs, "workflows found") {
+		t.Errorf("100 workflows on 3.2.0 should not hit the cap: %v", errs)
+	}
+	// No image, no release, no check.
+	if _, errs, _ := Config(Request{Workflows: synthWorkflowFiles(101)}, Resolver{}); issuesContain(errs, "workflows found") {
+		t.Errorf("no image should leave the count unchecked: %v", errs)
 	}
 }
 
 // TestGenerateKubernetesWorkflowCap covers the same cap through the
 // kubernetes target: over the limit is fatal and produces no manifest.
 func TestGenerateKubernetesWorkflowCap(t *testing.T) {
-	envData := "image:\n  name: img\n  tag: v1\nkubernetes:\n  deployment:\n    name: solmq\n    namespace: ns\n  service:\n    enabled: true\n    port: 8090\n"
+	envData := "image:\n  name: img\n  tag: 3.2.0\nkubernetes:\n  deployment:\n    name: solmq\n    namespace: ns\n  service:\n    enabled: true\n    port: 8090\n"
 	req := Request{
 		Env:       &File{Name: "env.yaml", Data: []byte(envData)},
-		Workflows: synthWorkflowFiles(21),
+		Workflows: synthWorkflowFiles(101),
 	}
 	out, errs, _ := GenerateKubernetes(req, Resolver{}, KubeOpts{})
 	if out != "" {
 		t.Errorf("expected no manifest over the cap, got:\n%s", out)
 	}
-	if !issuesContain(errs, "21 workflows found, but one connector instance runs at most 20") {
+	if !issuesContain(errs, "101 workflows found, but connector 3.2.0 runs at most 100") {
 		t.Fatalf("errs = %v, want the workflow-cap message", errs)
 	}
 }
@@ -990,6 +1002,7 @@ func TestConfigRendersTransformUnderItsWorkflow(t *testing.T) {
 	}
 
 	out, errs, warns := Config(Request{Workflows: withExtra(`transform:
+  enabled: true
   target-payload:
     content-type: application/json
   expressions:
@@ -1004,6 +1017,7 @@ func TestConfigRendersTransformUnderItsWorkflow(t *testing.T) {
       1:
         enabled: true
         transform:
+          enabled: true
           target-payload:
             content-type: application/json
           expressions:
@@ -1946,5 +1960,73 @@ target:
 	}
 	if !strings.Contains(out, "ssl-bundle: mq-conn-1-bundle") {
 		t.Errorf("the MQ binder must keep its bundle on its own store\n---\n%s", out)
+	}
+}
+
+// TestGenerateExtraHostsAndResourcesReachEachPlatform is the end-to-end pin for
+// the top-level extra-hosts: list and the docker and podman resources: blocks,
+// with ${VAR} references expanded on the way. Written once, extra-hosts reaches
+// the compose file, the quadlet unit and the kubernetes manifest; host-gateway
+// is left out of the kubernetes manifest with a warning.
+func TestGenerateExtraHostsAndResourcesReachEachPlatform(t *testing.T) {
+	const (
+		base   = "image:\n  name: img\n  tag: v1\nextra-hosts:\n  - ip: ${MQ_IP}\n    hostnames: [mq1.internal, mq1]\n"
+		gate   = "  - ip: host-gateway\n    hostnames: [host.docker.internal]\n"
+		kube   = "kubernetes:\n  command: kubectl\n  deployment:\n    name: solmq\n    namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n"
+		docker = "docker:\n  command: docker\n  name: solmq\n  resources:\n    cpu: \"1.5\"\n    cpuset: \"0-1\"\n    memory: ${MEM}\n"
+		podman = "podman:\n  command: podman\n  name: solmq\n  resources:\n    cpu: \"1.5\"\n    cpuset: \"0-1\"\n    memory: ${MEM}\n"
+	)
+	res := Resolver{Rand: fixedStatusRand, Env: func(name string) (string, bool) {
+		switch name {
+		case "MQ_IP":
+			return "10.0.0.5", true
+		case "MEM":
+			return "1g", true
+		}
+		return "", false
+	}}
+	req := func(env string) Request {
+		return Request{Env: &File{Name: "env.yaml", Data: []byte(env)}, Workflows: synthWorkflowFiles(1)}
+	}
+
+	k8s, errs, _ := GenerateKubernetes(req(base+kube), res, KubeOpts{})
+	if len(errs) > 0 {
+		t.Fatalf("kubernetes: unexpected errors: %v", errs)
+	}
+	if want := "      hostAliases:\n        - ip: \"10.0.0.5\"\n          hostnames:\n            - \"mq1.internal\"\n            - \"mq1\"\n"; !strings.Contains(k8s, want) {
+		t.Errorf("kubernetes hostAliases missing, want:\n%s\ngot:\n%s", want, k8s)
+	}
+
+	compose, errs, _ := GenerateDocker(req(base+gate+docker), res)
+	if len(errs) > 0 {
+		t.Fatalf("docker: unexpected errors: %v", errs)
+	}
+	for _, want := range []string{"    mem_limit: \"1g\"\n    cpus: 1.5\n    cpuset: \"0-1\"\n", "    extra_hosts:\n      - \"mq1.internal:10.0.0.5\"\n      - \"mq1:10.0.0.5\"\n      - \"host.docker.internal:host-gateway\"\n"} {
+		if !strings.Contains(compose.Compose, want) {
+			t.Errorf("compose missing %q:\n%s", want, compose.Compose)
+		}
+	}
+
+	quadlet, errs, _ := GeneratePodman(req(base+gate+podman), res)
+	if len(errs) > 0 {
+		t.Fatalf("podman: unexpected errors: %v", errs)
+	}
+	for _, want := range []string{"PodmanArgs=--memory=1g\nPodmanArgs=--cpus=1.5\nPodmanArgs=--cpuset-cpus=0-1\n", "PodmanArgs=--add-host=mq1.internal:10.0.0.5\n", "PodmanArgs=--add-host=host.docker.internal:host-gateway\n"} {
+		if !strings.Contains(quadlet.Unit.Content, want) {
+			t.Errorf("quadlet missing %q:\n%s", want, quadlet.Unit.Content)
+		}
+	}
+
+	// host-gateway is docker and podman only: kubernetes warns and leaves it out.
+	manifest, errs, warns := GenerateKubernetes(req(base+gate+kube), res, KubeOpts{})
+	if len(errs) != 0 || strings.Contains(manifest, "host.docker.internal") || !strings.Contains(manifest, "\"mq1.internal\"") {
+		t.Errorf("kubernetes must render without the host-gateway entry, got errs=%v manifest=%q", errs, manifest)
+	}
+	var warned bool
+	for _, w := range warns {
+		warned = warned || strings.Contains(w.Msg, "is left out of the kubernetes Deployment")
+	}
+	if !warned {
+		t.Errorf("kubernetes must warn that host-gateway is left out, got %v", warns)
 	}
 }
