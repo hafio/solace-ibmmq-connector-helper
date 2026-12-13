@@ -156,14 +156,16 @@ func workflowDir(t *testing.T, wf string) string {
 	return dir
 }
 
-// manyWorkflowsDir writes a bare env.yaml plus n distinct, valid workflow files
-// (literal passwords, so no environment is needed) into a fresh temp dir --
-// used to push the workflow count past validate.MaxWorkflows (20), which is
-// now a fatal cap error rather than a sharding trigger.
+// manyWorkflowsDir writes bareEnv plus an image block naming release 3.1.0, and
+// n distinct, valid workflow files (literal passwords, so no environment is
+// needed), into a fresh temp dir -- used to push the workflow count past the
+// 3.1.0 cap (validate.MaxWorkflowsBefore320, 20), which is a fatal cap error
+// rather than a sharding trigger. The release comes from image.tag; bareEnv has
+// no image, so its count would go unchecked.
 func manyWorkflowsDir(t *testing.T, n int) string {
 	t.Helper()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", bareEnv)
+	write(t, dir, "env.yaml", "image:\n  name: img\n  tag: 3.1.0\n"+bareEnv)
 	for i := 0; i < n; i++ {
 		write(t, dir, fmt.Sprintf("wf-%02d.yaml", i), fmt.Sprintf(`
 source:
@@ -617,11 +619,11 @@ func TestGenerateConfigTargetAliasResolves(t *testing.T) {
 // ---- c) workflow count cap -------------------------------------------------------
 
 // TestGenerateConfigWorkflowCapExceeded pins the new hard-validation behavior:
-// a folder with more than validate.MaxWorkflows (20) workflows is a fatal error
-// (checkWorkflowCount), not something the tool splits across instances, and
+// a folder with more workflows than its image release runs (here 3.1.0, so 20)
+// is a fatal error (checkWorkflowCount), not something the tool splits across instances, and
 // generate config must write no output file at all in that case.
 func TestGenerateConfigWorkflowCapExceeded(t *testing.T) {
-	dir := manyWorkflowsDir(t, 21) // > MaxWorkflows (20)
+	dir := manyWorkflowsDir(t, 21) // > the 3.1.0 cap (20)
 	outDir := t.TempDir()          // outside the env dir, which the scanner reads wholesale
 	out := filepath.Join(outDir, "out.yml")
 
@@ -632,7 +634,7 @@ func TestGenerateConfigWorkflowCapExceeded(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("exit=%d, want 1", code)
 	}
-	if !strings.Contains(stderr, "21 workflows found") || !strings.Contains(stderr, "at most 20") {
+	if !strings.Contains(stderr, "21 workflows found") || !strings.Contains(stderr, "connector 3.1.0 runs at most 20") {
 		t.Errorf("stderr missing cap error, got:\n%s", stderr)
 	}
 	if _, err := os.Stat(out); !os.IsNotExist(err) {

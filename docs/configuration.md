@@ -67,9 +67,12 @@ workflows:
 - The sort is byte order, as `LC_ALL=C ls` lists the folder: `workflow-10.yaml`
   sorts before `workflow-2.yaml`. Zero-pad past 9 (`workflow-00.yaml` ...
   `workflow-19.yaml`) to keep a file's number equal to its id.
-- A folder holds at most 20 workflows (ids 0 to 19). More is an error. Split
-  the workflows across folders, each with its own `env.yaml` and deployment
-  name, and deploy each as its own connector.
+- A folder holds at most 20 workflows (ids 0 to 19) before connector release
+  3.2, and at most 100 (ids 0 to 99) from 3.2. The release is the leading
+  `major.minor` of `image.tag`. More is an error. A digest, or a tag naming no
+  version such as `latest`, leaves the count unchecked. Split the workflows
+  across folders, each with its own `env.yaml` and deployment name, and deploy
+  each as its own connector.
 
 > [!WARNING]
 > Renaming or adding files renumbers the ones after them, and their bindings

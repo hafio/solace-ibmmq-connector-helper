@@ -45,11 +45,13 @@ Scalars are quoted only when YAML would misread them. `${VAR}` expansion is the
 one exception: output then depends on the environment the tool runs in.
 
 **One folder is one connector instance.** The connector binds workflow ids 0 to
-19 and silently ignores anything higher. A 21st workflow would generate, deploy
-and never run, with nothing saying why. The tool therefore refuses a folder with
-more than 20 workflows instead of warning. Which flows belong together is a
-deployment decision: an instance shares one leader election, one credential set
-and one resource budget, so the tool never splits a folder for you.
+19 before release 3.2 and 0 to 99 from 3.2, and silently ignores anything higher.
+One workflow past the cap would generate, deploy and never run, with nothing
+saying why. The tool therefore refuses a folder over the cap instead of warning.
+The release comes from `image.tag` alone, as its leading `major.minor`. Which
+flows belong together is a deployment decision: an instance shares one leader
+election, one credential set and one resource budget, so the tool never splits a
+folder for you.
 
 **Workflow ids follow byte order.** Files are numbered in the order `LC_ALL=C
 ls` lists them, so the ids are identical on every machine. A UTF-8 locale can
@@ -613,17 +615,26 @@ The owner's configuration reference was re-verified against the `3.2.4` jar.
 Where it disagrees with what the tool does and the difference is not proven, the
 tool is unchanged and the question is recorded here.
 
-**`transform.enabled` is the operator's to write.** The connector ships
-`transform.enabled: false`, and the tool writes the `transform:` block verbatim,
-so a block without `enabled: true` is not applied. The tool does not add the
+**`transform.enabled` is the operator's to write.** Confirmed on 2026-12-13
+against the images `solace/solace-pubsub-connector-ibmmq` 2.14.1, 3.1.0, 3.2.0,
+3.2.4 and 3.3.0: each ships `solace.connector.default.workflow.transform.enabled:
+false` in `/app/resources/application.yml`, commented "[INTERNAL] For backwards
+compatibility with legacy transforms". Each `application-solaceCloud.yml` sets it
+to `true`, to override the override in `application.yml`. The tool writes the
+`transform:` block verbatim, so a block without `enabled: true` is not applied
+outside that profile. The tool does not add the
 key. `validate` warns when a block has expressions or a payload content-type and
 no `enabled: true`, and stays quiet for `enabled: false`, a legal state.
 
+**Resolved: workflow cap.** Counting lines containing `input-bindings` in
+`/app/resources/application.yml` of each image gave 21 for 2.14.1, 20 for 3.1.0
+and 100 for 3.2.0, 3.2.4 and 3.3.0. The cap is therefore 20 before release 3.2
+and 100 from 3.2. The 2.14.1 count of 21 was not broken down and is held to 20,
+as before. A tag naming no release (a digest, `latest`, empty, no image) leaves
+the count unchecked. Owner decision, 2026-12-13: do nothing for now, document it.
+
 **Open questions.**
 
-- **Workflow cap.** The tool refuses more than 20 workflows. The reference shows
-  workflow ids 0 to 99 in 3.2.4. The older jars are to be checked before the cap
-  changes; until then it stays 20.
 - **`user-authentication-mqcsp`.** The tool and its examples use this spelling.
   The reference lists the property as `use-authentication-m-q-c-s-p`. The two
   differ by more than case and separators (`user` against `use`), so relaxed

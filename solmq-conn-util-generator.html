@@ -154,7 +154,7 @@ details[open]>summary::before{content:"- "}
 
   <!-- Workflows -->
   <div class="sec" id="s-wfs"><h3>Workflows</h3>
-    <div class="h" style="margin-bottom:.5rem;font-size:.7rem;color:var(--tm);font-style:italic">One file per message flow, numbered by sorted filename. One connector instance runs at most 20 (ids 0..19) -- more is a validation error; split them into separate folders, each its own env.yaml and connector.</div>
+    <div class="h" style="margin-bottom:.5rem;font-size:.7rem;color:var(--tm);font-style:italic">One file per message flow, numbered by sorted filename. One connector instance runs at most 20 workflows before connector 3.2 and 100 from 3.2 (read from the image tag) -- more is a validation error; split them into separate folders, each its own env.yaml and connector.</div>
     <div id="wfs-list"></div>
     <button type="button" class="add" onclick="addWf();gen()">+ Add workflow</button>
   </div>
@@ -1649,7 +1649,9 @@ const RE_CONNNAME = /^[^()\s,]+\(\d+\)(,[^()\s,]+\(\d+\))*$/;
 const RE_DNS1123 = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
 const RE_SECRET_DATA_KEY = /^[-._a-zA-Z0-9]+$/; // mirrors validate.secretDataKeyRE
 const RE_HOST = /^[A-Za-z0-9._:-]+$/;
-const MAX_WF_PER_INSTANCE = 20;
+// Mirrors validate.MaxWorkflowsBefore320 and validate.MaxWorkflows.
+const MAX_WF_BEFORE_320 = 20;
+const MAX_WF_PER_INSTANCE = 100;
 const ENV_FILE = 'env.yaml';
 
 function isDNS1123(s){ return s.length <= 63 && RE_DNS1123.test(s); }
@@ -1661,12 +1663,23 @@ const RE_ENVNAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // the naming helpers below build on it. Mirrors spec.GeneratedNamePrefix.
 const GEN_PREFIX = '_GEN_';
 
-// checkWorkflowCount rejects a folder holding more workflows than one connector
-// instance can run. Change 2 removes per-instance sharding entirely -- more than
-// MAX_WF_PER_INSTANCE is now fatal; splitting is the user's call, not the tool's.
-function checkWorkflowCount(add, n){
-  if(n <= MAX_WF_PER_INSTANCE) return;
-  add(ENV_FILE, `${n} workflows found, but one connector instance runs at most ${MAX_WF_PER_INSTANCE} (workflow ids 0..${MAX_WF_PER_INSTANCE - 1}). Split them across separate folders, each with its own env.yaml and its own deployment.name/docker.name/podman.name, and deploy each as its own connector`);
+// workflowCap mirrors validate.WorkflowCap: the release is the leading
+// <digits>.<digits> of image.tag; 3.2 or later runs 100, earlier runs 20, and a
+// tag naming no release has no cap (null).
+function workflowCap(img){
+  const r = /^(\d+)\.(\d+)/.exec((img && img.tag) || '');
+  if(!r) return null;
+  const major = parseInt(r[1], 10), minor = parseInt(r[2], 10);
+  return (major > 3 || (major === 3 && minor >= 2)) ? MAX_WF_PER_INSTANCE : MAX_WF_BEFORE_320;
+}
+
+// checkWorkflowCount rejects a folder holding more workflows than the image's
+// release runs. More is fatal; splitting is the user's call, not the tool's. A
+// tag naming no release leaves the count unchecked.
+function checkWorkflowCount(add, n, img){
+  const limit = workflowCap(img);
+  if(limit === null || n <= limit) return;
+  add(ENV_FILE, `${n} workflows found, but connector ${img.tag} runs at most ${limit} (workflow ids 0..${limit - 1}). Split them across separate folders, each with its own env.yaml and its own deployment.name/docker.name/podman.name, and deploy each as its own connector`);
 }
 
 // TRANSFORM_HEADERS_DEPRECATED mirrors validate.checkTransforms' notice,
@@ -1708,7 +1721,7 @@ function validateModel(m){
   const add = (file, msg) => errs.push({ file: file, msg: msg });
   const warn = (file, msg) => warns.push({ file: file, msg: msg });
 
-  checkWorkflowCount(add, m.wfs.length);
+  checkWorkflowCount(add, m.wfs.length, m.image);
   checkSyslog(add, warn, m.syslog);
   checkExpansion(warn, ENV_FILE, 'workflows.dir', m.workflows.dir);
   checkExpansion(warn, ENV_FILE, 'workflows.file_pattern', m.workflows.filePattern);
@@ -3496,7 +3509,7 @@ function applyStatusAccess(model, m, statusPassword, secretRef){
 }
 
 // buildConfig mirrors gen.build: sharding is gone (validate now rejects a folder
-// with more than MAX_WF_PER_INSTANCE workflows outright), so one folder yields
+// with more workflows than the image release runs outright), so one folder yields
 // exactly one consolidated application.yml.
 function buildConfig(m){
   // Resolved once per generate call and threaded through, exactly like

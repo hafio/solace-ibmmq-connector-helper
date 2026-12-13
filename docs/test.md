@@ -50,7 +50,7 @@ measure coverage with the `cov` task.
 - Tests are cross-referenced by file and test name only -- no line numbers (they rot as
   tests move).
 
-_Snapshot: 1036 test functions, 1514 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
+_Snapshot: 1038 test functions, 1523 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
 
 ## internal/scan
 
@@ -198,6 +198,9 @@ Tests: [spec_test.go](../internal/spec/spec_test.go), [env_test.go](../internal/
 | TestUserSecretLiteralAndEnv | - | a security user's Secret() carries the literal or the -env variable, matching what was set |
 | TestCredCreateRemovedKeys | - | RemovedKeys reports each of source, variables, values-file alone and all three in order; a nil receiver and a bare create.name report none |
 | TestImageRef | hub / private registry / digest / trailing slash / no tag / no name / nil | Ref() assembles repo/name:tag, drops an unset repo, and joins a sha256: tag with `@` so a digest pin is a reference an engine accepts |
+| TestImageRelease | full / older / two-part / suffixed version, mirror name | Release() reads the leading major.minor of the tag and ignores the image name |
+| TestImageRelease | digest / latest / v1 / major only / missing minor | no release, ok false |
+| TestImageRelease | empty tag / nil image | no release, ok false, nil-safe |
 | TestImageRegistry | hub fallback / private / nil / trailing slash | the auths key is the registry host, falling back to Docker Hub's v1 URL -- a Hub namespace lives in name and never reaches the lookup |
 | TestRetiredPerPlatformImageStillParses | - | kubernetes.deployment.image, docker.image and podman.image parse into their fields, which is what lets validate reject them instead of yaml dropping them silently |
 | TestImagePullSecretCreateDefaultsFalse | absent / explicit true | create defaults to false so naming a Secret only references it; an explicit true is honoured |
@@ -796,8 +799,12 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 |------|------|----------|
 | TestBinderIdentityUsesTheCredentialPair | different -env usernames | two -env usernames on one host are different binders, so no false key-alias conflict |
 | TestBinderIdentityUsesTheCredentialPair | same -env username | one binder with two key-aliases still conflicts |
-| TestWorkflowCap | 21 workflows | fatal error naming the count, the 20 cap, and the split-into-separate-folders remedy |
-| TestWorkflowCap | 20 workflows | exactly at the cap does not error |
+| TestWorkflowCap | tag 3.1.0 / 2.14.1, 21 workflows | fatal error naming the count, the tag, the 20 cap, and the split-into-separate-folders remedy |
+| TestWorkflowCap | tag 3.2.0 / 3.3.0, 101 workflows | fatal error naming the count, the tag, the 100 cap, and the same remedy |
+| TestWorkflowCap | each tag, exactly the cap | does not error |
+| TestWorkflowCap | no image / sha256: digest / latest, 101 workflows | no workflow-count finding, since no release is readable |
+| TestWorkflowCapValues | 3.1.0 / 2.14.1 / 3.2.0 / 4.0.0 | WorkflowCap returns 20 before 3.2 and 100 from 3.2, ok true |
+| TestWorkflowCapValues | latest / empty tag / nil image | WorkflowCap returns ok false |
 | TestDeployNameTooLong | 57-char name | deployment.name + "-config", the shortest name derived from it, exceeds the 63-char DNS-1123 limit |
 | TestDeployNameTooLong | short name | a short deployment name has no length error |
 | TestValidGoldenLikeInputPasses | - | valid solace->mq workflow selecting stores produces no errors and no unused-store warning |
@@ -1206,9 +1213,11 @@ Tests: [gen_extra_test.go](../internal/gen/gen_extra_test.go), [gen_runas_test.g
 | TestConfigCarriesExtraKeysEndToEnd | - | an inline side's other keys land under its own binder after the mq-defaults entry as siblings of the tool's keys, a connection's other key reaches the binder a conn-ref side builds from it and the management session, and a ${...} inside one reaches application.yml as typed |
 | TestConfigRejectsExtraKeysBesideConnRef | - | another key beside conn-ref fails the render with the strict conn-ref error |
 | TestConfigWarnsOnANearMissKeyButStillRenders | - | a probable typo warns "did you mean" and still passes through to a rendered config |
-| TestConfigWorkflowCap | 21 workflows | Config produces no output and one error naming the count, the 20 cap, and the split-into-folders remedy |
-| TestConfigWorkflowCap | 20 workflows | exactly at the cap does not error |
-| TestGenerateKubernetesWorkflowCap | 21 workflows | GenerateKubernetes produces no manifest and the same workflow-cap error |
+| TestConfigWorkflowCap | env with tag 3.1.0, 21 workflows | Config produces no output and one error naming the count, the tag, the 20 cap, and the split-into-folders remedy |
+| TestConfigWorkflowCap | env with tag 3.1.0, 20 workflows | exactly at the cap does not error |
+| TestConfigWorkflowCap | env with tag 3.2.0, 100 workflows | exactly at the 3.2 cap does not error |
+| TestConfigWorkflowCap | no env, 101 workflows | no image means no release, so the count is not checked |
+| TestGenerateKubernetesWorkflowCap | tag 3.2.0, 101 workflows | GenerateKubernetes produces no manifest and the 100-workflow cap error |
 | TestConfigCarriesSecurityUserRoles | - | end-to-end: a roles-bearing env.yaml validates clean and its role reaches the rendered application.yml, while the reserved account still renders none |
 | TestConfigNoSecretsLeak | - | every rendered password is a ${STABLE} placeholder except the one permitted literal: the reserved spec.StatusUserName account |
 | TestGenerateDockerBasics | - | generates non-empty compose opening with the defaulted `name: solace-ibmmq-connectors` project line and containing the image; all four credential positions render as top-level environment-provider secrets, never inlined as values, and each ${STABLE} placeholder in application.yml is doubled so compose cannot interpolate the value in |
@@ -1494,7 +1503,7 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestGenerateConfigTargetAliasResolves | - | `cfg` resolves to the `config` target and `gen cfg` emits application.yml (exit 0, stdout has `spring:`) -- pins that the positional goes through resolveTarget, so a modeled target alias is not documented-but-rejected |
 | TestGenerateFlagsBeforeAndAfterPositional | flags before positional target | exit 0 and output file written |
 | TestGenerateFlagsBeforeAndAfterPositional | flags after positional target | exit 0 and output file written |
-| TestGenerateConfigWorkflowCapExceeded | - | a folder over validate.MaxWorkflows (20) is a fatal error (exit 1) naming the count and the cap, and writes no `-o` output file |
+| TestGenerateConfigWorkflowCapExceeded | - | a folder of 21 workflows with image tag 3.1.0 is a fatal error (exit 1) naming the count, the tag and the 20 cap, and writes no `-o` output file |
 | TestGenerateConfigEmitWriteError | - | emit to path with missing parent dir returns exit code 1 |
 | TestLoadEnvWorkflowsDirRelativeToEnvFile | - | workflows.dir resolved relative to env file not cwd; exit 0 and stdout has spring: |
 | TestLoadEnvExcludesEnvFileFromWorkflowSet | - | env.yaml excluded from its own workflow scan; exit code 0 |

@@ -163,23 +163,60 @@ func manyWorkflows(n int) []spec.Workflow {
 	return wfs
 }
 
-// TestWorkflowCap pins the new fatal cap: a folder holding more than
-// MaxWorkflows workflows is rejected outright (no sharding survives to split
-// them), and the message names the remedy (separate folders, each its own
-// deployment.name/docker.name/podman.name, each deployed as its own connector).
+// TestWorkflowCap pins the fatal cap, which follows the release in image.tag:
+// 20 before 3.2, 100 from 3.2 on. A folder over it is rejected outright (no
+// sharding survives to split them), and the message names the remedy (separate
+// folders, each its own deployment.name/docker.name/podman.name, each deployed
+// as its own connector). A tag naming no release leaves the count unchecked.
 func TestWorkflowCap(t *testing.T) {
-	errs, _ := Run(Context{Workflows: manyWorkflows(MaxWorkflows + 1), Defaults: &spec.Defaults{}})
-	if !hasErr(errs, "21 workflows found, but one connector instance runs at most 20 (workflow ids 0..19)") {
-		t.Fatalf("want workflow cap error, got %v", errs)
+	img := func(tag string) *spec.Image { return &spec.Image{Name: "img", Tag: tag} }
+	count := func(n int, im *spec.Image) []Issue {
+		errs, _ := Run(Context{Workflows: manyWorkflows(n), Defaults: &spec.Defaults{}, Image: im})
+		return errs
 	}
-	if !hasErr(errs, "Split them across separate folders, each with its own env.yaml and its own deployment.name/docker.name/podman.name, and deploy each as its own connector") {
-		t.Fatalf("want cap error to name the remedy, got %v", errs)
+	for _, tc := range []struct {
+		tag  string
+		cap_ int
+	}{{"3.1.0", 20}, {"2.14.1", 20}, {"3.2.0", 100}, {"3.3.0", 100}} {
+		want := fmt.Sprintf("%d workflows found, but connector %s runs at most %d (workflow ids 0..%d)", tc.cap_+1, tc.tag, tc.cap_, tc.cap_-1)
+		errs := count(tc.cap_+1, img(tc.tag))
+		if !hasErr(errs, want) {
+			t.Fatalf("tag %s: want %q, got %v", tc.tag, want, errs)
+		}
+		if !hasErr(errs, "Split them across separate folders, each with its own env.yaml and its own deployment.name/docker.name/podman.name, and deploy each as its own connector") {
+			t.Fatalf("tag %s: want cap error to name the remedy, got %v", tc.tag, errs)
+		}
+		// Exactly the cap must not trip it.
+		if errs := count(tc.cap_, img(tc.tag)); hasErr(errs, "workflows found") {
+			t.Fatalf("tag %s: %d workflows should not trip the cap, got %v", tc.tag, tc.cap_, errs)
+		}
 	}
+	// No readable release: nothing is reported, however many workflows.
+	for name, im := range map[string]*spec.Image{
+		"no image": nil,
+		"digest":   img("sha256:abc123"),
+		"latest":   img("latest"),
+	} {
+		if errs := count(MaxWorkflows+1, im); hasErr(errs, "workflows found") {
+			t.Fatalf("%s: want no count finding, got %v", name, errs)
+		}
+	}
+}
 
-	// Exactly MaxWorkflows must not trip the cap.
-	errs2, _ := Run(Context{Workflows: manyWorkflows(MaxWorkflows), Defaults: &spec.Defaults{}})
-	if hasErr(errs2, "workflows found") {
-		t.Fatalf("MaxWorkflows workflows should not trip the cap, got %v", errs2)
+// TestWorkflowCapValues pins the cap per release, including the not-ok case.
+func TestWorkflowCapValues(t *testing.T) {
+	for _, tc := range []struct {
+		tag string
+		n   int
+		ok  bool
+	}{{"3.1.0", 20, true}, {"3.2.0", 100, true}, {"4.0.0", 100, true}, {"2.14.1", 20, true}, {"latest", 0, false}, {"", 0, false}} {
+		n, ok := WorkflowCap(&spec.Image{Tag: tc.tag})
+		if n != tc.n || ok != tc.ok {
+			t.Errorf("WorkflowCap(%q) = %d, %v; want %d, %v", tc.tag, n, ok, tc.n, tc.ok)
+		}
+	}
+	if n, ok := WorkflowCap(nil); n != 0 || ok {
+		t.Errorf("WorkflowCap(nil) = %d, %v; want 0, false", n, ok)
 	}
 }
 

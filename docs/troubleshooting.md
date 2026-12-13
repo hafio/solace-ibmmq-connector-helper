@@ -27,8 +27,9 @@ in [configuration.md](configuration.md), the verbs in
 - **`workflow-10.yaml` is workflow 2, not 10.** Files sort in byte order, so
   `10` comes before `2`. Zero-pad past 9. Renaming or adding a file renumbers
   everything after it, and the `input-<N>`/`output-<N>` bindings move too.
-- **More than 20 workflows is an error.** The connector binds ids 0 to 19 and
-  silently ignores the rest. Split the folder; each folder is one connector.
+- **Too many workflows is an error.** The limit is 20 before connector 3.2 and
+  100 from 3.2, read from `image.tag`. The connector silently ignores the rest.
+  Split the folder; each folder is one connector.
 - **Renaming a workflow file orphans its MQ durable subscription.** The file
   name is part of the derived name.
 - **A Solace `topic:` source is rejected.** The connector would start cleanly

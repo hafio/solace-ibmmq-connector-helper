@@ -20,17 +20,34 @@ import (
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
 
-// MaxWorkflows is the connector runtime's cap on workflow IDs (0..19) per
-// application.yml, and therefore the most one connector instance can run. The
-// Spring Boot app binds ids 0..19 only: a workflow numbered 20 or higher is
-// silently ignored, not rejected.
+// The connector runtime binds workflow ids 0..N-1 per application.yml, and N
+// depends on the release: 20 before 3.2 (MaxWorkflowsBefore320) and 100 from 3.2
+// on (MaxWorkflows). A workflow numbered at or above N is silently ignored, not
+// rejected. The release is read from image.tag; a tag naming none (a digest,
+// latest, empty) skips the check.
 //
-// That silence is why exceeding this is a hard error here rather than a warning.
-// A 21st workflow would otherwise generate cleanly, deploy cleanly, and simply
-// never run -- with nothing in the config or the connector's own output saying
-// so. Splitting the folder is the user's call, since only they know which flows
-// belong on which connector.
-const MaxWorkflows = 20
+// That silence is why exceeding the cap is a hard error here rather than a
+// warning. One workflow past it would otherwise generate cleanly, deploy
+// cleanly, and simply never run -- with nothing in the config or the connector's
+// own output saying so. Splitting the folder is the user's call, since only they
+// know which flows belong on which connector.
+const (
+	MaxWorkflowsBefore320 = 20
+	MaxWorkflows          = 100
+)
+
+// WorkflowCap is the most workflows the image's release runs. ok is false when
+// the tag names no release, and the count is then not checked.
+func WorkflowCap(img *spec.Image) (n int, ok bool) {
+	major, minor, ok := img.Release()
+	if !ok {
+		return 0, false
+	}
+	if major > 3 || (major == 3 && minor >= 2) {
+		return MaxWorkflows, true
+	}
+	return MaxWorkflowsBefore320, true
+}
 
 // Platform keys shared by validate, the runner, and the CLI: the section name
 // in env.yaml, the argv[0] allowlist key, and the --allow-command threading
@@ -156,7 +173,7 @@ func Run(ctx Context) (errs, warns []Issue) {
 	// a block under a name nothing reads (mirrors docker/podman .secrets).
 	checkRemovedDefaultsKeys(add, d)
 
-	checkWorkflowCount(add, len(ctx.Workflows))
+	checkWorkflowCount(add, len(ctx.Workflows), ctx.Image)
 
 	// Reusable connection definitions + per-workflow structural checks.
 	checkConnections(add, warn, ctx.Env, d, stores)
@@ -206,12 +223,14 @@ func Run(ctx Context) (errs, warns []Issue) {
 // instance can run. The tool does not split them: which flows belong on which
 // connector is a deployment decision (they share a leader election, a set of
 // credentials, and a resource budget), so it names the remedy instead of guessing.
-func checkWorkflowCount(add func(string, string, ...any), n int) {
-	if n <= MaxWorkflows {
+// An image tag naming no release leaves the count unchecked.
+func checkWorkflowCount(add func(string, string, ...any), n int, img *spec.Image) {
+	limit, ok := WorkflowCap(img)
+	if !ok || n <= limit {
 		return
 	}
-	add(fileEnv, "%d workflows found, but one connector instance runs at most %d (workflow ids 0..%d). Split them across separate folders, each with its own env.yaml and its own deployment.name/docker.name/podman.name, and deploy each as its own connector",
-		n, MaxWorkflows, MaxWorkflows-1)
+	add(fileEnv, "%d workflows found, but connector %s runs at most %d (workflow ids 0..%d). Split them across separate folders, each with its own env.yaml and its own deployment.name/docker.name/podman.name, and deploy each as its own connector",
+		n, img.Tag, limit, limit-1)
 }
 
 // checkRemovedDefaultsKeys rejects the connector-defaults keys the tool retired:

@@ -565,37 +565,49 @@ func TestConfigWarnsOnANearMissKeyButStillRenders(t *testing.T) {
 	}
 }
 
-// TestConfigWorkflowCap pins the new hard cap: a folder holding more than
-// validate.MaxWorkflows workflows is a fatal error through the real
-// gen.Config path (no sharding, no output).
+// TestConfigWorkflowCap pins the hard cap: a folder holding more workflows than
+// the image's release runs is a fatal error through the real gen.Config path
+// (no sharding, no output). The release comes from image.tag in env.yaml, and a
+// request with no image leaves the count unchecked.
 func TestConfigWorkflowCap(t *testing.T) {
-	out, errs, _ := Config(Request{Workflows: synthWorkflowFiles(21)}, Resolver{})
+	envFor := func(tag string) *File {
+		return &File{Name: "env.yaml", Data: []byte("image:\n  name: img\n  tag: " + tag + "\n")}
+	}
+	out, errs, _ := Config(Request{Env: envFor("3.1.0"), Workflows: synthWorkflowFiles(21)}, Resolver{})
 	if out != "" {
 		t.Errorf("expected no output over the cap, got:\n%s", out)
 	}
-	want := "21 workflows found, but one connector instance runs at most 20 (workflow ids 0..19). Split them across separate folders, each with its own env.yaml and its own deployment.name/docker.name/podman.name, and deploy each as its own connector"
+	want := "21 workflows found, but connector 3.1.0 runs at most 20 (workflow ids 0..19). Split them across separate folders, each with its own env.yaml and its own deployment.name/docker.name/podman.name, and deploy each as its own connector"
 	if !issuesContain(errs, want) {
 		t.Fatalf("errs = %v, want one containing %q", errs, want)
 	}
 	// At the cap is still fine.
-	if _, errs, _ := Config(Request{Workflows: synthWorkflowFiles(20)}, Resolver{}); len(errs) > 0 {
+	if _, errs, _ := Config(Request{Env: envFor("3.1.0"), Workflows: synthWorkflowFiles(20)}, Resolver{}); issuesContain(errs, "workflows found") {
 		t.Errorf("20 workflows should not hit the cap: %v", errs)
+	}
+	// 3.2 and later run 100.
+	if _, errs, _ := Config(Request{Env: envFor("3.2.0"), Workflows: synthWorkflowFiles(100)}, Resolver{}); issuesContain(errs, "workflows found") {
+		t.Errorf("100 workflows on 3.2.0 should not hit the cap: %v", errs)
+	}
+	// No image, no release, no check.
+	if _, errs, _ := Config(Request{Workflows: synthWorkflowFiles(101)}, Resolver{}); issuesContain(errs, "workflows found") {
+		t.Errorf("no image should leave the count unchecked: %v", errs)
 	}
 }
 
 // TestGenerateKubernetesWorkflowCap covers the same cap through the
 // kubernetes target: over the limit is fatal and produces no manifest.
 func TestGenerateKubernetesWorkflowCap(t *testing.T) {
-	envData := "image:\n  name: img\n  tag: v1\nkubernetes:\n  deployment:\n    name: solmq\n    namespace: ns\n  service:\n    enabled: true\n    port: 8090\n"
+	envData := "image:\n  name: img\n  tag: 3.2.0\nkubernetes:\n  deployment:\n    name: solmq\n    namespace: ns\n  service:\n    enabled: true\n    port: 8090\n"
 	req := Request{
 		Env:       &File{Name: "env.yaml", Data: []byte(envData)},
-		Workflows: synthWorkflowFiles(21),
+		Workflows: synthWorkflowFiles(101),
 	}
 	out, errs, _ := GenerateKubernetes(req, Resolver{}, KubeOpts{})
 	if out != "" {
 		t.Errorf("expected no manifest over the cap, got:\n%s", out)
 	}
-	if !issuesContain(errs, "21 workflows found, but one connector instance runs at most 20") {
+	if !issuesContain(errs, "101 workflows found, but connector 3.2.0 runs at most 100") {
 		t.Fatalf("errs = %v, want the workflow-cap message", errs)
 	}
 }

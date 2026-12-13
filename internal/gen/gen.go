@@ -98,11 +98,13 @@ type Issue = validate.Issue
 // Config parses+validates the request and returns the application.yml -- the
 // same document deploy ships on every platform: each store at its mount path,
 // each credential a placeholder resolved from the mounted secrets. One folder
-// is one connector instance: validate rejects a folder holding more than
-// validate.MaxWorkflows workflows rather than splitting it.
+// is one connector instance: validate rejects a folder holding more workflows
+// than the image's release runs (validate.WorkflowCap) rather than splitting it.
 func Config(r Request, res Resolver) (out string, errs, warns []Issue) {
 	wfs, e, pissues, ewarns := parse(r, res)
-	verrs, w := validate.Run(validate.Context{Workflows: wfs, Defaults: &e.Defaults, Env: res.Env})
+	// Image carries the release the workflow cap follows; with no platform flag
+	// set, checkImage still skips the image block itself.
+	verrs, w := validate.Run(validate.Context{Workflows: wfs, Defaults: &e.Defaults, Image: e.Image, Env: res.Env})
 	errs = append(pissues, verrs...)
 	warns = append(ewarns, w...)
 	if len(errs) > 0 {
@@ -815,9 +817,9 @@ func resolveStatusPassword(res Resolver) (string, error) {
 // ---- config building ---------------------------------------------------------
 
 // built is the consolidated model and its rendered application.yml. One folder
-// yields exactly one of these: a connector instance runs at most
-// validate.MaxWorkflows workflows, and validate rejects a folder holding more
-// rather than splitting it.
+// yields exactly one of these: a connector instance runs at most the
+// validate.WorkflowCap of its release, and validate rejects a folder holding
+// more rather than splitting it.
 type built struct {
 	appYAML string
 	model   *consolidate.Model
