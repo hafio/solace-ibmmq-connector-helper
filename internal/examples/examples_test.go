@@ -128,7 +128,7 @@ func TestWorkflow0TransformExampleValidWhenUncommented(t *testing.T) {
 			t.Errorf("the uncommented example raised a transform finding: %v", w)
 		}
 	}
-	if !strings.Contains(out, "      0:\n        enabled: true\n        transform:\n          expressions:\n") {
+	if !strings.Contains(out, "      0:\n        enabled: true\n        transform:\n          enabled: true\n          expressions:\n") {
 		t.Errorf("the example's transform is not rendered under workflow 0:\n%s", out)
 	}
 }

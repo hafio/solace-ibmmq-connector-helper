@@ -27,6 +27,7 @@ building and releasing it, read [DEVELOPMENT.md](DEVELOPMENT.md).
 10. [Status, logs and cli](#10-status-logs-and-cli)
 11. [download jar](#11-download-jar)
 12. [Runner seams](#12-runner-seams)
+13. [Open questions against the 3.2.4 reference](#13-open-questions-against-the-324-reference)
 
 ## 1. Architecture
 
@@ -383,6 +384,17 @@ and dropped a connection's own `false`. Now the Solace API's default (validate)
 applies unless the connection's `api-properties` say otherwise, and every
 command warns when one turns it off.
 
+**Solace `api-properties` keys are compared without regard to letter case.**
+The Solace API matches a key's text against the property's constant name
+case-insensitively, so `ssl_validate_certificate: false` turns validation off.
+Dashes and camelCase are not folded, so `ssl-validate-certificate` still has no
+effect and keeps its warning. The posture checks, the binder conflict check and
+the passthrough collision with a tool-managed key (`SSL_TRUST_STORE`) all use
+that comparison, for the Solace binder and the leader-election session. Two
+entries of one block that differ only in case are an error, because the API
+would read them as one property and keep one of them. MQ additional-properties
+keys keep exact matching.
+
 **Every MQ binder carries `spring.main.sources:
 org.springframework.boot.autoconfigure.ssl.SslAutoConfiguration`.** Spring Cloud
 Stream runs a binder with its own `environment:` in a child context with no
@@ -594,3 +606,38 @@ compile-time fact.
 
 Every runner prints nothing of its own. The child's output is returned to the
 caller, which reports it followed by `ok: <action> <platform>` or `error: ...`.
+
+## 13. Open questions against the 3.2.4 reference
+
+The owner's configuration reference was re-verified against the `3.2.4` jar.
+Where it disagrees with what the tool does and the difference is not proven, the
+tool is unchanged and the question is recorded here.
+
+**`transform.enabled` is the operator's to write.** The connector ships
+`transform.enabled: false`, and the tool writes the `transform:` block verbatim,
+so a block without `enabled: true` is not applied. The tool does not add the
+key. `validate` warns when a block has expressions or a payload content-type and
+no `enabled: true`, and stays quiet for `enabled: false`, a legal state.
+
+**Open questions.**
+
+- **Workflow cap.** The tool refuses more than 20 workflows. The reference shows
+  workflow ids 0 to 99 in 3.2.4. The older jars are to be checked before the cap
+  changes; until then it stays 20.
+- **`user-authentication-mqcsp`.** The tool and its examples use this spelling.
+  The reference lists the property as `use-authentication-m-q-c-s-p`. The two
+  differ by more than case and separators (`user` against `use`), so relaxed
+  binding does not make them one name. Which one the connector reads is
+  unproven.
+- **`session.api-properties` for the leader-election session's TLS.** The tool
+  writes the session's store wiring there. Whether the 3.2.4 session reads it is
+  unproven.
+- **`transform-headers` deprecation.** The tool says "since connector 2.9.0".
+  The reference says "since 2.12.13". The warning text is unchanged.
+- **Actuator port.** The tool writes `management.server.port`. The reference
+  names root-level `server.port` as the connector's HTTP port and treats
+  `management.server.port` as a way to move the actuator endpoints only.
+- **Syslog logback file.** The tool's `logback-spring.xml` replaces the
+  connector's own. Whether that drops settings the connector's file carries,
+  such as its rate-limit and profile switches, is unproven.
+- **Built-in lib lists.** The tool has no built-in jar list for 3.2.4.

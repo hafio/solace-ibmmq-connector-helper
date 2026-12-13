@@ -283,6 +283,7 @@ and is written to `solace.connector.workflows.<N>.transform` verbatim:
 
 ```yaml
 transform:
+  enabled: true
   source-payload:
     content-type: application/json
   target-payload:
@@ -296,6 +297,7 @@ transform:
 
 | Key | Meaning |
 |---|---|
+| `enabled` | `true` applies the block; the connector's default is `false`, which leaves it off |
 | `source-payload.content-type` | `application/json`, or the default `application/vnd.solace.micro-integration.unspecified` (payload unreadable) |
 | `target-payload.content-type` | the same for the target |
 | `expressions` | ordered list of `- transform: "<SpEL>"` |
@@ -319,6 +321,9 @@ Shape checks, on every command:
 | an unknown key at any level | warning: passed through |
 | a `content-type` other than the two above | warning: passed through |
 | empty `expressions:`, or neither expressions nor a content type | warning: the block does nothing |
+| expressions or a content type, and no `enabled: true` | warning: the block is not applied |
+| `enabled:` not a true or false value (`yes`, `1`) | warning: the tool cannot report whether the block applies |
+| `enabled:` a list or mapping | error |
 | `transform` or `transform-headers` under a side or its blocks | error: move it to the top level |
 | `transform-payload(s)` anywhere | error: write payload expressions in `transform:` |
 | any other `transform...` key, in a workflow file or in `env.yaml` | error: a typo, or the wrong file |
@@ -338,16 +343,18 @@ transform-headers:
 ```yaml
 # after
 transform:
+  enabled: true
   expressions:
     - transform: "target['headers']['route'] = #joinString('/', source['headers']['region'], source['headers']['status'])"
     - transform: "target['headers']['count'] = #convertNumberToString(source['headers']['count'])"
 ```
 
-1. Each `<header>: <expr>` becomes `- transform: "target['headers']['<header>'] = <expr>"`.
-2. `headers.<name>` becomes `source['headers']['<name>']`; Java methods become
+1. Add `enabled: true` to the block.
+2. Each `<header>: <expr>` becomes `- transform: "target['headers']['<header>'] = <expr>"`.
+3. `headers.<name>` becomes `source['headers']['<name>']`; Java methods become
    Solace functions (`T(String).join()` to `#joinString()`, `.split()` to
    `#splitString()`, `.toString()` to `#convertNumberToString()`).
-3. Add an expression for every header the target still needs.
+4. Add an expression for every header the target still needs.
    `transform-headers` carried headers over by default; `transform:` carries
    none.
 
@@ -508,14 +515,16 @@ no keystore presents no client certificate.
 
 The tool writes no validation policy for Solace. The API validates the broker
 certificate by default. A `tcps://` connection whose `api-properties` set
-`SSL_VALIDATE_CERTIFICATE: false` gets exactly that, truststore or not. Every
-command reports it:
+`SSL_VALIDATE_CERTIFICATE: false` gets exactly that, truststore or not. The
+API reads the key in any letter case, so `ssl_validate_certificate` counts too.
+Every command reports it:
 
 | Found | Result |
 |---|---|
 | `SSL_VALIDATE_CERTIFICATE: false` | warning naming the host and every side it reaches |
 | a value other than `true`/`false` (`no`, `0`, `${VAR}`) | warning: posture cannot be reported |
-| another spelling (`ssl_validate_certificate`) | warning: likely ignored by the API |
+| a dash or camelCase spelling (`ssl-validate-certificate`) | warning: likely ignored by the API |
+| two spellings that differ only in case, in one `api-properties` block | error: keep one |
 | two sides on one binder with different values | error |
 | an inline management session differing from the workflow sides | warning: use `conn-ref` |
 

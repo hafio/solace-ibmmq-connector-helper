@@ -177,7 +177,7 @@ func TestMergeProp(t *testing.T) {
 
 func TestAppendPassthroughCollision(t *testing.T) {
 	var warns []string
-	out := appendPassthrough([]Prop{{Key: "T", Val: "x"}}, []Prop{{Key: "P", Val: "y"}, {Key: "T", Val: "z"}}, &warns, binderOwner("bndr"))
+	out := appendPassthrough([]Prop{{Key: "T", Val: "x"}}, []Prop{{Key: "P", Val: "y"}, {Key: "T", Val: "z"}}, &warns, binderOwner("bndr"), exactKey)
 	if len(out) != 2 || len(warns) != 1 {
 		t.Fatalf("out=%v warns=%v", out, warns)
 	}
@@ -187,6 +187,21 @@ func TestAppendPassthroughCollision(t *testing.T) {
 	want := `binder "bndr": passthrough overrides tool-managed key "T"; tool value kept`
 	if warns[0] != want {
 		t.Errorf("warning = %q, want %q", warns[0], want)
+	}
+
+	// A Solace api-properties key is matched case-insensitively, as the Solace
+	// API reads it: the variant is dropped with a warning naming it as written.
+	warns = nil
+	out = appendPassthrough([]Prop{{Key: "SSL_TRUST_STORE", Val: "x"}}, []Prop{{Key: "ssl_trust_store", Val: "z"}, {Key: "P", Val: "y"}}, &warns, binderOwner("bndr"), spec.SameAPIPropertyKey)
+	if len(out) != 2 || out[1].Key != "P" || len(warns) != 1 || warns[0] != `binder "bndr": passthrough overrides tool-managed key "ssl_trust_store"; tool value kept` {
+		t.Errorf("case variant: out=%v warns=%v", out, warns)
+	}
+
+	// An MQ binder keeps exact equality: the case variant is a different key.
+	warns = nil
+	out = appendPassthrough([]Prop{{Key: "T", Val: "x"}}, []Prop{{Key: "t", Val: "z"}}, &warns, binderOwner("bndr"), exactKey)
+	if len(out) != 2 || len(warns) != 0 {
+		t.Errorf("exact match: out=%v warns=%v", out, warns)
 	}
 }
 
@@ -268,21 +283,6 @@ func TestBuildMessageLoopWarning(t *testing.T) {
 	_, warns := Build([]spec.Workflow{{File: "10.yaml", Enabled: true, SourceSet: true, TargetSet: true, Source: s, Target: s}}, nil, Opts{})
 	if !containsSub(warns, "message loop") {
 		t.Fatalf("want loop warn, got %v", warns)
-	}
-}
-
-func TestBuildSolaceTopicSourceEmitsConsumerTopic(t *testing.T) {
-	src := spec.Side{System: spec.SystemSolace, Host: "tcps://b", MsgVPN: "v", ClientUserEnv: "SOL_USER", ClientPassEnv: "SOL_PASSWORD", DestKind: spec.DestTopic, Dest: "evt/in"}
-	tgt := spec.Side{System: spec.SystemMQ, ConnName: "h(1)", QueueManager: "QM", Channel: "C", UserEnv: "MQ_USER", PasswordEnv: "MQ_PASSWORD", DestKind: spec.DestQueue, Dest: "OUT"}
-	m, _ := Build([]spec.Workflow{{File: "10.yaml", Enabled: true, SourceSet: true, TargetSet: true, Source: src, Target: tgt}}, nil, Opts{})
-	var in0 *SolaceBinding
-	for _, sb := range m.SolaceBindings {
-		if sb.Name == "input-0" {
-			in0 = sb
-		}
-	}
-	if in0 == nil || in0.Role != "consumer" || in0.DestType != spec.DestTopic {
-		t.Fatalf("Solace topic source should emit consumer destination-type=topic, got %+v", in0)
 	}
 }
 
@@ -571,26 +571,32 @@ func TestBuildLeaderElection(t *testing.T) {
 // dropped, the tool value is kept, and the warning names the session rather than
 // a binder -- it has no binder name to quote.
 func TestBuildLeaderElectionSessionPassthroughCollision(t *testing.T) {
-	d := &spec.Defaults{
-		LeaderElection: spec.LeaderElection{Present: true, Mode: spec.LeaderActiveStby, Queue: "mgmt-q", ConnRef: "edge"},
-		Connections: map[string]spec.Side{
-			"edge": {System: spec.SystemSolace, Host: "tcps://b:55443", MsgVPN: "prod", ClientUserEnv: "EDGE_USER", ClientPassEnv: "EDGE_PASS", Truststore: "edge-ca",
-				APIProps: propsNode(t, "SSL_TRUST_STORE: /wrong.jks\nREAPPLY_SUBSCRIPTIONS: true\n")},
-		},
-		TLS: spec.TLSConfig{Stores: map[string]*spec.Store{"edge-ca": {Existing: &spec.StoreExisting{PKCS12: "./certs/truststore.jks"}, PasswordEnv: "TRUSTSTORE_PASSWORD_ENV"}}},
-	}
-	secretRef, _ := testSecretRef()
-	var warns []string
-	le := buildLeaderElection(d, secretRef, fixedLeaderNames, &warns)
-	if ts := trustStoreVal(le); ts != "/app/external/classpath/truststores/edge-ca" {
-		t.Errorf("SSL_TRUST_STORE = %q, want the tool value to win", ts)
-	}
-	if last := le.Session.APIProps[len(le.Session.APIProps)-1]; last.Key != "REAPPLY_SUBSCRIPTIONS" {
-		t.Errorf("the non-colliding passthrough key should survive, got %+v", le.Session.APIProps)
-	}
-	want := `leader-election session: passthrough overrides tool-managed key "SSL_TRUST_STORE"; tool value kept`
-	if len(warns) != 1 || warns[0] != want {
-		t.Errorf("warns = %v, want exactly [%q]", warns, want)
+	// The Solace API reads api-properties keys case-insensitively, so a case
+	// variant collides too and is warned about as written.
+	for _, key := range []string{"SSL_TRUST_STORE", "ssl_trust_store"} {
+		t.Run(key, func(t *testing.T) {
+			d := &spec.Defaults{
+				LeaderElection: spec.LeaderElection{Present: true, Mode: spec.LeaderActiveStby, Queue: "mgmt-q", ConnRef: "edge"},
+				Connections: map[string]spec.Side{
+					"edge": {System: spec.SystemSolace, Host: "tcps://b:55443", MsgVPN: "prod", ClientUserEnv: "EDGE_USER", ClientPassEnv: "EDGE_PASS", Truststore: "edge-ca",
+						APIProps: propsNode(t, key+": /wrong.jks\nREAPPLY_SUBSCRIPTIONS: true\n")},
+				},
+				TLS: spec.TLSConfig{Stores: map[string]*spec.Store{"edge-ca": {Existing: &spec.StoreExisting{PKCS12: "./certs/truststore.jks"}, PasswordEnv: "TRUSTSTORE_PASSWORD_ENV"}}},
+			}
+			secretRef, _ := testSecretRef()
+			var warns []string
+			le := buildLeaderElection(d, secretRef, fixedLeaderNames, &warns)
+			if ts := trustStoreVal(le); ts != "/app/external/classpath/truststores/edge-ca" {
+				t.Errorf("SSL_TRUST_STORE = %q, want the tool value to win", ts)
+			}
+			if last := le.Session.APIProps[len(le.Session.APIProps)-1]; last.Key != "REAPPLY_SUBSCRIPTIONS" {
+				t.Errorf("the non-colliding passthrough key should survive, got %+v", le.Session.APIProps)
+			}
+			want := `leader-election session: passthrough overrides tool-managed key "` + key + `"; tool value kept`
+			if len(warns) != 1 || warns[0] != want {
+				t.Errorf("warns = %v, want exactly [%q]", warns, want)
+			}
+		})
 	}
 }
 

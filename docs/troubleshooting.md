@@ -33,6 +33,9 @@ in [configuration.md](configuration.md), the verbs in
   name is part of the derived name.
 - **A Solace `topic:` source is rejected.** The connector would start cleanly
   and never consume. Consume from a queue subscribed to the topic.
+- **A `transform:` block does nothing without `enabled: true`.** The connector
+  leaves it off by default. `validate` warns when the block has content and no
+  `enabled: true`.
 - **The `undefined` binder is always emitted.** Multi-binder syntax is always
   used; this is expected.
 

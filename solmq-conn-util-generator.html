@@ -2096,7 +2096,7 @@ function checkUnusedStores(warn, m){
 
 // ===== Certificate-validation posture (port of internal/validate/apiprops.go) =====
 const VALIDATE_CERT_KEY = 'SSL_VALIDATE_CERTIFICATE';
-function statedProp(s){ return (s.props || []).find(p => p.key === VALIDATE_CERT_KEY) || null; }
+function statedProp(s){ return (s.props || []).find(p => sameAPIPropertyKey(p.key, VALIDATE_CERT_KEY)) || null; }
 function validateLiteral(p){
   if(!p || p.children) return '';
   const v = plainVal(p.val).toLowerCase();
@@ -2129,10 +2129,18 @@ function checkValidatePosture(add, warn, m, resolved){
   }));
   const leaderRef = m.leader.connRef || '';
   postureSites(m).forEach(st => {
-    if(!isTCPS(st.side.host)) return;
     const where = st.label + ' solace';
-    (st.side.props || []).forEach(p => {
-      if(p.key !== VALIDATE_CERT_KEY && canonicalKey(p.key) === canonicalKey(VALIDATE_CERT_KEY)){
+    const props = st.side.props || [];
+    props.forEach((p, i) => {
+      for(let j = 0; j < i; j++){
+        if(props[j].key !== p.key && sameAPIPropertyKey(props[j].key, p.key)){
+          add(st.file, `${where}: api-properties sets ${goQuote(props[j].key)} and ${goQuote(p.key)}, which the Solace API reads as one property; keep one`);
+        }
+      }
+    });
+    if(!isTCPS(st.side.host)) return;
+    props.forEach(p => {
+      if(!sameAPIPropertyKey(p.key, VALIDATE_CERT_KEY) && canonicalKey(p.key) === canonicalKey(VALIDATE_CERT_KEY)){
         warn(st.file, `${where}: api-properties ${goQuote(p.key)} is another spelling of ${VALIDATE_CERT_KEY}; the Solace API ignores property names it does not recognise, so this entry likely has no effect -- write ${VALIDATE_CERT_KEY}`);
       }
     });
@@ -3062,6 +3070,9 @@ const LEADER_SESSION_OWNER = 'leader-election session';
 // canonicalKey folds a property name the way Spring's relaxed binding matches
 // it: case and the - and _ separators are ignored. Mirrors spec.CanonicalKey.
 function canonicalKey(k){ return String(k).replace(/[-_]/g, '').toLowerCase(); }
+// sameAPIPropertyKey: the Solace API matches an api-properties key case-insensitively
+// against the property's constant name; dashes and camelCase are not folded.
+function sameAPIPropertyKey(a, b){ return String(a).toLowerCase() === String(b).toLowerCase(); }
 // overlayExtras lays a connection's own other keys over a defaults block: a key
 // the connection also sets (by canonical name) is replaced where the default
 // stood, anything else is appended, no warning. Mirrors consolidate.go.
@@ -3091,11 +3102,12 @@ function dropManaged(props, system, warns, owner){
 // appendPassthrough appends verbatim props after the tool-managed props, dropping
 // (with a warning) any passthrough key that collides with a tool-managed key.
 // owner is the ready-made label the warning opens with.
-function appendPassthrough(tool, pass, warns, owner){
-  const keys = {};
-  tool.forEach(p => { keys[p.key] = true; });
+// same decides whether two keys collide: sameAPIPropertyKey for a Solace
+// api-properties block, exactKey for an MQ one.
+function appendPassthrough(tool, pass, warns, owner, same){
+  const managed = tool.slice();
   pass.forEach(p => {
-    if(keys[p.key]){
+    if(managed.some(t => same(t.key, p.key))){
       warns.push(`${owner}: passthrough overrides tool-managed key "${p.key}"; tool value kept`);
       return;
     }
@@ -3103,6 +3115,8 @@ function appendPassthrough(tool, pass, warns, owner){
   });
   return tool;
 }
+// exactKey is appendPassthrough's comparison for an MQ binder.
+function exactKey(a, b){ return a === b; }
 // STORE_MOUNT_DIR mirrors tls.MountDir: every selected store is mounted there,
 // under its tls.stores name, on every platform.
 const STORE_MOUNT_DIR = '/app/external/classpath/truststores';
@@ -3392,7 +3406,7 @@ function consolidateBuild(wfs, m, statusPassword){
       if(a.tls){
         props = solaceProps(m, { truststore: a.truststore, keystore: a.keystore, keyAlias: a.keyAlias }, secretRef);
       }
-      sb.apiProps = appendPassthrough(props, a.pass2, warns, binderOwner(a.name));
+      sb.apiProps = appendPassthrough(props, a.pass2, warns, binderOwner(a.name), sameAPIPropertyKey);
       a.binder = { name: a.name, kind: 'solace', solace: sb };
     } else {
       const mb = { queueManager: a.qm, channel: a.ch, connName: a.conn,
@@ -3411,7 +3425,7 @@ function consolidateBuild(wfs, m, statusPassword){
         }
       }
       const props = a.cipher ? [{ key: 'WMQ_SSL_CIPHER_SUITE', val: a.cipher }] : [];
-      mb.addlProps = appendPassthrough(props, a.pass2, warns, binderOwner(a.name));
+      mb.addlProps = appendPassthrough(props, a.pass2, warns, binderOwner(a.name), exactKey);
       a.binder = { name: a.name, kind: 'mq', mq: mb };
     }
     model.binders.push(a.binder);
@@ -3517,10 +3531,10 @@ function emitBindingOptions(model, name, s, isInput, file){
     return;
   }
   // Solace defaults: a consumer binds to a queue endpoint, a producer publishes to
-  // a topic. Emit destination-type only when the side departs from that default.
+  // a topic. Emit destination-type only when a producer departs from that default;
+  // validate refuses a Solace topic source, so a consumer never does.
   let destType = '';
-  if(isInput && s.destKind === 'topic') destType = 'topic';
-  else if(!isInput && s.destKind === 'queue') destType = 'queue';
+  if(!isInput && s.destKind === 'queue') destType = 'queue';
   if(!destType && !extra.length) return;
   model.solaceB.push({ name: name, role: role, destType: destType, extra: extra });
 }
@@ -3554,7 +3568,7 @@ function buildLeaderElection(m, secretRef, leaderNames, warns){
     // One session resolves to exactly one connection, so unlike a binder -- which
     // accumulates passthrough from every side that dedups onto it -- there is
     // nothing to mergeProp across: the mapping goes straight through.
-    s.apiProps = appendPassthrough(props, sess.props || [], warns, LEADER_SESSION_OWNER);
+    s.apiProps = appendPassthrough(props, sess.props || [], warns, LEADER_SESSION_OWNER, sameAPIPropertyKey);
     out.session = s;
   }
   return out;

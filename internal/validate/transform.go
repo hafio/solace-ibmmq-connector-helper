@@ -120,16 +120,18 @@ func checkMisplacedTransform(add func(string, string, ...any), file, p string) {
 // each naming the content-type that payload is read as, and expressions: as an
 // ordered list of - transform: <SpEL expression> items.
 //
-// enabled is the one key Solace documents inconsistently -- its IBM MQ
-// migration guide adds enabled: true, its property table does not list it --
-// so until that is settled it is passed through as written and not checked.
+// enabled: is the operator's to write -- the tool passes it through as written.
+// The connector's default is transform.enabled: false, so a block with
+// expressions or a payload content-type and no enabled: true is not applied;
+// that is a warning. enabled: false is a legal state and stays quiet, and a
+// value that is not a scalar is an error.
 func checkTransform(add, warn func(string, string, ...any), file string, n *yaml.Node) {
 	const key = spec.TransformKey
 	if n.Kind != yaml.MappingNode {
 		add(file, "%s must be a mapping (source-payload:, target-payload:, expressions:), got a %s", key, spec.YAMLKind(n))
 		return
 	}
-	var exprs *yaml.Node
+	var exprs, enabled *yaml.Node
 	contentType := false
 	for _, kv := range mappingEntries(add, file, key, n) {
 		switch kv.key {
@@ -140,11 +142,12 @@ func checkTransform(add, warn func(string, string, ...any), file string, n *yaml
 				contentType = true
 			}
 		case "enabled":
-			// Passed through unchecked; see the doc comment above.
+			enabled = kv.value
 		default:
 			warn(file, "%s.%s is not a key this tool knows: it is passed through as written, but the connector reads a transform from source-payload, target-payload and expressions -- check the spelling", key, kv.key)
 		}
 	}
+	checkTransformEnabled(add, warn, file, enabled, contentType || (exprs != nil && exprs.Kind == yaml.SequenceNode && len(exprs.Content) > 0))
 	if isNull(exprs) {
 		if !contentType {
 			warn(file, "%s sets no expressions and no payload content-type, so it does nothing", key)
@@ -152,6 +155,29 @@ func checkTransform(add, warn func(string, string, ...any), file string, n *yaml
 		return
 	}
 	checkTransformExpressions(add, warn, file, exprs)
+}
+
+// checkTransformEnabled checks transform.enabled (n, nil when not written).
+// active says the block holds expressions or a payload content-type, so a block
+// the connector would not apply is worth a warning.
+func checkTransformEnabled(add, warn func(string, string, ...any), file string, n *yaml.Node, active bool) {
+	const key = spec.TransformKey
+	switch {
+	case isNull(n):
+		if active {
+			warn(file, "%s sets no enabled: true, and the connector's default is transform.enabled: false, so this block is not applied -- add enabled: true", key)
+		}
+	case n.Kind != yaml.ScalarNode:
+		add(file, "%s.enabled must be true or false, got a %s", key, spec.YAMLKind(n))
+	default:
+		switch strings.ToLower(strings.TrimSpace(n.Value)) {
+		case "true", "false":
+		default:
+			if !strings.Contains(n.Value, "${") {
+				warn(file, "%s.enabled is %q, not the literal true or false, so whether the connector applies this block cannot be reported; write true or false", key, n.Value)
+			}
+		}
+	}
 }
 
 // checkPayloadBlock checks transform.source-payload or transform.target-payload

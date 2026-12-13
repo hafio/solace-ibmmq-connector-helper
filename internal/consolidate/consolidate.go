@@ -250,7 +250,7 @@ func Build(wfs []spec.Workflow, d *spec.Defaults, opts Opts) (*Model, []string) 
 					props = append(props, Prop{Key: kv.Key, Val: kv.Val})
 				}
 			}
-			props = appendPassthrough(props, a.pass2, &warns, binderOwner(a.name))
+			props = appendPassthrough(props, a.pass2, &warns, binderOwner(a.name), spec.SameAPIPropertyKey)
 			sb.APIProps = props
 			a.binder = &Binder{Name: a.name, Kind: spec.SystemSolace, Solace: sb}
 		case spec.SystemMQ:
@@ -277,7 +277,7 @@ func Build(wfs []spec.Workflow, d *spec.Defaults, opts Opts) (*Model, []string) 
 			if a.cipher != "" {
 				props = append(props, Prop{Key: "WMQ_SSL_CIPHER_SUITE", Val: a.cipher})
 			}
-			props = appendPassthrough(props, a.pass2, &warns, binderOwner(a.name))
+			props = appendPassthrough(props, a.pass2, &warns, binderOwner(a.name), exactKey)
 			mb.AddlProps = props
 			a.binder = &Binder{Name: a.name, Kind: spec.SystemMQ, MQ: mb}
 		}
@@ -357,11 +357,9 @@ func (m *Model) emitBindingOptions(name string, s spec.Side, isInput bool, file 
 	case spec.SystemSolace:
 		destType := ""
 		// Solace defaults: a consumer binds to a queue endpoint, a producer publishes
-		// to a topic. Emit destination-type only when the side departs from that default.
-		switch {
-		case isInput && s.DestKind == spec.DestTopic:
-			destType = spec.DestTopic // consuming a topic subscription (non-default)
-		case !isInput && s.DestKind == spec.DestQueue:
+		// to a topic. Emit destination-type only when a producer departs from that
+		// default; validate refuses a Solace topic source, so a consumer never does.
+		if !isInput && s.DestKind == spec.DestQueue {
 			destType = spec.DestQueue // producing to a queue (non-default)
 		}
 		if destType == "" && len(extra) == 0 {
@@ -472,7 +470,7 @@ func buildLeaderElection(d *spec.Defaults, secretRef secretFn, names leaderNameF
 		// One session resolves to exactly one connection, so unlike a binder --
 		// which accumulates passthrough from every side that dedups onto it --
 		// there is nothing to mergeProp across: the mapping goes straight through.
-		s.APIProps = appendPassthrough(props, nodeToProps(sess.APIProps), warns, leaderSessionOwner)
+		s.APIProps = appendPassthrough(props, nodeToProps(sess.APIProps), warns, leaderSessionOwner, spec.SameAPIPropertyKey)
 		m.Session = s
 	}
 	return m
@@ -720,14 +718,21 @@ func dropManaged(props []Prop, system string, warns *[]string, owner string) []P
 // appendPassthrough appends verbatim props after the tool-managed props, dropping
 // (with a warning) any passthrough key that collides with a tool-managed key.
 // owner is the already-formatted label the warning names: binderOwner(...) for a
-// binder, leaderSessionOwner for the management session.
-func appendPassthrough(tool []Prop, pass []Prop, warns *[]string, owner string) []Prop {
-	toolKeys := map[string]bool{}
-	for _, p := range tool {
-		toolKeys[p.Key] = true
+// binder, leaderSessionOwner for the management session. same decides whether two
+// keys collide: spec.SameAPIPropertyKey for a Solace api-properties block, exactKey
+// for an MQ one.
+func appendPassthrough(tool []Prop, pass []Prop, warns *[]string, owner string, same func(a, b string) bool) []Prop {
+	managed := tool[:len(tool):len(tool)] // the tool-managed props only, not what is appended below
+	collides := func(key string) bool {
+		for _, t := range managed {
+			if same(t.Key, key) {
+				return true
+			}
+		}
+		return false
 	}
 	for _, p := range pass {
-		if toolKeys[p.Key] {
+		if collides(p.Key) {
 			*warns = append(*warns, fmt.Sprintf("%s: passthrough overrides tool-managed key %q; tool value kept", owner, p.Key))
 			continue
 		}
@@ -735,3 +740,7 @@ func appendPassthrough(tool []Prop, pass []Prop, warns *[]string, owner string) 
 	}
 	return tool
 }
+
+// exactKey is appendPassthrough's comparison for an MQ binder, whose
+// additional-properties keys are matched exactly.
+func exactKey(a, b string) bool { return a == b }

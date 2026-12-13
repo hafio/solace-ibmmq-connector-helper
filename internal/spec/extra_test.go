@@ -100,6 +100,26 @@ func TestCanonicalKey(t *testing.T) {
 	}
 }
 
+// TestSameAPIPropertyKey pins the JCSMP rule for api-properties keys: letter case
+// is ignored, dashes, underscores and camelCase are not folded.
+func TestSameAPIPropertyKey(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want bool
+	}{
+		{"SSL_VALIDATE_CERTIFICATE", "SSL_VALIDATE_CERTIFICATE", true},
+		{"SSL_VALIDATE_CERTIFICATE", "ssl_validate_certificate", true},
+		{"Ssl_Trust_Store", "SSL_TRUST_STORE", true},
+		{"SSL_VALIDATE_CERTIFICATE", "ssl-validate-certificate", false},
+		{"SSL_VALIDATE_CERTIFICATE", "sslValidateCertificate", false},
+		{"SSL_VALIDATE_CERTIFICATE", "SSL_TRUST_STORE", false},
+	} {
+		if got := SameAPIPropertyKey(c.a, c.b); got != c.want {
+			t.Errorf("SameAPIPropertyKey(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
+		}
+	}
+}
+
 // TestParseWorkflowCapturesExtraKeys pins what a side's other keys come
 // through as: every key the schema does not name, in file order, each value
 // as written -- a bool stays a bool, a camelCase name keeps its case, a

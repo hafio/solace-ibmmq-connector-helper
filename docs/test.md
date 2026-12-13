@@ -50,7 +50,7 @@ measure coverage with the `cov` task.
 - Tests are cross-referenced by file and test name only -- no line numbers (they rot as
   tests move).
 
-_Snapshot: 1034 test functions, 1503 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
+_Snapshot: 1036 test functions, 1514 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
 
 ## internal/scan
 
@@ -111,6 +111,7 @@ Tests: [spec_test.go](../internal/spec/spec_test.go), [env_test.go](../internal/
 | TestKnownKeysReadsYAMLTags | - | the schema is read off a raw struct's yaml tags the way yaml.v3 names them: the tag's first element, options dropped, an untagged field lower-cased, a "-" tag or an unexported field skipped |
 | TestToolManagedKeysAreSchemaKeys | solace / mq / unknown system | every credential key is tool-managed and every tool-managed key is a sorted schema key -- except mq's ssl-bundle, which is derived rather than read; an unknown system has no keys |
 | TestCanonicalKey | kebab / camelCase with an acronym / upper snake / mixed / dots and brackets | CanonicalKey folds case and the - and _ separators the way Spring's relaxed binding does, and nothing else |
+| TestSameAPIPropertyKey | same spelling / lower case / mixed case / dash form / camelCase / another property | SameAPIPropertyKey ignores letter case only, the JCSMP rule for api-properties keys; dashes, underscores and camelCase are not folded |
 | TestParseWorkflowCapturesExtraKeys | block style / flow style / known keys only | every key a side's block carries that the schema does not name is captured in file order with its value as written -- a bool, a camelCase name, a double-quoted string, a nested mapping and a list whole -- known keys and a transform key (the scan's) left out, and a block of known keys alone captures nothing |
 | TestParseWorkflowExtraKeysFollowAliasesAndMergeKeys | - | a << merge is expanded in place with the block's own key winning over a merged one and a merge source's own key over what it merges in turn, a block written as an alias reads as the block it names, and an aliased value is the value it names |
 | TestParseDefaultsCapturesExtraKeys | connection mq / connection solace / both systems / session / mq-defaults / empty | each env.yaml site read through the side structs captures its other keys, a connection naming both systems carries nothing, mq-defaults parses as a block of its own, and an empty env.yaml has none |
@@ -281,18 +282,19 @@ Tests: [consolidate_test.go](../internal/consolidate/consolidate_test.go), [cons
 | TestBuildLeaderElectionSessionCarriesExtraKeys | - | the session's connection's other keys lay over solace-defaults as a binder's do, and a managed-key spelling is dropped under the session's own label |
 | TestBuildMQDefaultsOverriddenByConnection | - | mq-defaults reach every MQ binder, a connection's own key replaces a default in place, and a managed key in the block is dropped once rather than once per binder |
 | TestAppendPassthroughCollision | passthrough T collides with existing T | output has 2 props and 1 collision warning reading `binder "bndr": passthrough overrides tool-managed key "T"; tool value kept` byte for byte, since the owner label is caller-supplied now |
+| TestAppendPassthroughCollision | a case variant of a tool-managed key, Solace comparison | ssl_trust_store against SSL_TRUST_STORE is dropped with the warning naming the key as written, and the other passthrough key survives |
+| TestAppendPassthroughCollision | a case variant, exact comparison | an MQ binder keeps exact equality, so t beside T is kept with no warning |
 | TestNodeToProps | mapping with scalar and nested keys | 2 props, first key k1/val v1, second has Sub set |
 | TestNodeToProps | nil node | nodeToProps returns nil |
 | TestBuildMQmTLSBundle | mq TLS side selecting mq-ca and mq-client with keyAlias plus a solace target selecting mq-ca | MQTLS true, 1 bundle with truststore and keystore, KeyAlias mc, both typed PKCS12; Stores lists mq-ca (Trusted) then mq-client (Private); the shared mq-ca password is one secret |
 | TestBuildCipherConflictWarning | two mq sources with different ciphers C1/C2 | warnings contain conflicting cipher |
 | TestBuildMessageLoopWarning | same side used as source and target dest `SAME` | warnings contain message loop |
-| TestBuildSolaceTopicSourceEmitsConsumerTopic | solace topic source -> mq queue target | input-0 solace binding is consumer with DestType topic; consolidate renders whatever it is given, so this stays covered even though validate now rejects the combination |
 | TestBuildStorePathsAreMountPaths | - | TruststoreLoc and KeystoreLoc are /app/external/classpath/truststores/mq-ca and .../mq-client, the selected stores' names, never the PKCS12 paths env.yaml gives |
 | TestBuildLeaderElection | dangling conn-ref missing | le non-nil with Mode/Queue set but Session nil, no guard warning |
 | TestBuildLeaderElection | conn-ref happy path tcps host | Session host/vpn set and APIProps has SSL_TRUST_STORE, SSL_KEY_STORE, SSL_PRIVATE_KEY_ALIAS mounted paths and alias sc; Extras carry solace-defaults in authored order and the connection api-properties land last, after the tool TLS keys |
 | TestBuildLeaderElection | inline session non-tcps host | Session set from inline fields with no TLS APIProps, but the inline api-properties and solace-defaults still come through |
 | TestBuildLeaderElection | leader election truststore | the session's store is at /app/external/classpath/truststores/edge-ca, not its env.yaml path |
-| TestBuildLeaderElectionSessionPassthroughCollision | - | a session passthrough key colliding with a tool TLS key keeps the tool value and warns as `leader-election session`, never as a binder |
+| TestBuildLeaderElectionSessionPassthroughCollision | SSL_TRUST_STORE / ssl_trust_store | a session passthrough key colliding with a tool TLS key, in either letter case, keeps the tool value and warns as `leader-election session`, never as a binder |
 | TestBuildLeaderElectionWarningsReachBuild | - | the session collision warning escapes Build, proving the warns slice is threaded into buildLeaderElection |
 | TestBuildLeaderElectionSharesBinderSecretNames | shared connection | a session resolving to a workflow binder carries that binder CLIENT_USERNAME/PASSWORD and mounts no second secret |
 | TestBuildLeaderElectionSharesBinderSecretNames | management-only broker | a session no workflow binds falls back to the fixed LEADER_ELECTION_* pair |
@@ -1022,9 +1024,10 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 | TestTransformHeadersShapeErrors | not a mapping / no expressions / expressions as a list / an expression that is not a string / a header set twice | each shape the connector would not apply is an error on every run |
 | TestTransformHeadersWarnings | - | a key beside expressions (a likely typo, passed through) and an empty expressions mapping are warnings, not errors |
 | TestMisplacedTransformsAreErrors | - | a misplaced transform or transform-headers is told to move to the top level of its file, the legacy transform-payload section (either spelling) how payload transforms are written now, any other transform key that it is not a key (naming both valid spellings), and a transform in env.yaml that it belongs in a workflow file -- each an error naming its file and path |
-| TestTransformLegitimateBlocksStayQuiet | header copy / payload mapping / IBM MQ migration example / content types alone / placeholders / empty payload values | the transform blocks Solace documents -- variables, functions, the dynamic destination header, Solace's own enabled: true (passed through unchecked for now) -- and ${...} placeholders raise nothing, even under Lint, and a top-level transform is not misplaced |
-| TestTransformShapeErrors | not a mapping / a list / expressions as a mapping / as a scalar / a scalar item / an item without transform / a later item / a non-scalar expression / an empty expression / an unquoted expression cut at its # / a payload block that is not a mapping / a content-type that is not one value / a key set twice / a content-type set twice | each shape the connector would not apply is an error on every run, saying what was found and how to write it; the transform-headers shape carried over under transform gets the migration hint, and an unquoted expression YAML cut off at " #" is caught by the "=" it is left ending in |
-| TestTransformWarnings | an unknown key / in a payload block / in an item / an undocumented content type / xml / empty expressions / an empty block / enabled alone | what is passed through but probably not meant is a warning, never an error, and enabled draws no warning of its own |
+| TestTransformLegitimateBlocksStayQuiet | header copy / payload mapping / IBM MQ migration example / content types alone / placeholders / empty payload values / switched off / enabled as a placeholder | the transform blocks Solace documents -- variables, functions, the dynamic destination header -- with enabled: true, enabled: false or a ${...} enabled, and ${...} placeholders raise nothing, even under Lint, and a top-level transform is not misplaced |
+| TestTransformShapeErrors | not a mapping / a list / expressions as a mapping / as a scalar / a scalar item / an item without transform / a later item / a non-scalar expression / an empty expression / an unquoted expression cut at its # / a payload block that is not a mapping / a content-type that is not one value / a key set twice / a content-type set twice / enabled as a mapping / enabled as a list | each shape the connector would not apply is an error on every run, saying what was found and how to write it; the transform-headers shape carried over under transform gets the migration hint, and an unquoted expression YAML cut off at " #" is caught by the "=" it is left ending in |
+| TestTransformWarnings | an unknown key / in a payload block / in an item / an undocumented content type / xml / empty expressions / an empty block / enabled alone / expressions without enabled / a content-type without enabled / enabled with no value / enabled not a literal | what is passed through but probably not meant is a warning, never an error, including a block with content and no enabled: true, which the connector leaves off by default |
+| TestTransformEnabledQuietCases | an empty block / enabled alone / false / true in capitals / a placeholder | no enabled finding for a block with nothing to apply, for true or false in any case, or for a ${...} value |
 | TestTransformAndTransformHeadersCannotBeCombined | - | both blocks in one file is an error on every run quoting Solace's rule, each block's own shape is still checked beside it, and either alone is fine |
 | TestTransformHeadersDeprecatedOnlyUnderLint | - | transform-headers draws no deprecation notice on a generate or deploy run and exactly one under Lint, naming the timeline and section 6.7; a transform-only file draws none, and both blocks still draw it |
 | TestRetiredPerPlatformImageRejected | kubernetes / docker / podman | each per-platform image key errors, and the message names the top-level image: block to use instead |
@@ -1044,15 +1047,23 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 | TestValidatePostureInlineSide | false in any case warns | FALSE is the same literal |
 | TestValidatePostureInlineSide | true is the default, silent | an explicit true reports nothing |
 | TestValidatePostureInlineSide | non-literal is unknown | a value other than true/false (no) warns that the posture cannot be reported |
-| TestValidatePostureInlineSide | another spelling | ssl_validate_certificate warns that the Solace API likely ignores it |
+| TestValidatePostureInlineSide | lower-case key is the same property | ssl_validate_certificate: false warns as the exact spelling does, since the Solace API reads keys case-insensitively |
+| TestValidatePostureInlineSide | mixed-case key with a non-literal value | Ssl_Validate_Certificate: no warns that the posture cannot be reported |
+| TestValidatePostureInlineSide | another spelling | ssl-validate-certificate warns that the Solace API likely ignores it |
 | TestValidatePostureInlineSide | tcp:// host is silent | no TLS, no posture finding |
 | TestValidatePostureConnectionWarnsOnceWithReach | - | a connection warns once in env.yaml, never per conn-ref side, naming the workflow sides it reaches and the leader-election session |
 | TestValidatePostureBinderConflict | inline sides disagree | two inline sides on one binder stating false and true are an error at the later file |
 | TestValidatePostureBinderConflict | conn-ref side is reported by its connection | a quoted 'false' against a connection's false is a conflict, and the earlier value is located as env.yaml connections.edge |
+| TestValidatePostureBinderConflict | a lower-case key joins the conflict check | ssl_validate_certificate: true against SSL_VALIDATE_CERTIFICATE: false on one binder is an error |
 | TestValidatePostureBinderConflict | stated beside absent is not a conflict | no error; the warning counts both sides the false applies to |
 | TestValidatePostureSession | standalone session is not a site | an unrendered inline session reports nothing |
 | TestValidatePostureSession | session off, sides validate | the session's false warns, and its divergence from the workflow sides on its tuple warns |
+| TestValidatePostureSession | a lower-case key on the session counts as off | the session's ssl_validate_certificate: false is read as off, so its divergence from the validating sides warns |
 | TestValidatePostureSession | sides off, session validates | the reverse divergence warns too |
+| TestValidatePostureDuplicateSpellings | tcps site | two spellings of SSL_VALIDATE_CERTIFICATE in one api-properties block are an error naming both as written |
+| TestValidatePostureDuplicateSpellings | tcp site | the error applies on a tcp:// site too |
+| TestValidatePostureDuplicateSpellings | one spelling | distinct properties raise nothing |
+| TestValidatePostureDuplicateSpellings | dash form is another property | a dash spelling is not the same property, so it is not a duplicate |
 | TestStoreDefinitions | no block / no source | a store with neither create: nor existing: is an error naming both, and the Secret form |
 | TestStoreDefinitions | both | create: and existing.pkcs12 together is an error: one host-side source per store |
 | TestStoreDefinitions | existing naming nothing | existing: with neither pkcs12 nor secret is an error |

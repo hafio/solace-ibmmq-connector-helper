@@ -951,6 +951,7 @@ func TestConfigRendersTransformUnderItsWorkflow(t *testing.T) {
 	}
 
 	out, errs, warns := Config(Request{Workflows: withExtra(`transform:
+  enabled: true
   target-payload:
     content-type: application/json
   expressions:
@@ -965,6 +966,7 @@ func TestConfigRendersTransformUnderItsWorkflow(t *testing.T) {
       1:
         enabled: true
         transform:
+          enabled: true
           target-payload:
             content-type: application/json
           expressions:
