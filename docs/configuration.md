@@ -207,9 +207,9 @@ Notes:
   names. `USER_AUTHENTICATION_MQCSP` must be written
   `XMSC_USER_AUTHENTICATION_MQCSP`. A value that reads as a number or boolean
   is typed as such.
-- Common passthrough keys: `user-authentication-mqcsp: false` (pre-9.2.1
+- Common passthrough keys: `use-authentication-mqcsp: false` (pre-9.2.1
   password mode), `application-name`, `client-id`, `ccdt-url`, `reconnect`, a
-  `pool:` block.
+  `pool:` block. The older spelling `user-authentication-mqcsp` still works.
 
 ### 4.4 Reusing a connection (`conn-ref`)
 
@@ -576,7 +576,7 @@ solace-defaults:
   connect-retries: -1
   reconnect-retries: -1
 mq-defaults:
-  user-authentication-mqcsp: false
+  use-authentication-mqcsp: false
 ```
 
 | Key | Meaning |

@@ -240,7 +240,7 @@ details[open]>summary::before{content:"- "}
   <!-- Solace defaults -->
   <div class="sec" id="s-soldef"><h3>Connector Defaults</h3>
     <div class="f"><label>solace-defaults</label><textarea id="i-soldef" rows="3" placeholder="connect-retries: -1"></textarea><div class="h">Merged into every Solace binder's solace.java.* block and into the leader-election session. A connection's own other properties win over these.</div></div>
-    <div class="f"><label>mq-defaults</label><textarea id="i-mqdef" rows="3" placeholder="user-authentication-mqcsp: false"></textarea><div class="h">Merged into every MQ binder's ibm.mq.* block. A connection's own other properties win over these.</div></div>
+    <div class="f"><label>mq-defaults</label><textarea id="i-mqdef" rows="3" placeholder="use-authentication-mqcsp: false"></textarea><div class="h">Merged into every MQ binder's ibm.mq.* block. A connection's own other properties win over these.</div></div>
   </div>
 
   <!-- Image, timezone and JVM options (shared by every platform) -->
@@ -813,7 +813,7 @@ function sideHTML(cls){
   <details><summary>Advanced passthrough</summary>
     <div class="f"><label>api-properties / additional-properties</label><textarea class="x-props" rows="2"></textarea><div class="h">Inline sides only; a conn-ref side inherits the connection's.</div></div>
     <div class="f"><label>consumer / producer tuning</label><textarea class="x-tune" rows="2"></textarea><div class="h">Emitted under consumer: on a source, producer: on a target.</div></div>
-    <div class="f opt-fields x-extra-f"><label>Other connection properties</label><textarea class="x-extra" rows="2" placeholder="user-authentication-mqcsp: false"></textarea><div class="h">Any other connector property for this connection, one <b>key: value</b> per line (indent to nest), copied through verbatim beside the keys the tool writes. Inline sides only; a conn-ref side inherits the connection's.</div></div>
+    <div class="f opt-fields x-extra-f"><label>Other connection properties</label><textarea class="x-extra" rows="2" placeholder="use-authentication-mqcsp: false"></textarea><div class="h">Any other connector property for this connection, one <b>key: value</b> per line (indent to nest), copied through verbatim beside the keys the tool writes. Inline sides only; a conn-ref side inherits the connection's.</div></div>
   </details>`;
 }
 
@@ -863,7 +863,7 @@ function addConn(c){
   </div>
   <details><summary>Advanced passthrough</summary>
     <div class="f"><label>api-properties / additional-properties</label><textarea class="c-props" rows="2"></textarea></div>
-    <div class="f"><label>Other connection properties</label><textarea class="c-extra" rows="2" placeholder="user-authentication-mqcsp: false"></textarea><div class="h">Any other connector property, one key: value per line (indent to nest), copied through verbatim beside the keys the tool writes.</div></div>
+    <div class="f"><label>Other connection properties</label><textarea class="c-extra" rows="2" placeholder="use-authentication-mqcsp: false"></textarea><div class="h">Any other connector property, one key: value per line (indent to nest), copied through verbatim beside the keys the tool writes.</div></div>
   </details>`;
   $('conns-list').appendChild(d);
   if(c) fillConn(d, c);

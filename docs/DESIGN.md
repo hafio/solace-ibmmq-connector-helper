@@ -633,13 +633,19 @@ and 100 from 3.2. The 2.14.1 count of 21 was not broken down and is held to 20,
 as before. A tag naming no release (a digest, `latest`, empty, no image) leaves
 the count unchecked. Owner decision, 2026-12-13: do nothing for now, document it.
 
+**Resolved: MQCSP key.** The reference lists `use-authentication-m-q-c-s-p`;
+the tool's examples used `user-authentication-mqcsp`. Checked on 2026-12-13 in
+`com.ibm.mq.spring.boot.MQConfigurationProperties` of the IBM starter in images
+2.13.0 and 2.14.1 (starter 3.4.3), 3.2.4 (4.1.0) and 3.3.0 (4.1.2). Each has the
+property `useAuthenticationMQCSP` with getter and setter, plus a setter-only
+`setUserAuthenticationMQCSP`. Spring Boot binds a setter-only property, so both
+spellings work on every release; the metadata lists only the first. The docs,
+the starter `env.yaml` and the generator page now show
+`use-authentication-mqcsp`. Passthrough tests keep the older spelling, which is
+still a valid key.
+
 **Open questions.**
 
-- **`user-authentication-mqcsp`.** The tool and its examples use this spelling.
-  The reference lists the property as `use-authentication-m-q-c-s-p`. The two
-  differ by more than case and separators (`user` against `use`), so relaxed
-  binding does not make them one name. Which one the connector reads is
-  unproven.
 - **`session.api-properties` for the leader-election session's TLS.** The tool
   writes the session's store wiring there. Whether the 3.2.4 session reads it is
   unproven.

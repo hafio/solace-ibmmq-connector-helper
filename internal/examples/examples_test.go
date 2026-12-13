@@ -140,7 +140,7 @@ func TestWorkflow0TransformExampleValidWhenUncommented(t *testing.T) {
 func TestEnvExtraKeysExampleValidWhenUncommented(t *testing.T) {
 	dir := t.TempDir()
 	req := shippedExamplesRequest(t, dir)
-	marker := regexp.MustCompile(`^(\s*)# ((?:  )?(?:connect-retries-per-host|user-authentication-mqcsp|mq-defaults)\b)`)
+	marker := regexp.MustCompile(`^(\s*)# ((?:  )?(?:connect-retries-per-host|use-authentication-mqcsp|mq-defaults)\b)`)
 	lines := strings.Split(string(req.Env.Data), "\n")
 	uncommented := 0
 	for i, l := range lines {
@@ -162,7 +162,7 @@ func TestEnvExtraKeysExampleValidWhenUncommented(t *testing.T) {
 			t.Errorf("the uncommented examples raised a finding: %v", w)
 		}
 	}
-	for _, want := range []string{"                user-authentication-mqcsp: false\n", "                connect-retries-per-host: 3\n"} {
+	for _, want := range []string{"                use-authentication-mqcsp: false\n", "                connect-retries-per-host: 3\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q under its binder:\n%s", want, out)
 		}
