@@ -1156,7 +1156,7 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 | TestCreatedStoreSelections | a key-alias on a created keystore | key-alias on a created keystore is an error: its one key needs no alias (Java names it 1) |
 | TestCreatedStoreSelections | fitting roles | roles that fit pass, and a jks-only store's role is left to deploy |
 | TestUnusedStoreWarns | - | a store nothing selects warns that it is not mounted; one a connection selects (even an unused connection) does not |
-| TestContainerResourcesAccepted | - | an empty block, decimal cpu quotas, cpuset lists of cores and ranges, and memory in bytes or with a b/k/m/g unit in either case (6m included, and a count too large to multiply) all pass, on docker and podman |
+| TestContainerResourcesAccepted | - | an empty block, decimal cpu quotas, cpuset lists of cores and ranges, and memory with a b/k/m/g unit in either case (6m and 6291456b, exactly the floor, included, and a count too large to multiply) all pass, on docker and podman |
 | TestContainerResourcesRejected | cpu zero / zero decimal | a zero quota is one error naming the field, the value and "above 0", on docker and podman |
 | TestContainerResourcesRejected | cpu millicpu / negative / too many digits | a Kubernetes quantity, a sign or more than six digits is not a number of CPUs, and the message says docker and podman take a quota |
 | TestContainerResourcesRejected | cpu newline injection / cpu leftover variable | a newline that would add a compose key is refused with the value quoted; a ${...} left by an unset variable names the variable, :default and the fix |
@@ -1164,7 +1164,7 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 | TestContainerResourcesRejected | cpuset newline injection / cpuset leftover variable | refused the same way, with the value quoted |
 | TestContainerResourcesRejected | memory kubernetes quantity / no digits / fraction / too many digits | 1Gi, g, 1.5g and a 19-digit count are not a container memory size, and the message shows 512m or 1g |
 | TestContainerResourcesRejected | memory newline injection / memory leftover variable | refused the same way, with the value quoted |
-| TestContainerResourcesRejected | memory below floor in m / bytes / k / zero | 5m, 6291455 bytes, 6143k and 0 are below the 6 MiB the engines accept: the module's problem (Shared) on the key, saying to write at least 6m |
+| TestContainerResourcesRejected | memory below floor in m / k, bare bytes / zero | 5m and 6143k are below the 6 MiB the engines accept, refused by the tool's own floor (not Shared), and the message says to write at least 6m; 6291455 and 0 carry no unit, refused by the module (Shared, "has no unit") |
 | TestExtraHostsAccepted | - | IPv4, IPv6, several names to one address, a single-label name and an empty list pass on every platform; host-gateway passes on docker and podman |
 | TestExtraHostsRejected | missing ip / bad ip / ip is a name | each is one error naming the entry, quoting the value and showing 10.0.0.5 or host-gateway, on every platform |
 | TestExtraHostsRejected | ip newline injection | a newline in an address is refused as not an IP address, with the value quoted |
@@ -1176,7 +1176,7 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 | TestExtraHostsRejected | duplicate across entries / within an entry | a name listed twice is an error naming where it was first listed and saying to use one entry |
 | TestExtraHostsHostGatewayOnKubernetesIsAValidateError | - | host-gateway on kubernetes is nothing without Lint; with Lint it is one shared error naming extraHosts[1].ip; docker and podman pass |
 | TestMovedKeysReportedByTheModule | every key that moved to the module | client keys, name, namespace, projectName, restart, pull policy, runAs, network, ports, resources, replicas, secrets, ids, spread, service, image, timezone, extraHosts and kubernetes.libs.download.image: a bad value is exactly one shared error under the full key path, and the tool's former message is gone |
-| TestSharedProblemsFirstAndOnce | - | a bad image tag, timezone and extraHosts on all three platforms plus docker memory 5m (the module's floor) and docker libs without a dir (the tool's own rule): each shared problem once, the floor once, every module problem before the tool's own, which comes last and is not Shared |
+| TestSharedProblemsFirstAndOnce | - | a bad image tag, timezone and extraHosts on all three platforms plus docker memory 5m: each shared problem once, the shared problems first, the tool's memory floor last |
 | TestToolRuleQuietOnARefusedKey | - | on a key the module refused, the derived-name rule and the command guard stay quiet |
 | TestVarFieldsRefusedExactlyWhenMarked | - | every VarFields row set to `${X}` on a full fixture (three platforms, Lint on) is refused exactly when marked Refused; the fixture passes unchanged; every row has a setter and every setter a row; no duplicates |
 | TestVarFieldsDocsInSync | - | the table in docs/configuration.md section 3 lists the same keys, in the same order, with the same verdicts as VarFields |

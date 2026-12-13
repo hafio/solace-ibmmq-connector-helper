@@ -2,6 +2,8 @@ package validate
 
 import (
 	"errors"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/hafio/go-deploy-utility/envblock"
@@ -160,10 +162,16 @@ func checkRootlessRange(warn func(string, string, ...any), raw string) {
 	}
 }
 
+// minContainerMemory is the least memory docker and podman accept for a
+// container, 6 MiB; below it the engine refuses to create the container.
+const minContainerMemory = 6 << 20
+
 // checkContainerTarget runs the tool's own rules common to the docker and
-// podman sections: the PKCS12 paths docker bind-mounts, and the libs
-// directory, which lands unquoted in a compose line or a Volume= directive.
+// podman sections: the memory floor, the PKCS12 paths docker bind-mounts, and
+// the libs directory, which lands unquoted in a compose line or a Volume=
+// directive.
 func checkContainerTarget(add func(string, string, ...any), ctx Context, platform string, libs *spec.LibsMount, res spec.ContainerResources) {
+	checkMemoryFloor(add, platform+".resources.memory", res.Memory)
 	checkContainerStores(add, platform, platform, ctx.Defaults.TLS)
 	if libs != nil {
 		if libs.Dir == "" {
@@ -171,6 +179,34 @@ func checkContainerTarget(add func(string, string, ...any), ctx Context, platfor
 		} else if !safeHostPath(libs.Dir) {
 			add(fileEnv, "%s.libs.dir %q contains an unsafe character (no whitespace, quotes, control chars, or shell metacharacters)", platform, libs.Dir)
 		}
+	}
+}
+
+// checkMemoryFloor refuses a docker or podman memory limit below 6m, which the
+// engine would refuse only when it creates the container, at the very end of a
+// deploy. The grammar is the module's: a value that does not parse is its
+// problem, and stays quiet here.
+func checkMemoryFloor(add func(string, string, ...any), key, v string) {
+	if v == "" {
+		return
+	}
+	m := containerMemoryRE.FindStringSubmatch(v)
+	if m == nil {
+		return
+	}
+	n, _ := strconv.ParseInt(m[1], 10, 64)
+	mult := int64(1)
+	switch strings.ToLower(m[2]) {
+	case "k":
+		mult = 1 << 10
+	case "m":
+		mult = 1 << 20
+	case "g":
+		mult = 1 << 30
+	}
+	// A count too large to multiply is far above the floor, so it passes.
+	if n <= math.MaxInt64/mult && n*mult < minContainerMemory {
+		add(fileEnv, "%s %q is below 6m, the least docker and podman accept for a container: write at least 6m, or remove the key", key, v)
 	}
 }
 

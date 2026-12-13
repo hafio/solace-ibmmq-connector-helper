@@ -887,6 +887,12 @@ func checkQuantity(add func(string, string, ...any), field, v string) {
 	}
 }
 
+// containerMemoryRE is docker's and podman's memory size: a count with a b, k, m
+// or g in either case, the grammar the module's check holds the key to (a count
+// with no unit is the module's problem). It is read again here for the tool's own
+// floor, which stays quiet on anything it does not match.
+var containerMemoryRE = regexp.MustCompile(`^([0-9]{1,18})([bkmgBKMG])$`)
+
 // safeLibsURL accepts only http(s) URLs that cannot escape the single-quoted
 // wget argument in the generated initContainer command (defense-in-depth, §3).
 func safeLibsURL(raw string) bool {

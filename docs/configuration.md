@@ -1144,7 +1144,7 @@ docker:
 | `network.ports` | `[ip:]host:container[/tcp\|/udp]`, one entry each. A bare port `N` means `N:N`, a range such as `8080-8081` works on both sides, and an IPv6 bind address goes in brackets. Ports run 1 to 65535. Omit it and nothing is published; the tool never needs one |
 | `resources.cpu` | a quota of CPUs, a plain number such as `1.5`, above 0. Not a Kubernetes quantity such as `500m`. Written as compose `cpus:` |
 | `resources.cpuset` | the cores to pin to, comma-separated numbers and `low-high` ranges such as `0-3,5`. Written as compose `cpuset:` |
-| `resources.memory` | `<n>[b\|k\|m\|g]` in either case, at least `6m`. Not a Kubernetes quantity such as `1Gi`. Written as compose `mem_limit:`. This is the limit the JVM sees |
+| `resources.memory` | `<n>[b\|k\|m\|g]` in either case; the unit is required and the value is at least `6m`. Not a Kubernetes quantity such as `1Gi`. Written as compose `mem_limit:`. This is the limit the JVM sees |
 | `libs.dir` | the only `libs` key: a host directory bind-mounted read-only |
 
 What `deploy` produces:

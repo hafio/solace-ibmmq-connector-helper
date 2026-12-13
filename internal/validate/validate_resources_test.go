@@ -40,7 +40,7 @@ func TestContainerResourcesAccepted(t *testing.T) {
 			res("512m", "0-1", "1.5"),
 			res("6m", "0-3,5,7-9", "0.25"),
 			res("8192K", "", ""),
-			res("6291456", "", ""),
+			res("6291456b", "", ""),
 			res("100G", "", ""),
 			res("999999999999999999g", "", ""), // too large to multiply; far above the floor
 		} {
@@ -52,8 +52,8 @@ func TestContainerResourcesAccepted(t *testing.T) {
 }
 
 // TestContainerResourcesRejected covers every value refused, on both
-// platforms: the grammar and the 6m floor are the module's (Shared, the value
-// not shown). The newline cases would otherwise add a key
+// platforms: the grammar is the module's (Shared, the value not shown), the 6m
+// floor the tool's own, after it. The newline cases would otherwise add a key
 // to the compose file or a directive to the unit, and a ${...} is refused like
 // any other character outside the grammar.
 func TestContainerResourcesRejected(t *testing.T) {
@@ -85,10 +85,10 @@ func TestContainerResourcesRejected(t *testing.T) {
 		{"memory too many digits", res("1234567890123456789", "", ""), true, []string{"resources.memory: must be a number with an optional unit"}},
 		{"memory newline injection", res("1g\nprivileged: true", "", ""), true, []string{"resources.memory: must be a number with an optional unit"}},
 		{"memory variable reference", res("${MEM}", "", ""), true, []string{"resources.memory: must be a number with an optional unit"}},
-		{"memory below floor in m", res("5m", "", ""), true, []string{"resources.memory: is below 6m", "at least 6m"}},
-		{"memory below floor in bytes", res("6291455", "", ""), true, []string{"is below 6m"}},
-		{"memory below floor in k", res("6143k", "", ""), true, []string{"is below 6m"}},
-		{"memory zero", res("0", "", ""), true, []string{"is below 6m"}},
+		{"memory below floor in m", res("5m", "", ""), false, []string{`resources.memory "5m" is below 6m`, "at least 6m"}},
+		{"memory bare bytes", res("6291455", "", ""), true, []string{"resources.memory: has no unit"}},
+		{"memory below floor in k", res("6143k", "", ""), false, []string{"is below 6m"}},
+		{"memory bare zero", res("0", "", ""), true, []string{"resources.memory: has no unit"}},
 	}
 	for _, platform := range []string{PlatformDocker, PlatformPodman} {
 		for _, c := range cases {

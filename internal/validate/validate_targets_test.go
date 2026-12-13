@@ -104,14 +104,12 @@ func TestMovedKeysReportedByTheModule(t *testing.T) {
 }
 
 // TestSharedProblemsFirstAndOnce pins the order and the count: the module's
-// problems come before every rule of the tool's own (the one rule here comes
-// last and is not Shared), and a problem of a block
+// problems come before every rule of the tool's own, and a problem of a block
 // every platform shares (the image, the timezone, extraHosts) is reported
 // once however many platforms the run checks.
 func TestSharedProblemsFirstAndOnce(t *testing.T) {
 	d := dockerOK()
-	d.Resources.Memory = "5m"  // the module's floor, a shared problem like the rest
-	d.Libs = &spec.LibsMount{} // the tool's own rule: libs.dir is required
+	d.Resources.Memory = "5m" // the tool's own floor, after the module's check
 	img := imageOK()
 	img.Tag = ""
 	ctx := Context{
@@ -135,25 +133,16 @@ func TestSharedProblemsFirstAndOnce(t *testing.T) {
 			t.Errorf("%s reported %d times, want once: %v", key, count[key], errs)
 		}
 	}
-	if len(errs) != 5 {
-		t.Fatalf("want the three shared problems, the memory floor and the libs.dir rule, got %v", errs)
+	if len(errs) != 4 {
+		t.Fatalf("want the three shared problems and the memory floor, got %v", errs)
 	}
-	for i, e := range errs[:4] {
+	for i, e := range errs[:3] {
 		if !e.Shared {
 			t.Errorf("errs[%d] = %v: the module's problems come first", i, e)
 		}
 	}
-	if last := errs[4]; last.Shared || !strings.Contains(last.Msg, "docker.libs.dir is required when libs is set") {
-		t.Errorf("the tool's own rule comes last and is not shared, got %v", last)
-	}
-	n := 0
-	for _, e := range errs {
-		if strings.Contains(e.Msg, "docker.resources.memory: is below 6m") {
-			n++
-		}
-	}
-	if n != 1 {
-		t.Errorf("the memory floor reported %d times, want once: %v", n, errs)
+	if last := errs[3]; last.Shared || !strings.Contains(last.Msg, `docker.resources.memory "5m" is below 6m`) {
+		t.Errorf("the tool's own rule comes last, got %v", last)
 	}
 }
 
