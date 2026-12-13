@@ -80,10 +80,16 @@ $Version = (git describe --tags --dirty 2>$null)
 if ($LASTEXITCODE -ne 0 -or -not $Version) { $Version = 'dev' }
 
 function Task-build {
+  # Module stamp: the version of github.com/hafio/go-deploy-utility, 'devel'
+  # when go.work replaces it with a local checkout (or the lookup fails), else
+  # the pinned tag. Computed here so only build pays for it. The linker ignores
+  # the -X while the binary does not link internal/libver.
+  $LibVer = (go list -m -f '{{if .Replace}}devel{{else}}{{.Version}}{{end}}' github.com/hafio/go-deploy-utility 2>$null)
+  if ($LASTEXITCODE -ne 0 -or -not $LibVer) { $LibVer = 'devel' }
   New-Item -ItemType Directory -Force -Path $Dist | Out-Null
   $env:CGO_ENABLED = '0'; $env:GOOS = $TOs; $env:GOARCH = $TArch
   $code = Invoke-Logged 'build' 'go' @(
-    'build','-trimpath','-ldflags',"-s -w -X main.version=$Version",'-o',(Join-Path $Dist $BinName),'./cmd/solmq-conn-util')
+    'build','-trimpath','-ldflags',"-s -w -X main.version=$Version -X github.com/hafio/go-deploy-utility/internal/libver.value=$LibVer",'-o',(Join-Path $Dist $BinName),'./cmd/solmq-conn-util')
   Remove-Item Env:CGO_ENABLED, Env:GOOS, Env:GOARCH -ErrorAction SilentlyContinue
   return $code
 }

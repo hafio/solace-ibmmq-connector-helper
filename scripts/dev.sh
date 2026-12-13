@@ -68,9 +68,16 @@ VERSION="$(git describe --tags --dirty 2>/dev/null)" || VERSION="dev"
 [ -z "$VERSION" ] && VERSION="dev"
 
 task_build() {
+  # Module stamp: the version of github.com/hafio/go-deploy-utility, "devel"
+  # when go.work replaces it with a local checkout (or the lookup fails), else
+  # the pinned tag. Computed here so only build pays for it. The linker ignores
+  # the -X while the binary does not link internal/libver.
+  local libver
+  libver="$(go list -m -f '{{if .Replace}}devel{{else}}{{.Version}}{{end}}' github.com/hafio/go-deploy-utility 2>/dev/null)" || libver="devel"
+  [ -z "$libver" ] && libver="devel"
   mkdir -p "$DIST"
   run build env CGO_ENABLED=0 GOOS="$T_OS" GOARCH="$T_ARCH" \
-    go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "$DIST/$BIN_NAME" ./cmd/solmq-conn-util
+    go build -trimpath -ldflags "-s -w -X main.version=$VERSION -X github.com/hafio/go-deploy-utility/internal/libver.value=$libver" -o "$DIST/$BIN_NAME" ./cmd/solmq-conn-util
 }
 
 # Static analysis, plus a formatting CHECK. `gofmt -l` only LISTS unformatted

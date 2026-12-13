@@ -72,9 +72,9 @@ services:
     user: "1000:0"
     privileged: false
     cap_drop:
-      - ALL
+    - ALL
     security_opt:
-      - no-new-privileges=true
+    - no-new-privileges=true
     ports:
       - "8090:8090"
       - "8080:8091"
@@ -168,9 +168,9 @@ func TestRenderFull_Minimal(t *testing.T) {
       solace-connector/deploy-sha256: ${_GEN_DEPLOY_SHA256:-}
     privileged: false
     cap_drop:
-      - ALL
+    - ALL
     security_opt:
-      - no-new-privileges=true
+    - no-new-privileges=true
     configs:
       - source: "solmq-app"
         target: /app/external/spring/config/application.yml
@@ -677,7 +677,7 @@ func TestRenderResources(t *testing.T) {
 	in := minimalDockerInput()
 	in.Docker.Resources = spec.Resources{CPU: "1.5", CPUSet: "0-1", Memory: "1g"}
 	out := Render(in)
-	want := "      - no-new-privileges=true\n" +
+	want := "    - no-new-privileges=true\n" +
 		"    mem_limit: \"1g\"\n" +
 		"    cpus: 1.5\n" +
 		"    cpuset: \"0-1\"\n" +
