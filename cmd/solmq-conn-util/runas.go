@@ -96,7 +96,7 @@ func rootlessIDs(ra spec.RunAsID) hostReader {
 // who names the identity for a message.
 func (h hostReader) who() string {
 	if h.runAs.Image {
-		return "root, the image's own user (run-as image)"
+		return "root, the image's own user (runAs: default)"
 	}
 	return h.runAs.String()
 }
@@ -142,7 +142,7 @@ func missingStoreFiles(section string, ms []gen.HostMount) []error {
 // dockerHostChecks is what a docker deploy checks on its own host before it
 // starts anything, and validate on its host too: every bind-mounted store
 // source that is missing or a directory, as errors, and a warning for each
-// mount the run-as identity cannot read.
+// mount the runAs identity cannot read.
 func dockerHostChecks(plan gen.DockerPlan) (errs []error, warns []string) {
 	return missingStoreFiles(validate.PlatformDocker, plan.Mounts),
 		unreadableMounts(sharedIDs(plan.RunAs), validate.PlatformDocker, mountChecks(validate.PlatformDocker, plan.Mounts))
@@ -158,7 +158,7 @@ func podmanReader(plan gen.PodmanPlan, sc runner.QuadletScope) hostReader {
 }
 
 // podmanHostChecks warns, for deploy and validate alike, about each mount the
-// podman unit's run-as identity cannot read on this host -- only the libs
+// podman unit's runAs identity cannot read on this host -- only the libs
 // directory: everything else reaches the container from podman's secret store.
 func podmanHostChecks(plan gen.PodmanPlan, sc runner.QuadletScope) []string {
 	return unreadableMounts(podmanReader(plan, sc), validate.PlatformPodman, mountChecks(validate.PlatformPodman, plan.Mounts))
@@ -167,18 +167,18 @@ func podmanHostChecks(plan gen.PodmanPlan, sc runner.QuadletScope) []string {
 // podmanLiveChecks is what a podman deploy asks of podman itself before it
 // writes anything, and validate asks too: whether this host can honour
 // podman.resources, and whether the podman release takes a host-gateway
-// extra-hosts address. Each question is put only when env.yaml raises it, so
+// extraHosts address. Each question is put only when env.yaml raises it, so
 // an unremarkable spec makes no extra call.
 //
 // A probe that cannot run is a warning, not an error: validate may be run on a
 // machine that is not the deploy host, and deploy has already confirmed podman
 // answers (preflight), so a failure here means the answer could not be read,
-// not that the spec is wrong. docker has no counterpart: docker.command may
-// name a remote --context or podman's docker shim, so the host this tool can
+// not that the spec is wrong. docker has no counterpart: docker.context may
+// name a remote engine, so the host this tool can
 // probe need not be the host the container lands on.
 func podmanLiveChecks(r gdurunner.Runner, p *spec.Podman, hosts []spec.ExtraHost, sc runner.QuadletScope, approvals execguard.Approvals) (errs []error, warns []string) {
 	if res := p.Resources; res.Memory != "" || res.CPU != "" || res.CPUSet != "" {
-		info, err := runner.PodmanHost(bg(), r, p.Command, approvals)
+		info, err := runner.PodmanHost(bg(), r, p.CommandLine(), approvals)
 		if err != nil {
 			warns = append(warns, fmt.Sprintf("podman.resources was not checked against this host: %v", err))
 		} else {
@@ -187,12 +187,12 @@ func podmanLiveChecks(r gdurunner.Runner, p *spec.Podman, hosts []spec.ExtraHost
 	}
 	// One probe answers for every entry, so only the first host-gateway is named.
 	if i := slices.IndexFunc(hosts, func(h spec.ExtraHost) bool { return h.IP == spec.HostGateway }); i >= 0 {
-		version, err := runner.PodmanVersion(bg(), r, p.Command, approvals)
+		version, err := runner.PodmanVersion(bg(), r, p.CommandLine(), approvals)
 		switch {
 		case err != nil:
-			warns = append(warns, fmt.Sprintf("extra-hosts host-gateway was not checked against this host's podman: %v", err))
+			warns = append(warns, fmt.Sprintf("extraHosts host-gateway was not checked against this host's podman: %v", err))
 		case !runner.PodmanSupportsHostGateway(version):
-			errs = append(errs, fmt.Errorf("extra-hosts[%d].ip %q needs podman 4.7 or newer, and this host has %s: --add-host does not accept it before 4.7. Upgrade podman, or give the host's IP address", i, spec.HostGateway, version))
+			errs = append(errs, fmt.Errorf("extraHosts[%d].ip %q needs podman 4.7 or newer, and this host has %s: --add-host does not accept it before 4.7. Upgrade podman, or give the host's IP address", i, spec.HostGateway, version))
 		}
 	}
 	return errs, warns
@@ -212,7 +212,7 @@ var rootlessController = []struct{ key, controller string }{
 // either way a quota or core number beyond the CPUs podman sees can never be
 // met. The values were checked for grammar before this runs, so one that does
 // not parse is skipped rather than reported twice.
-func podmanResourceProblems(res spec.Resources, host runner.PodmanHostInfo, rootless bool) (errs []error) {
+func podmanResourceProblems(res spec.ContainerResources, host runner.PodmanHostInfo, rootless bool) (errs []error) {
 	set := map[string]string{"memory": res.Memory, "cpu": res.CPU, "cpuset": res.CPUSet}
 	if rootless {
 		for _, rc := range rootlessController {
@@ -311,17 +311,17 @@ func (h hostReader) remedy(kind mountKind, section string) string {
 	}
 	switch {
 	case kind == mountDir && group != "":
-		return fmt.Sprintf("Make it listable: chmod o+rx, or give it to group %s with g+rx -- or change %s.run-as", group, section)
+		return fmt.Sprintf("Make it listable: chmod o+rx, or give it to group %s with g+rx -- or change %s.runAs", group, section)
 	case kind == mountDir:
-		return fmt.Sprintf("Make it listable: chmod o+rx -- or change %s.run-as", section)
+		return fmt.Sprintf("Make it listable: chmod o+rx -- or change %s.runAs", section)
 	case kind == mountPrivate && group != "":
-		return fmt.Sprintf("Give it to group %s and chmod g+r rather than opening a private key to everyone, or set %s.run-as to its owner's uid", group, section)
+		return fmt.Sprintf("Give it to group %s and chmod g+r rather than opening a private key to everyone, or set %s.runAs to its owner's uid", group, section)
 	case kind == mountPrivate:
-		return fmt.Sprintf("Set %s.run-as to a gid it can be given to (chgrp, chmod g+r) rather than opening a private key to everyone", section)
+		return fmt.Sprintf("Set %s.runAs to a gid it can be given to (chgrp, chmod g+r) rather than opening a private key to everyone", section)
 	case group != "":
-		return fmt.Sprintf("Make it readable: chmod o+r, or give it to group %s with g+r -- or change %s.run-as", group, section)
+		return fmt.Sprintf("Make it readable: chmod o+r, or give it to group %s with g+r -- or change %s.runAs", group, section)
 	default:
-		return fmt.Sprintf("Make it readable: chmod o+r -- or change %s.run-as", section)
+		return fmt.Sprintf("Make it readable: chmod o+r -- or change %s.runAs", section)
 	}
 }
 

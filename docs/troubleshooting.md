@@ -102,15 +102,16 @@ in [configuration.md](configuration.md), the verbs in
 - **`generate --platform kubernetes` embeds every Secret.** The manifest is
   written `0600` with `-o`; treat it as sensitive. Docker and podman write no
   credential to disk.
-- **A kubernetes `credentials.existing` Secret needs the derived keys too.**
-  `-env` credentials use your variable names; a literal needs its `_GEN_...`
-  key. Run `generate --platform kubernetes` with `create: true` once and read
-  the `stringData:` keys. A missing key fails quietly: the pod starts and the
+- **A kubernetes `secrets.credentials.existing` Secret needs the derived keys
+  too.** `-env` credentials use your variable names; a literal needs its
+  `_GEN_...` key. Run `generate --platform kubernetes` once without
+  `secrets.credentials.existing` and read the `stringData:` keys. A missing key fails quietly: the pod starts and the
   connector fails later to authenticate.
 - **Two names that differ only in punctuation fold together.** Users `ops.1`
   and `ops-1` both mount as `_GEN_SECURITY_USER_OPS_1_PASSWORD`; the run
   refuses, naming both.
-- **`${VAR}` inside a credential is an error.** Use the `-env` form.
+- **`${VAR}` inside a credential is not expanded.** It is used as the literal
+  value, and `validate` warns. Use the `-env` form.
 - **Every `$` in a generated compose file is doubled.** Compose would otherwise
   substitute `${...}` placeholders from the environment and write plaintext
   credentials into the file. Keep the doubling when editing by hand.
@@ -119,14 +120,14 @@ in [configuration.md](configuration.md), the verbs in
 
 - **The connector runs as `1000:0`, not root.** A host file that identity
   cannot read (a `0600` truststore on docker, a `0600` jar) fails the connector
-  at run time, not at deploy. `run-as: image` does not help: root runs with
+  at run time, not at deploy. `runAs: default` does not help: root runs with
   every capability dropped. `deploy` warns on Linux about each unreadable
   mounted path.
 - **Rootless podman needs the run-as ids inside your subuid/subgid ranges.**
   The default 1000 fits a standard 65536 range; a bigger id does not. `deploy`
   and `validate` ask `podman info` and refuse an id outside it, printing the
   `usermod --add-subuids --add-subgids` line for a free range and `podman system
-  migrate`. Or pick an id inside the range, or set `run-as: image`.
+  migrate`. Or pick an id inside the range, or set `runAs: default`.
 - **`podman.rootful=true requires root`, or `running as root ... rootful podman
   is deployed only when asked for`.** Rootless is the default and runs as the
   user itself, without `sudo`. Only root may deploy rootful, and only with
@@ -147,30 +148,34 @@ in [configuration.md](configuration.md), the verbs in
 - **Rootless podman: `this host reports none: it runs cgroup v1`.** Rootless
   limits need cgroup v2. Switch the host to cgroup v2, or remove
   `podman.resources.<key>`.
-- **OpenShift assigns its own ids.** Set `kubernetes.run-as: image`.
-- **The safe-charset gate covers more than `command:`.** `image`, `restart`,
-  `timezone`, bind-mounted store files, `libs.dir`, referenced Secret names and
-  `libs.pvc.create.nfs.*` are rejected when they carry whitespace, quotes,
-  control or invisible characters, invalid UTF-8 or shell metacharacters. One
-  charset serves them all. Names (namespace, pod, role and the like) refuse a
-  `~`, host paths admit it and a backslash, and `command:` tokens refuse only a
-  leading `~`.
-- **`command: sudo podman` is refused, and so is `--allow-command sudo`.** A
+- **OpenShift assigns its own ids.** Set `kubernetes.containerSecurity.runAsUser`
+  and `runAsGroup`, and `kubernetes.securityContext.runAsUser` and `fsGroup`, to
+  `default`.
+- **The safe-charset gate covers more than the command line.** Bind-mounted
+  store files, `libs.dir`, referenced Secret names and `libs.pvc.create.nfs.*`
+  are rejected when they carry whitespace, quotes, control or invisible
+  characters, invalid UTF-8 or shell metacharacters. One charset serves them
+  all. Names (namespace, pod, role and the like) refuse a `~`, host paths admit
+  it and a backslash, and command-line tokens refuse only a leading `~`. A
+  leading `~` in a path key is expanded to your home directory first. `image`,
+  `restart` and `timezone` are held to their own grammar by the shared module.
+- **`sudo` has no place in `env.yaml`, and `--allow-command sudo` is
+  refused.** `cli` takes only the platform's own program; a
   privilege-escalation wrapper would elevate every command for the life of the
   env file. Run `sudo solmq-conn-util ...` instead, with `podman.rootful: true`.
 - **A set but empty `-env` variable fails deploy**, like an unset one; `validate`
   warns about both.
-- **`java-options` has its own gate.** Spaces separate options and shell
+- **`javaOptions` has its own gate.** Spaces separate options and shell
   metacharacters are fine, since no value reaches a shell. Quotes, backslash,
-  backtick, a leftover `$`, control characters and a `#` comment inside a `>-`
-  block are rejected.
-- **`name` and `docker.project-name` are DNS-1123 labels**, stricter than
-  compose's own rule: lowercase alphanumerics and hyphens, starting and ending
-  alphanumeric.
-- **Docker: `COMPOSE_PROJECT_NAME` in your shell wins** over `project-name`.
+  backtick, any `$` (a `${VAR}` is not expanded), control characters and a `#`
+  comment inside a `>-` block are rejected.
+- **`name` is a DNS label; `docker.projectName` follows compose's rule.** A
+  name takes lowercase alphanumerics and hyphens, starting and ending
+  alphanumeric. A project name may also hold `_`.
+- **Docker: `COMPOSE_PROJECT_NAME` in your shell wins** over `projectName`.
   Unset it.
 - **Docker: a project-name mismatch means `remove` misses the stack.** `status`
-  flags it. Set `project-name` to the reported value, or run `docker compose -p
+  flags it. Set `projectName` to the reported value, or run `docker compose -p
   <name> down`.
 - **Docker: two stacks need two `name` values.** Container names are
   host-unique regardless of project.
@@ -192,10 +197,24 @@ in [configuration.md](configuration.md), the verbs in
 - **Kubernetes: PV capacity and NFS settings are immutable.** Raising `storage`
   and redeploying looks like it worked but leaves the claim asking for more
   than the volume has. `deploy` warns; delete the volume and deploy again.
-- **Kubernetes: `remove` reverses the manifest order.** Deleting in creation
+- **Kubernetes: `remove` deletes the workload first.** Deleting in creation
   order deadlocks on `pvc-protection` when a `libs.pvc.create` claim precedes
-  the Deployment that mounts it. The libs PV and PVC go with the release; a
-  `libs.pvc.existing` claim is never deleted.
+  the Deployment that mounts it, so the Service and the Deployment go first.
+  The `<name>-libs` claim and its PV go only while `libs.pvc.create` is stated;
+  a `libs.pvc.existing` claim is never deleted.
+- **`remove` left an object behind, and the namespace with it.** `remove`
+  deletes what the env file it is given names (configuration.md section 9.6),
+  so a key removed from the file since the deploy, or a credential stated only
+  in a workflow file, leaves its object in place, listed as an occupant. Put the
+  key back for the remove, or delete the object by name (`kubectl -n <ns> delete
+  secret <name>-credentials`).
+- **Kubernetes: `remove` says `kubernetes.namespace is not set`.** It deletes
+  where the instance was deployed and never guesses from the context: set
+  `kubernetes.namespace` to that namespace.
+- **A file `validate` refuses can still be torn down.** `remove`, `start`,
+  `stop`, `restart`, `status`, `logs` and `cli` read only the names and client
+  keys and run no check past the strict decode. An unknown key, or a value of
+  the wrong type, still stops them: fix or delete that line.
 - **Kubernetes: a namespace with anything else in it is never removed.** The
   occupants are listed and the namespace kept, with or without `--no-prompt`.
 - **Kubernetes: `remove` says the namespace "was left in place".** The gate
@@ -274,6 +293,11 @@ in [configuration.md](configuration.md), the verbs in
 Each of these is reported by `validate`. `generate` and `deploy` keep working
 where noted.
 
+- **This release renames keys and reads `env.yaml` strictly.** A key it does
+  not read stops every command with its name. The platform sections and `image`
+  move to a new layout, five top-level names change, and no `${VAR}` is
+  expanded. [migration.md](migration.md) lists every key, old and new.
+
 - **Unpadded workflow names past 9 renumber.** Earlier releases sorted
   numerically. `workflow-10.yaml` becomes workflow 2, and its bindings move.
   Durable names do not change.
@@ -283,22 +307,21 @@ where noted.
   be ignored is now an error.
 - **`tls.truststore` / `tls.keystore` are retired.** Define each store under
   `tls.stores.<name>` and select it on the connection with `truststore:` /
-  `keystore:`. `key-alias` now needs a `keystore:`. Both old keys are errors
-  naming the replacement.
+  `keystore:`. `key-alias` now needs a `keystore:`. Both old keys are unknown
+  keys.
 - **A store's `file:` / `type:` are retired.** Use `existing: {pkcs12: <file>}`
   or `create: {jks: <file>}`.
 - **`SSL_VALIDATE_CERTIFICATE: true` is no longer written.** The API's default
   applies unless the connection sets it.
-- **Kubernetes: `secrets.stores` is retired.** With `create: true`, nothing
-  changes but a `validate` error asking for the block to go. With `existing:
-  <Secret>`, `generate` and `deploy` stop until each store names the Secret
-  itself (`existing.secret: {name: <Secret>}`; the key defaults to the store's
-  name). `remove` only warns. The first deploy rolls the pods once.
-- **Kubernetes: object names are now derived from `deployment.name`.** The old
+- **Kubernetes: `secrets.stores` is gone.** It is an unknown key, so every
+  command stops on it: delete the block. A store kept in a Secret you manage
+  names the Secret itself (`existing.secret.name`; the key defaults to the
+  store's name). The first deploy rolls the pods once.
+- **Kubernetes: object names are derived from `kubernetes.name`.** The old
   `secrets.credentials.create.name`, `secrets.image-pull.name` with `create:
-  true`, and `libs.pvc.create.name` are ignored by `generate`/`deploy` and
-  reported by `validate`. The first deploy creates the new objects and moves
-  the pods; the old ones stay behind and `remove` does not know them:
+  true`, and `libs.pvc.create.name` are unknown keys. The first deploy creates
+  the new objects and moves the pods; the old ones stay behind and `remove`
+  does not know them:
 
   ```sh
   kubectl -n <namespace> delete secret <old-credentials-name> <old-stores-name> <old-image-pull-name>
@@ -306,9 +329,12 @@ where noted.
   kubectl delete pv <namespace>-<old-claim-name>-pv
   ```
 
-- **Kubernetes: omitting `credentials` once a credential is set is now an
-  error.** Earlier releases warned. Add `credentials: {create: true}` or
-  `credentials: {existing: <Secret>}`.
+- **Kubernetes: the credentials and image-pull Secrets follow the file.**
+  `create:` is gone. The tool builds `<name>-credentials` whenever the config
+  names a credential, and `<name>-image-pull` from `image.user` and
+  `image.pass`, unless `secrets.credentials.existing` or
+  `secrets.imagePull.existing` names a Secret you manage. Naming a pull Secret
+  beside an `image` account is refused: keep one.
 - **Podman: files move into the secret store.** The first `deploy` loads
   `application.yml`, the status script, the logback config and the stores into
   podman's secret store and restarts the unit. Files earlier releases wrote

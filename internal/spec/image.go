@@ -3,6 +3,8 @@ package spec
 import (
 	"strconv"
 	"strings"
+
+	"github.com/hafio/go-deploy-utility/envblock"
 )
 
 // DefaultRegistry is the auths key both docker and the kubelet use for Docker
@@ -13,31 +15,28 @@ const DefaultRegistry = "https://index.docker.io/v1/"
 
 // Image is the top-level image: block -- one declaration every platform reads,
 // replacing the per-platform image keys that used to drift apart (the shipped
-// example had pinned two different versions).
+// example had pinned two different versions). It is the module's block
+// (envblock.Image), whose keys and checks both tools share.
 //
-// Repo is the registry host alone. Everything after it is the repository path
-// and belongs in Name, so a Docker Hub image is
-// name: solace/solace-pubsub-connector-ibmmq with no repo at all -- putting the
-// "solace" namespace in Repo would render the same reference but look up
-// credentials under a registry that does not exist.
+// Registry is the registry host alone. Everything after it is the repository
+// path and belongs in Name, so a Docker Hub image is
+// name: solace/solace-pubsub-connector-ibmmq with no registry at all -- putting
+// the "solace" namespace in Registry would render the same reference but look
+// up credentials under a registry that does not exist.
 //
-// The registry account is consulted only when the tool is asked to build a pull
-// secret (kubernetes.secrets.image-pull.create); referencing a secret you made
-// yourself needs neither field, which is why both are optional.
+// The registry account is consulted only on kubernetes, where it is the
+// material the tool builds the image-pull Secret from; naming a Secret you
+// made yourself (kubernetes.secrets.imagePull.existing) needs neither field,
+// and the module's check refuses it beside them, which is why both are
+// optional.
 //
-// Both are literal/-env pairs like every other credential here, so they get the
-// same treatment from validate.checkCred and gen.ResolveCredentials: one form or
-// the other but never both, the variable name checked, and a warning when it is
-// not exported.
+// Both are literal/variable pairs like every other credential here (user and
+// userEnv, pass and passEnv), so they get the same treatment from validate and
+// gen.ResolveCredentials: one form or the other but never both, the variable
+// name checked, and a warning when it is not exported. A literal is never
+// expanded.
 type Image struct {
-	Repo string `yaml:"repo"` // registry host (and port); empty means Docker Hub. A Hub namespace belongs in Name
-	Name string `yaml:"name"`
-	Tag  string `yaml:"tag"`
-
-	User    string `yaml:"user" expand:"no"`     // credential: out of scope (rule 5)
-	UserEnv string `yaml:"user-env" expand:"no"` // names a host var; expanding it would defeat the -env indirection
-	Pass    string `yaml:"pass" expand:"no"`     // credential: out of scope (rule 5)
-	PassEnv string `yaml:"pass-env" expand:"no"` // names a host var; expanding it would defeat the -env indirection
+	envblock.Image `yaml:",inline"`
 }
 
 // UserCred and PassCred expose the registry account as the same Cred pair every
@@ -55,6 +54,13 @@ func (i *Image) PassCred() Cred {
 		return Cred{}
 	}
 	return Cred{i.Pass, i.PassEnv}
+}
+
+// HasPullAccount reports whether the block states any part of the registry
+// account: on kubernetes that is the material the image-pull Secret is built
+// from. Nil-safe.
+func (i *Image) HasPullAccount() bool {
+	return !i.UserCred().Empty() || !i.PassCred().Empty()
 }
 
 // Release reads the connector release from the leading <digits>.<digits> of the
@@ -87,35 +93,53 @@ func (i *Image) Release() (major, minor int, ok bool) {
 	return major, minor, true
 }
 
-// Ref assembles the reference the container engines pull -- repo/name:tag, with
-// the repo dropped when unset. A tag naming a digest joins with '@' rather than
-// ':', so pinning by digest renders as name@sha256:... instead of the
-// name:sha256:... that no engine would accept.
+// Ref assembles the reference the container engines pull -- registry/name:tag,
+// with the registry dropped when unset. A tag naming a digest joins with '@'
+// rather than ':', so pinning by digest renders as name@sha256:... instead of
+// the name:sha256:... that no engine would accept.
 func (i *Image) Ref() string {
-	if i == nil || i.Name == "" {
+	if i == nil {
 		return ""
 	}
-	ref := i.Name
-	if i.Repo != "" {
-		ref = strings.TrimRight(i.Repo, "/") + "/" + ref
+	return refText(i.ImageRef)
+}
+
+// refText writes an image reference the way Image.Ref does, for any block of
+// the module's ImageRef shape; "" when the name is unset.
+func refText(r envblock.ImageRef) string {
+	if r.Name == "" {
+		return ""
+	}
+	ref := r.Name
+	if r.Registry != "" {
+		ref = strings.TrimRight(r.Registry, "/") + "/" + ref
 	}
 	switch {
-	case i.Tag == "":
+	case r.Tag == "":
 		return ref
-	case strings.HasPrefix(i.Tag, "sha256:"):
-		return ref + "@" + i.Tag
+	case strings.HasPrefix(r.Tag, "sha256:"):
+		return ref + "@" + r.Tag
 	default:
-		return ref + ":" + i.Tag
+		return ref + ":" + r.Tag
 	}
 }
 
-// Registry is the key this image's credentials are stored under in an auths
-// map -- the registry host, which is exactly what Repo holds. A namespace such
-// as Docker Hub's "solace/" is part of the repository path and belongs in Name,
-// so it never reaches the credential lookup.
-func (i *Image) Registry() string {
-	if i == nil || i.Repo == "" {
+// AuthRegistry is the key this image's credentials are stored under in an
+// auths map -- the registry host, which is exactly what Registry holds. A
+// namespace such as Docker Hub's "solace/" is part of the repository path and
+// belongs in Name, so it never reaches the credential lookup.
+func (i *Image) AuthRegistry() string {
+	if i == nil || i.Registry == "" {
 		return DefaultRegistry
 	}
-	return strings.TrimRight(i.Repo, "/")
+	return strings.TrimRight(i.Registry, "/")
+}
+
+// block returns the module's block of i, or the zero block for a nil image, for
+// the module's check.
+func (i *Image) block() envblock.Image {
+	if i == nil {
+		return envblock.Image{}
+	}
+	return i.Image
 }

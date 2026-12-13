@@ -13,10 +13,10 @@ import (
 // instead of the IBM JRE names (SSL_RSA_WITH_...) it expects by default; IBM
 // MQ 9.3.3 CD and 9.4.0 removed the property and accept either name, so with
 // those clients it is inert. It is named once, here, because every platform's
-// renderer merges it with the operator's own java-options.tool.
+// renderer merges it with the operator's own javaOptions.tool.
 const MQTLSJavaToolOption = "-Dcom.ibm.mq.cfg.useIBMCipherMappings=false"
 
-// JavaOptions is the top-level java-options: block of env.yaml -- extra JVM
+// JavaOptions is the top-level javaOptions: block of env.yaml -- extra JVM
 // options every platform hands the connector through the environment, declared
 // once like the image and the timezone.
 //
@@ -35,13 +35,13 @@ type JavaOptions struct {
 }
 
 // UnmarshalYAML accepts only a mapping of tool:/jdk: to one scalar each.
-// ParseEnv decodes without KnownFields, so without this a misspelled sub-key,
+// ParseEnv's strict decode stops at a custom unmarshaler, so without this a misspelled sub-key,
 // or a list of options where a string belongs, would be dropped in silence and
 // the connector would start without the options the operator asked for. The
 // charset is validate's job; parse stays about shape.
 func (j *JavaOptions) UnmarshalYAML(node *yaml.Node) error {
 	if node.Kind != yaml.MappingNode {
-		return fmt.Errorf("java-options must be a mapping with tool: (JAVA_TOOL_OPTIONS) and/or jdk: (JDK_JAVA_OPTIONS), got a %s", YAMLKind(node))
+		return fmt.Errorf("javaOptions must be a mapping with tool: (JAVA_TOOL_OPTIONS) and/or jdk: (JDK_JAVA_OPTIONS), got a %s", YAMLKind(node))
 	}
 	seen := map[string]bool{}
 	for i := 0; i+1 < len(node.Content); i += 2 {
@@ -53,17 +53,17 @@ func (j *JavaOptions) UnmarshalYAML(node *yaml.Node) error {
 		case "jdk":
 			dst = &j.JDK
 		default:
-			return fmt.Errorf("java-options.%s is not a key: use tool: for JAVA_TOOL_OPTIONS or jdk: for JDK_JAVA_OPTIONS", k.Value)
+			return fmt.Errorf("javaOptions.%s is not a key: use tool: for JAVA_TOOL_OPTIONS or jdk: for JDK_JAVA_OPTIONS", k.Value)
 		}
 		if seen[k.Value] {
-			return fmt.Errorf("java-options.%s is set twice; give all its options in one string", k.Value)
+			return fmt.Errorf("javaOptions.%s is set twice; give all its options in one string", k.Value)
 		}
 		seen[k.Value] = true
 		if v.Kind == yaml.AliasNode && v.Alias != nil {
 			v = v.Alias
 		}
 		if v.Kind != yaml.ScalarNode {
-			return fmt.Errorf("java-options.%s must be one string of space-separated options (plain, or a >- folded block to spread it over several lines), got a %s", k.Value, YAMLKind(v))
+			return fmt.Errorf("javaOptions.%s must be one string of space-separated options (plain, or a >- folded block to spread it over several lines), got a %s", k.Value, YAMLKind(v))
 		}
 		*dst = v.Value
 	}

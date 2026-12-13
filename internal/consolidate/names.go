@@ -2,6 +2,8 @@ package consolidate
 
 import (
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
@@ -127,4 +129,54 @@ func assignBinderNames(accs []*acc) {
 		}
 		a.name = assign(base)
 	}
+}
+
+// EnvCredentialNames lists the mount name of every credential env.yaml itself
+// states, each once: each connection's username and password (connections in
+// name order), an inline leader-election session's, each management user's
+// password and each TLS store's password. An -env credential is named after its
+// host variable; a literal takes the name its position derives, a connection's
+// from the binder a workflow using that connection gets (the connection's name,
+// sanitized). It is what remove reads instead of building the model: it needs
+// no workflow, so a binder renamed by a clash (-2) or an inline workflow
+// connection is not among the names -- the deployed podman unit's Secret= lines
+// still name those while the unit is there.
+func EnvCredentialNames(d *spec.Defaults) []string {
+	var out []string
+	add := func(stable string, c spec.Cred) {
+		if c.Empty() {
+			return
+		}
+		if c.EnvVar != "" {
+			stable = c.EnvVar
+		}
+		if !slices.Contains(out, stable) {
+			out = append(out, stable)
+		}
+	}
+	conns := make([]string, 0, len(d.Connections))
+	for n := range d.Connections {
+		conns = append(conns, n)
+	}
+	sort.Strings(conns)
+	for _, n := range conns {
+		s := d.Connections[n]
+		user, pass := "CLIENT_USERNAME", "CLIENT_PASSWORD"
+		if s.System == spec.SystemMQ {
+			user, pass = "USER", "PASSWORD"
+		}
+		add(stableName(sanitize(n), user), s.Username())
+		add(stableName(sanitize(n), pass), s.Secret())
+	}
+	if sess := d.LeaderElection.Session; sess != nil {
+		add(LeaderUsernameName, sess.Username())
+		add(LeaderPasswordName, sess.Secret())
+	}
+	for _, u := range d.Security.Users {
+		add(securityUserPasswordName(u.Name), u.Secret())
+	}
+	for _, st := range d.TLS.StoreNames() {
+		add(StorePasswordName(st), d.TLS.Store(st).Secret())
+	}
+	return out
 }

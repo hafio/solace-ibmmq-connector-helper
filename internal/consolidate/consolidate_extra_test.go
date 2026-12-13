@@ -52,7 +52,7 @@ func testSecretRef() (secretFn, func() []SecretRef) {
 func fixedLeaderNames(spec.Side) (string, string) { return LeaderUsernameName, LeaderPasswordName }
 
 // propsNode parses a small YAML mapping into the *yaml.Node the spec carries
-// for verbatim passthrough (api-properties) and for solace-defaults.
+// for verbatim passthrough (api-properties) and for solaceDefaults.
 func propsNode(t *testing.T, y string) *yaml.Node {
 	t.Helper()
 	var n yaml.Node
@@ -377,10 +377,9 @@ func TestApplyStatusAccessAppendsAfterExistingUsers(t *testing.T) {
 }
 
 // TestApplyStatusAccessExposureIsFixed pins the fixed actuator exposure list:
-// applyStatusAccess always sets it to exactly this value and ignores whatever
-// Defaults carries (management.exposure is a removed key from here on;
-// validate rejects a non-nil value before Build ever runs, so consolidate
-// need not read it at all).
+// applyStatusAccess always sets it to exactly this value (the retired
+// management.exposure is an unknown key ParseEnv refuses, so there is nothing
+// in Defaults for consolidate to read).
 func TestApplyStatusAccessExposureIsFixed(t *testing.T) {
 	wfs := []spec.Workflow{{File: "10.yaml", Enabled: true, SourceSet: true, TargetSet: true,
 		Source: solaceSide("prod", "IN", spec.DestQueue, ""), Target: solaceSide("prod", "OUT", spec.DestQueue, "")}}
@@ -503,7 +502,7 @@ func TestBuildLeaderElection(t *testing.T) {
 			t.Errorf("Secrets[%s] = %+v (present=%v), want an entry whose EnvVar is %s", name, s, ok, name)
 		}
 	}
-	// solace-defaults reaches the session as direct session.* keys, in authored
+	// solaceDefaults reaches the session as direct session.* keys, in authored
 	// order, exactly as it reaches a binder's solace.java.*.
 	wantExtras := []Prop{{Key: "connect-retries", Val: "-1"}, {Key: "reconnect-retries", Val: "-1"}}
 	if !reflect.DeepEqual(le.Session.Extras, wantExtras) {
@@ -537,7 +536,7 @@ func TestBuildLeaderElection(t *testing.T) {
 		t.Errorf("inline session: Session.ClientUser = %q, want the ${INLINE_USER} placeholder (never the credential value)", le.Session.ClientUser)
 	}
 	// A plaintext host adds no tool TLS props, but the inline block's own
-	// api-properties and solace-defaults must still come through -- they are what
+	// api-properties and solaceDefaults must still come through -- they are what
 	// the session used to drop silently.
 	if want := []Prop{{Key: "REAPPLY_SUBSCRIPTIONS", Val: "true"}}; !reflect.DeepEqual(le.Session.APIProps, want) {
 		t.Errorf("inline session: APIProps = %+v, want only the inline passthrough %+v", le.Session.APIProps, want)
@@ -592,7 +591,7 @@ func TestBuildLeaderElectionSessionPassthroughCollision(t *testing.T) {
 			if last := le.Session.APIProps[len(le.Session.APIProps)-1]; last.Key != "REAPPLY_SUBSCRIPTIONS" {
 				t.Errorf("the non-colliding passthrough key should survive, got %+v", le.Session.APIProps)
 			}
-			want := `leader-election session: passthrough overrides tool-managed key "` + key + `"; tool value kept`
+			want := `leaderElection session: passthrough overrides tool-managed key "` + key + `"; tool value kept`
 			if len(warns) != 1 || warns[0] != want {
 				t.Errorf("warns = %v, want exactly [%q]", warns, want)
 			}
@@ -614,7 +613,7 @@ func TestBuildLeaderElectionWarningsReachBuild(t *testing.T) {
 		TLS: spec.TLSConfig{Stores: map[string]*spec.Store{"edge-ca": {Existing: &spec.StoreExisting{PKCS12: "./certs/truststore.jks"}, PasswordEnv: "TRUSTSTORE_PASSWORD_ENV"}}},
 	}
 	_, warns := Build(nil, d, Opts{})
-	if !containsSub(warns, "leader-election session: passthrough overrides tool-managed key") {
+	if !containsSub(warns, "leaderElection session: passthrough overrides tool-managed key") {
 		t.Errorf("Build warns = %v, want the session collision among them", warns)
 	}
 }

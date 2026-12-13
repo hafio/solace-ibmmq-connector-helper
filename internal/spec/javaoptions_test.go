@@ -15,25 +15,25 @@ func TestParseEnvJavaOptionsSpellings(t *testing.T) {
 	}{
 		{
 			name:     "plain strings",
-			doc:      "java-options:\n  tool: -Xms512m -Xmx1g\n  jdk: --add-opens=java.base/java.lang=ALL-UNNAMED\n",
+			doc:      "javaOptions:\n  tool: -Xms512m -Xmx1g\n  jdk: --add-opens=java.base/java.lang=ALL-UNNAMED\n",
 			wantTool: "-Xms512m -Xmx1g",
 			wantJDK:  "--add-opens=java.base/java.lang=ALL-UNNAMED",
 		},
 		{
 			name:     "folded block",
-			doc:      "java-options:\n  tool: >-\n    -Xms512m\n    -Xmx1g\n    -XX:+HeapDumpOnOutOfMemoryError\n",
+			doc:      "javaOptions:\n  tool: >-\n    -Xms512m\n    -Xmx1g\n    -XX:+HeapDumpOnOutOfMemoryError\n",
 			wantTool: "-Xms512m -Xmx1g -XX:+HeapDumpOnOutOfMemoryError",
 		},
 		{
 			// A literal block keeps its newlines, and a more-indented folded line
 			// keeps its own; normalizing is what makes both safe to render.
 			name:    "literal block",
-			doc:     "java-options:\n  jdk: |\n    -Duser.language=en\n    -Duser.country=SG\n",
+			doc:     "javaOptions:\n  jdk: |\n    -Duser.language=en\n    -Duser.country=SG\n",
 			wantJDK: "-Duser.language=en -Duser.country=SG",
 		},
 		{
 			name:     "only one sub-key",
-			doc:      "java-options:\n  tool: -Xmx1g\n",
+			doc:      "javaOptions:\n  tool: -Xmx1g\n",
 			wantTool: "-Xmx1g",
 		},
 	}
@@ -44,7 +44,7 @@ func TestParseEnvJavaOptionsSpellings(t *testing.T) {
 				t.Fatalf("ParseEnv: %v", err)
 			}
 			if e.JavaOptions == nil {
-				t.Fatal("java-options did not parse")
+				t.Fatal("javaOptions did not parse")
 			}
 			if got := NormalizeJavaOptions(e.JavaOptions.Tool); got != c.wantTool {
 				t.Errorf("tool = %q, want %q", got, c.wantTool)
@@ -59,7 +59,7 @@ func TestParseEnvJavaOptionsSpellings(t *testing.T) {
 // TestParseEnvJavaOptionsAbsent pins that an env.yaml without the block, or
 // with it left empty, sets no JVM options at all.
 func TestParseEnvJavaOptionsAbsent(t *testing.T) {
-	for _, doc := range []string{"timezone: UTC\n", "java-options:\n"} {
+	for _, doc := range []string{"timezone: UTC\n", "javaOptions:\n"} {
 		e, err := ParseEnv([]byte(doc))
 		if err != nil {
 			t.Fatalf("ParseEnv(%q): %v", doc, err)
@@ -70,20 +70,20 @@ func TestParseEnvJavaOptionsAbsent(t *testing.T) {
 	}
 }
 
-// TestParseEnvJavaOptionsShapeErrors covers the mistakes ParseEnv would
-// otherwise swallow: it decodes without KnownFields, so a misspelled sub-key or
-// a list of options would start the connector without them and say nothing.
-// Each has to fail at parse, naming the key and what it should be.
+// TestParseEnvJavaOptionsShapeErrors covers the mistakes the block's own
+// unmarshaler has to catch, since the strict decode stops at it: a misspelled
+// sub-key or a list of options would start the connector without them and say
+// nothing. Each has to fail at parse, naming the key and what it should be.
 func TestParseEnvJavaOptionsShapeErrors(t *testing.T) {
 	cases := []struct {
 		name, doc string
 		want      []string
 	}{
-		{"a bare string instead of the block", "java-options: -Xmx1g\n", []string{"java-options must be a mapping", "tool:", "jdk:"}},
-		{"a misspelled sub-key", "java-options:\n  tools: -Xmx1g\n", []string{"java-options.tools is not a key", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"}},
-		{"a list of options", "java-options:\n  tool:\n    - -Xms512m\n    - -Xmx1g\n", []string{"java-options.tool must be one string", ">-", "got a list"}},
-		{"a mapping as a value", "java-options:\n  jdk:\n    xmx: 1g\n", []string{"java-options.jdk must be one string", "got a mapping"}},
-		{"a sub-key given twice", "java-options:\n  tool: -Xms512m\n  tool: -Xmx1g\n", []string{"java-options.tool is set twice"}},
+		{"a bare string instead of the block", "javaOptions: -Xmx1g\n", []string{"javaOptions must be a mapping", "tool:", "jdk:"}},
+		{"a misspelled sub-key", "javaOptions:\n  tools: -Xmx1g\n", []string{"javaOptions.tools is not a key", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"}},
+		{"a list of options", "javaOptions:\n  tool:\n  - -Xms512m\n  - -Xmx1g\n", []string{"javaOptions.tool must be one string", ">-", "got a list"}},
+		{"a mapping as a value", "javaOptions:\n  jdk:\n    xmx: 1g\n", []string{"javaOptions.jdk must be one string", "got a mapping"}},
+		{"a sub-key given twice", "javaOptions:\n  tool: -Xms512m\n  tool: -Xmx1g\n", []string{"javaOptions.tool is set twice"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -102,13 +102,15 @@ func TestParseEnvJavaOptionsShapeErrors(t *testing.T) {
 
 // TestParseEnvJavaOptionsAlias pins that a YAML alias to a scalar is followed,
 // so an anchor shared with another value is not reported as the wrong shape.
+// The anchor sits on a key the tool reads: an x- key of its own is an unknown
+// key like any other.
 func TestParseEnvJavaOptionsAlias(t *testing.T) {
-	e, err := ParseEnv([]byte("x-heap: &heap -Xmx1g\njava-options:\n  tool: *heap\n"))
+	e, err := ParseEnv([]byte("javaOptions:\n  jdk: &heap -Xmx1g\n  tool: *heap\n"))
 	if err != nil {
 		t.Fatalf("ParseEnv: %v", err)
 	}
-	if e.JavaOptions == nil || e.JavaOptions.Tool != "-Xmx1g" {
-		t.Errorf("tool = %+v, want -Xmx1g", e.JavaOptions)
+	if e.JavaOptions == nil || e.JavaOptions.Tool != "-Xmx1g" || e.JavaOptions.JDK != "-Xmx1g" {
+		t.Errorf("javaOptions = %+v, want -Xmx1g in both", e.JavaOptions)
 	}
 }
 
@@ -142,19 +144,5 @@ func TestJavaEnvMergesTheTLSFlag(t *testing.T) {
 				t.Errorf("JDK_JAVA_OPTIONS = %q, want %q", jdk, c.wantJDK)
 			}
 		})
-	}
-}
-
-// TestExpandJavaOptions pins that both sub-keys take ${VAR} and ${VAR:default}
-// like every other non-credential value, so a heap size can come from the
-// deploying shell.
-func TestExpandJavaOptions(t *testing.T) {
-	e := &Env{JavaOptions: &JavaOptions{Tool: "-Xmx${HEAP:512m}", JDK: "-Dregion=${REGION}"}}
-	Expand(Expander{Lookup: lookupOf(map[string]string{"REGION": "apac"})}, e, nil)
-	if got, want := e.JavaOptions.Tool, "-Xmx512m"; got != want {
-		t.Errorf("tool = %q, want %q", got, want)
-	}
-	if got, want := e.JavaOptions.JDK, "-Dregion=apac"; got != want {
-		t.Errorf("jdk = %q, want %q", got, want)
 	}
 }

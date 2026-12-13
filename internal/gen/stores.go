@@ -392,22 +392,6 @@ func EnvVarMax(goos string) int {
 	return 131072
 }
 
-// DockerStorePlaceholders is the environment `docker compose down` runs with
-// for the stores: compose resolves every secret a file declares even to tear
-// it down, but never reads them, so a placeholder stands in for each created
-// store's, and for the digest -- remove neither needs a store's sources nor
-// builds or reads one.
-func DockerStorePlaceholders(plan DockerPlan) []KV {
-	if !plan.Digest {
-		return nil
-	}
-	var out []KV
-	for _, ds := range plan.Stores {
-		out = append(out, KV{Key: ds.Secret, Val: "-"})
-	}
-	return append(out, KV{Key: dockergen.StoresDigestVar, Val: "-"})
-}
-
 // storePasswordStandIn encrypts a created store validate builds without its
 // real password. The store is discarded, so only the build's checks of its
 // sources matter, and those do not depend on the password -- except a JKS

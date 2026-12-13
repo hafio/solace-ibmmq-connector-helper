@@ -24,13 +24,3 @@ const (
 	SyslogUDP = "udp"
 	SyslogTCP = "tcp"
 )
-
-// Logging is the retired kubernetes.logging block.
-//
-// The type stays because Kubernetes.Logging still parses it: ParseEnv decodes
-// non-strict, so deleting the field would make a stale config silently lose
-// syslog instead of failing. validate rejects a non-nil value and names the new
-// top-level key.
-type Logging struct {
-	Syslog *Syslog `yaml:"syslog"`
-}

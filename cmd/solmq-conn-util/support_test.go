@@ -22,6 +22,7 @@ var supportNoticeDocs = []string{
 	"docs/configuration.md",
 	"docs/operations.md",
 	"docs/troubleshooting.md",
+	"docs/migration.md",
 	"docs/DESIGN.md",
 	"docs/DEVELOPMENT.md",
 	"docs/parity.md",

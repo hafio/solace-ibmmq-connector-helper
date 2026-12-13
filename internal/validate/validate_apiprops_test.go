@@ -78,7 +78,7 @@ func TestValidatePostureInlineSide(t *testing.T) {
 
 // TestValidatePostureConnectionWarnsOnceWithReach pins that a connection warns
 // once, in env.yaml -- never per conn-ref side -- and names everything its
-// value reaches: every workflow side on it and the leader-election session.
+// value reaches: every workflow side on it and the leaderElection session.
 func TestValidatePostureConnectionWarnsOnceWithReach(t *testing.T) {
 	d := &spec.Defaults{
 		Connections:    map[string]spec.Side{"edge": postureConn(t, "SSL_VALIDATE_CERTIFICATE: false\n")},
@@ -93,7 +93,7 @@ func TestValidatePostureConnectionWarnsOnceWithReach(t *testing.T) {
 	}
 	_, warns := Run(Context{Workflows: wfs, Defaults: d})
 	want := "env.yaml: connections.edge solace: api-properties SSL_VALIDATE_CERTIFICATE: false turns server-certificate validation off for tcps://b:55443" + p1Tail +
-		"; it applies to every workflow side on this connection (2) and to the leader-election session"
+		"; it applies to every workflow side on this connection (2) and to the leaderElection session"
 	if got := postureIssues(warns); len(got) != 1 || got[0] != want {
 		t.Errorf("warns = %q, want exactly [%q]", got, want)
 	}
@@ -153,7 +153,7 @@ func TestValidatePostureBinderConflict(t *testing.T) {
 	})
 }
 
-// TestValidatePostureSession pins that an inline leader-election session is a
+// TestValidatePostureSession pins that an inline leaderElection session is a
 // site only when it is rendered (active_* modes), and P6: a session and the
 // workflow sides on its broker tuple that disagree are flagged.
 func TestValidatePostureSession(t *testing.T) {
@@ -172,8 +172,8 @@ func TestValidatePostureSession(t *testing.T) {
 		d := &spec.Defaults{LeaderElection: spec.LeaderElection{Present: true, Mode: spec.LeaderActiveStby, Queue: "mgmt-q", Session: sess("SSL_VALIDATE_CERTIFICATE: false\n")}}
 		_, warns := Run(Context{Workflows: []spec.Workflow{wf("x.yaml", vSolace("Q", spec.DestQueue, ""), vMQ("M", spec.DestQueue, false))}, Defaults: d})
 		want := []string{
-			"env.yaml: leader-election session solace: api-properties SSL_VALIDATE_CERTIFICATE: false turns server-certificate validation off for tcps://b:55443" + p1Tail,
-			"env.yaml: the leader-election session does not validate the broker certificate, but the workflow sides on the same broker connection (x.yaml) validate it; the session is configured separately -- set SSL_VALIDATE_CERTIFICATE the same way in the session's api-properties, or use leader-election conn-ref so it follows the connection",
+			"env.yaml: leaderElection session solace: api-properties SSL_VALIDATE_CERTIFICATE: false turns server-certificate validation off for tcps://b:55443" + p1Tail,
+			"env.yaml: the leaderElection session does not validate the broker certificate, but the workflow sides on the same broker connection (x.yaml) validate it; the session is configured separately -- set SSL_VALIDATE_CERTIFICATE the same way in the session's api-properties, or use leaderElection.conn-ref so it follows the connection",
 		}
 		if got := postureIssues(warns); strings.Join(got, "\n") != strings.Join(want, "\n") {
 			t.Errorf("warns =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -183,7 +183,7 @@ func TestValidatePostureSession(t *testing.T) {
 		d := &spec.Defaults{LeaderElection: spec.LeaderElection{Present: true, Mode: spec.LeaderActiveStby, Queue: "mgmt-q", Session: sess("ssl_validate_certificate: false\n")}}
 		_, warns := Run(Context{Workflows: []spec.Workflow{wf("x.yaml", vSolace("Q", spec.DestQueue, ""), vMQ("M", spec.DestQueue, false))}, Defaults: d})
 		got := postureIssues(warns)
-		if len(got) != 2 || !strings.Contains(got[1], "the leader-election session does not validate the broker certificate") {
+		if len(got) != 2 || !strings.Contains(got[1], "the leaderElection session does not validate the broker certificate") {
 			t.Errorf("warns = %q, want P1 then the session-disagrees warning", got)
 		}
 	})
@@ -191,7 +191,7 @@ func TestValidatePostureSession(t *testing.T) {
 		s := postureConn(t, "REAPPLY_SUBSCRIPTIONS: true\n")
 		d := &spec.Defaults{LeaderElection: spec.LeaderElection{Present: true, Mode: spec.LeaderActiveActive, Queue: "mgmt-q", Session: &s}}
 		_, warns := Run(Context{Workflows: []spec.Workflow{wf("x.yaml", postureSolace(t, "Q", "SSL_VALIDATE_CERTIFICATE: false\n"), vMQ("M", spec.DestQueue, false))}, Defaults: d})
-		want := "env.yaml: the leader-election session validates the broker certificate, but the workflow sides on the same broker connection (x.yaml) do not validate it; the session is configured separately -- set SSL_VALIDATE_CERTIFICATE the same way in the session's api-properties, or use leader-election conn-ref so it follows the connection"
+		want := "env.yaml: the leaderElection session validates the broker certificate, but the workflow sides on the same broker connection (x.yaml) do not validate it; the session is configured separately -- set SSL_VALIDATE_CERTIFICATE the same way in the session's api-properties, or use leaderElection.conn-ref so it follows the connection"
 		got := postureIssues(warns)
 		if len(got) != 2 || got[1] != want {
 			t.Errorf("warns = %q, want P1 for x.yaml then %q", got, want)

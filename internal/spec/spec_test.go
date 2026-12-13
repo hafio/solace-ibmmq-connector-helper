@@ -1,7 +1,6 @@
 package spec
 
 import (
-	"reflect"
 	"slices"
 	"testing"
 
@@ -130,7 +129,7 @@ connections:
       channel: C
       user: u
       password-env: QM_PASS
-leader-election:
+leaderElection:
   mode: active_standby
   queue: mgmt-q
   conn-ref: edge
@@ -158,7 +157,7 @@ leader-election:
 	}
 	le := d.LeaderElection
 	if !le.Present || le.Mode != LeaderActiveStby || le.Queue != "mgmt-q" || le.ConnRef != "edge" || le.FailOver == nil {
-		t.Fatalf("leader-election: %+v", le)
+		t.Fatalf("leaderElection: %+v", le)
 	}
 }
 
@@ -168,7 +167,7 @@ leader-election:
 // everything a connection can carry parses here, api-properties included.
 func TestParseDefaultsLeaderSession(t *testing.T) {
 	d, err := ParseDefaults([]byte(`
-leader-election:
+leaderElection:
   mode: active_standby
   queue: mgmt-q
   session:
@@ -184,11 +183,8 @@ leader-election:
 		t.Fatal(err)
 	}
 	le := d.LeaderElection
-	if le.SolaceKey {
-		t.Error("session: must not set the retired-key marker")
-	}
 	if le.Session == nil {
-		t.Fatalf("leader-election: %+v", le)
+		t.Fatalf("leaderElection: %+v", le)
 	}
 	if le.Session.System != SystemSolace || le.Session.Host != "tcps://b:55443" || le.Session.KeyAlias != "sc" {
 		t.Fatalf("session: %+v", *le.Session)
@@ -198,33 +194,6 @@ leader-election:
 	}
 	if le.Session.APIProps == nil {
 		t.Error("session api-properties must parse; consolidate renders them")
-	}
-}
-
-// TestParseDefaultsLeaderSolaceKeyRetired pins the retired spelling. It must
-// PARSE, whatever shape it holds, so validate can answer with the rename rather
-// than the parser answering with a yaml type error that names neither key.
-func TestParseDefaultsLeaderSolaceKeyRetired(t *testing.T) {
-	for _, c := range []struct {
-		name string
-		body string
-	}{
-		{"mapping", "  solace:\n    host: tcps://b:55443\n    msg-vpn: prod\n"},
-		{"scalar", "  solace: 5\n"},
-		{"list", "  solace:\n    - a\n"},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			d, err := ParseDefaults([]byte("leader-election:\n  mode: active_standby\n  queue: mgmt-q\n" + c.body))
-			if err != nil {
-				t.Fatalf("the retired key must parse so validate can name it: %v", err)
-			}
-			if !d.LeaderElection.SolaceKey {
-				t.Error("SolaceKey = false, want the retired-key marker set")
-			}
-			if d.LeaderElection.Session != nil {
-				t.Errorf("the retired key must not populate Session, got %+v", *d.LeaderElection.Session)
-			}
-		})
 	}
 }
 
@@ -306,8 +275,7 @@ func TestParseWorkflowSyntaxError(t *testing.T) {
 
 // TestParseSecurityUserRoles pins roles parsing on security.users[]: absent
 // (the connector's read-only default), one, and several, plus that a role is
-// carried verbatim. Roles are not a credential, so unlike password/password-env
-// they are expanded like any other identity field -- covered by the ${VAR} case.
+// carried verbatim.
 func TestParseSecurityUserRoles(t *testing.T) {
 	d, err := ParseDefaults([]byte(`
 security:
@@ -354,20 +322,21 @@ tls:
       existing:
         pkcs12: ./k.p12
 logging:
-  level: {root: INFO}
+  level:
+    root: INFO
 management:
   port: 8090
-  exposure: health
   health-show-details: always
 security:
-  enabled: false
   users:
-    - name: hc
-      password-env: HEALTHCHECK_PASS
-leader-election:
+  - name: hc
+    password-env: HEALTHCHECK_PASS
+leaderElection:
   mode: standalone
-solace-defaults:
+solaceDefaults:
   connect-retries: -1
+mqDefaults:
+  application-name: fleet
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -381,33 +350,17 @@ solace-defaults:
 	if d.TLS.Store("mq-client").Secret().Literal != "keystore-literal-pw" {
 		t.Errorf("mq-client secret = %+v", d.TLS.Store("mq-client").Secret())
 	}
-	if d.Management.Port != 8090 || d.Management.Exposure == nil || *d.Management.Exposure != "health" {
+	if d.Management != (Management{Port: 8090, HealthShowDetails: "always"}) {
 		t.Errorf("management: %+v", d.Management)
 	}
-	if d.Security.Enabled == nil || *d.Security.Enabled || len(d.Security.Users) != 1 {
+	if len(d.Security.Users) != 1 || d.Security.Users[0].Secret().EnvVar != "HEALTHCHECK_PASS" {
 		t.Errorf("security: %+v", d.Security)
-	}
-	if d.Security.Users[0].Secret().EnvVar != "HEALTHCHECK_PASS" {
-		t.Errorf("user secret = %+v", d.Security.Users[0].Secret())
 	}
 	if !d.LeaderElection.Present || d.LeaderElection.Mode != LeaderStandalone {
 		t.Errorf("leader: %+v", d.LeaderElection)
 	}
-	if d.LoggingLevel == nil || d.SolaceDefaults == nil {
-		t.Error("logging/solace-defaults nodes not captured")
-	}
-}
-
-func TestParseDefaultsSecurityEnabledKeyOmittedStaysNil(t *testing.T) {
-	// security.enabled is a removed key: defaultsFromRaw must copy it straight
-	// through rather than default it, so an absent key is reachable as nil and
-	// validate can tell "omitted" apart from "set to false".
-	d, err := ParseDefaults([]byte("security:\n  users: []\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if d.Security.Enabled != nil {
-		t.Errorf("security.enabled should stay nil when omitted: %+v", d.Security.Enabled)
+	if d.LoggingLevel == nil || d.SolaceDefaults == nil || d.MQDefaults == nil {
+		t.Error("logging/solaceDefaults/mqDefaults nodes not captured")
 	}
 }
 
@@ -416,7 +369,7 @@ func TestParseDefaultsEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Management != (Management{}) || d.Security.Enabled != nil || len(d.Security.Users) != 0 || d.TLS.Stores != nil {
+	if d.Management != (Management{}) || len(d.Security.Users) != 0 || d.TLS.Stores != nil || d.LeaderElection.Present {
 		t.Errorf("empty defaults should be zero-valued: %+v", d)
 	}
 }
@@ -424,162 +377,6 @@ func TestParseDefaultsEmpty(t *testing.T) {
 func TestParseDefaultsError(t *testing.T) {
 	if _, err := ParseDefaults([]byte("tls: [bad\n")); err == nil {
 		t.Fatal("expected error")
-	}
-}
-
-func TestParseKubernetesReplicasDefault(t *testing.T) {
-	k, err := ParseKubernetes([]byte("deployment:\n  name: c\n  namespace: ns\n  image: img\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if k.Deployment.Replicas != 1 {
-		t.Errorf("replicas default = %d want 1", k.Deployment.Replicas)
-	}
-	if k.RunAs != DefaultRunAs {
-		t.Errorf("run-as default = %q want the non-root %q", k.RunAs, DefaultRunAs)
-	}
-}
-
-func TestParseKubernetesFull(t *testing.T) {
-	k, err := ParseKubernetes([]byte(`
-deployment: {name: c, namespace: ns, image: img, replicas: 2}
-service: {enabled: true, port: 8090}
-secrets:
-  credentials:
-    create: {name: s, source: env, variables: [A, B]}
-  stores:
-    create: {name: t}
-`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if k.Deployment.Replicas != 2 || !k.Service.Enabled || k.Service.Port != (Port{Host: 8090, Container: 8090}) {
-		t.Errorf("kube: %+v", k)
-	}
-	if k.Secrets.Credentials == nil || k.Secrets.Credentials.Create == nil || k.Secrets.Credentials.Create.Name != "s" {
-		t.Errorf("cred: %+v", k.Secrets.Credentials)
-	}
-	// source/variables are removed keys: they still parse (so RemovedKeys can see
-	// them) but no longer carry meaning -- RemovedKeys is how a caller rejects them.
-	if rk := k.Secrets.Credentials.Create.RemovedKeys(); len(rk) != 2 || rk[0] != "source" || rk[1] != "variables" {
-		t.Errorf("removed keys = %v", rk)
-	}
-	if k.Secrets.Stores == nil || k.Secrets.Stores.Create == nil {
-		t.Errorf("stores: %+v", k.Secrets.Stores)
-	}
-}
-
-// deployment.node-selector decodes to the label map the pod's nodeSelector
-// carries; a value YAML would read as a boolean or number arrives as the text
-// written, and an empty one as "".
-func TestParseKubernetesNodeSelector(t *testing.T) {
-	k, err := ParseKubernetes([]byte("deployment:\n  name: c\n  namespace: ns\n  node-selector:\n    kubernetes.io/os: linux\n    gpu: true\n    rack: 2\n    spare:\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]string{"kubernetes.io/os": "linux", "gpu": "true", "rack": "2", "spare": ""}
-	if !reflect.DeepEqual(k.Deployment.NodeSelector, want) {
-		t.Errorf("node-selector = %#v, want %#v", k.Deployment.NodeSelector, want)
-	}
-	if k, _ := ParseKubernetes([]byte("deployment:\n  name: c\n")); k.Deployment.NodeSelector != nil {
-		t.Errorf("an unset node-selector must stay nil, got %#v", k.Deployment.NodeSelector)
-	}
-}
-
-// tolerations decode field for field in Kubernetes' own shape, spread is kept
-// as written, and affinity is captured as the node it is, to be written back
-// as it stands.
-func TestParseKubernetesScheduling(t *testing.T) {
-	k, err := ParseKubernetes([]byte(`deployment:
-  name: c
-  namespace: ns
-  tolerations:
-    - key: dedicated
-      operator: Equal
-      value: solace
-      effect: NoSchedule
-    - operator: Exists
-      effect: NoExecute
-      tolerationSeconds: 300
-  spread: preferred
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution: {}
-`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	d := k.Deployment
-	if len(d.Tolerations) != 2 || d.Tolerations[0] != (Toleration{Key: "dedicated", Operator: "Equal", Value: "solace", Effect: "NoSchedule"}) {
-		t.Errorf("tolerations = %+v", d.Tolerations)
-	}
-	if ts := d.Tolerations[1].TolerationSeconds; ts == nil || *ts != 300 || d.Tolerations[1].Operator != "Exists" {
-		t.Errorf("second toleration = %+v", d.Tolerations[1])
-	}
-	if d.Spread != SpreadPreferred {
-		t.Errorf("spread = %q", d.Spread)
-	}
-	if d.Affinity.Kind != yaml.MappingNode || d.Affinity.Content[0].Value != "nodeAffinity" {
-		t.Errorf("affinity = %+v", d.Affinity)
-	}
-}
-
-func TestParseKubernetesError(t *testing.T) {
-	if _, err := ParseKubernetes([]byte("deployment: [not a map\n")); err == nil {
-		t.Fatal("expected error")
-	}
-}
-
-func TestParseKubernetesResources(t *testing.T) {
-	k, err := ParseKubernetes([]byte("deployment:\n  name: c\n  namespace: ns\n  image: img\n  resources:\n    cpu: \"1\"\n    memory: 1Gi\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if k.Deployment.Resources.CPU != "1" || k.Deployment.Resources.Memory != "1Gi" {
-		t.Fatalf("resources = %+v", k.Deployment.Resources)
-	}
-}
-
-func TestParseKubernetesLoggingLibsDefaults(t *testing.T) {
-	k, err := ParseKubernetes([]byte(`
-deployment: {name: c, namespace: ns, image: img}
-logging:
-  syslog: {host: h, port: 514}
-libs:
-  download: {urls: [https://x/a.jar]}
-`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// kubernetes.logging still PARSES -- that is the precondition for validate
-	// rejecting it by name instead of it being silently dropped -- but nothing
-	// defaults it here any more: the live block is top-level.
-	if k.Logging == nil || k.Logging.Syslog == nil {
-		t.Fatal("the retired kubernetes.logging block must still parse, so validate can reject it")
-	}
-	if k.Logging.Syslog.Protocol != "" {
-		t.Errorf("the retired block must not be defaulted, got protocol %q", k.Logging.Syslog.Protocol)
-	}
-	if k.Libs.Download.Image != "busybox:1.37" {
-		t.Errorf("download image default = %q", k.Libs.Download.Image)
-	}
-	k2, err := ParseKubernetes([]byte(`
-deployment: {name: c, namespace: ns, image: img}
-libs:
-  pvc: {create: {name: p, nfs: {server: s, path: /x}}}
-`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if k2.Libs.PVC.Create.Storage != "1Gi" {
-		t.Errorf("storage default = %q", k2.Libs.PVC.Create.Storage)
-	}
-	k3, err := ParseKubernetes([]byte("deployment: {name: c, namespace: ns, image: img}\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if k3.Logging != nil || k3.Libs != nil {
-		t.Error("absent logging/libs blocks must stay nil")
 	}
 }
 
@@ -674,29 +471,6 @@ func TestUserSecretLiteralAndEnv(t *testing.T) {
 	env := User{Name: "hc", PasswordEnv: "HC_PASS"}
 	if got := env.Secret(); got.EnvVar != "HC_PASS" {
 		t.Errorf("env user Secret() = %+v want env HC_PASS", got)
-	}
-}
-
-func TestCredCreateRemovedKeys(t *testing.T) {
-	var nilCreate *CredCreate
-	if got := nilCreate.RemovedKeys(); got != nil {
-		t.Errorf("nil *CredCreate RemovedKeys() = %v want nil", got)
-	}
-	if got := (&CredCreate{Name: "s"}).RemovedKeys(); got != nil {
-		t.Errorf("no removed keys set, RemovedKeys() = %v want nil", got)
-	}
-	if got := (&CredCreate{Source: "env"}).RemovedKeys(); len(got) != 1 || got[0] != "source" {
-		t.Errorf("source only RemovedKeys() = %v want [source]", got)
-	}
-	if got := (&CredCreate{Variables: []string{"A"}}).RemovedKeys(); len(got) != 1 || got[0] != "variables" {
-		t.Errorf("variables only RemovedKeys() = %v want [variables]", got)
-	}
-	if got := (&CredCreate{ValuesFile: "vals.env"}).RemovedKeys(); len(got) != 1 || got[0] != "values-file" {
-		t.Errorf("values-file only RemovedKeys() = %v want [values-file]", got)
-	}
-	all := &CredCreate{Source: "env", Variables: []string{"A", "B"}, ValuesFile: "vals.env"}
-	if got := all.RemovedKeys(); len(got) != 3 || got[0] != "source" || got[1] != "variables" || got[2] != "values-file" {
-		t.Errorf("all removed keys = %v want [source variables values-file]", got)
 	}
 }
 

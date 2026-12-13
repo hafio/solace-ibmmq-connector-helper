@@ -66,9 +66,9 @@ type instanceSession struct {
 	verb     string
 	env      *spec.Env
 	platform string
-	// command is the binary as spelled, kept alongside cmdArgv because Preflight
-	// takes the string and parses it itself.
-	command string
+	// command is the command line as resolved, kept alongside cmdArgv because
+	// Preflight takes the line and holds it to the guard itself.
+	command spec.Command
 	cmdArgv []string
 	ns      string
 	// host is the run's host facts, which rootless reads the effective uid from.
@@ -91,8 +91,9 @@ func (s instanceSession) rootless() bool {
 }
 
 // resolveInstanceSession loads env.yaml, settles the platform and the namespace,
-// rejects every operator-supplied name that could not safely reach an argv, and
-// parses the platform binary through the same allowlist gate deploy uses.
+// rejects every operator-supplied name that could not safely reach an argv,
+// holds the names env.yaml supplies to a DNS-1123 label (fileNames), and parses
+// the platform binary through the same allowlist gate deploy uses.
 //
 // Everything here can fail the whole run, and does so before a single process
 // is started. What it deliberately does not do is run the preflight probe: that
@@ -111,6 +112,9 @@ func resolveInstanceSession(t instanceRequest, a app) (instanceSession, error) {
 		return s, err
 	}
 
+	if err := fileNames(platform, e, t.ns == "", !t.explicitTargets()); err != nil {
+		return s, err
+	}
 	ns := instanceNamespace(platform, t.ns, e)
 	if ns != "" && !validate.SafeToken(ns) {
 		return s, fmt.Errorf("--namespace %q contains an unsafe character (%s)", ns, validate.UnsafeTokenReason)
@@ -135,11 +139,51 @@ func resolveInstanceSession(t instanceRequest, a app) (instanceSession, error) {
 	return instanceSession{verb: t.verb, env: e, platform: platform, command: command, cmdArgv: cmdArgv, ns: ns, host: a.host}, nil
 }
 
+// fileNames holds each name status, logs and cli may put on a command line from
+// the platform's section of env.yaml to a DNS-1123 label (checkInstanceName),
+// since none of them runs validate: the instance's name -- the selector, the
+// container, the Deployment and Service status reads -- and, when no
+// --namespace replaces it, kubernetes.namespace. A name that starts with '-'
+// would otherwise reach the argv as a flag. A name the file leaves empty is
+// refused only when it is what the run addresses (no --pod, --container or
+// --all); a section that is absent is the caller's to report.
+func fileNames(platform string, e *spec.Env, nsFromFile, addressed bool) error {
+	if e == nil {
+		return nil
+	}
+	check := func(field, v string, required bool) error {
+		if v == "" && !required {
+			return nil
+		}
+		return checkInstanceName(field, v)
+	}
+	switch platform {
+	case validate.PlatformKubernetes:
+		if k := e.Kubernetes; k != nil {
+			if err := check("kubernetes.name", k.Name, addressed); err != nil {
+				return err
+			}
+			if nsFromFile {
+				return check("kubernetes.namespace", k.Namespace, false)
+			}
+		}
+	case validate.PlatformDocker:
+		if d := e.Docker; d != nil {
+			return check("docker.name", d.Name, addressed)
+		}
+	case validate.PlatformPodman:
+		if p := e.Podman; p != nil {
+			return check("podman.name", p.Name, addressed)
+		}
+	}
+	return nil
+}
+
 // loadInstanceEnv reads env.yaml the same way loadEnvFile does, except when the
 // operator has named explicit targets (--pod/--container, or --all) and an
 // explicit --platform: the verb then needs nothing from the file at all (the
 // exception platformResolutionDetail spells out), so a missing file is not an
-// error and it proceeds against a zero Env (built-in command/port/user
+// error and it proceeds against a zero Env (built-in cli/port/user
 // defaults). A file that does exist but fails to parse is still reported --
 // its presence means the operator expects it to be read.
 func loadInstanceEnv(envPath string, skipIfMissing bool) (*spec.Env, error) {
@@ -150,42 +194,35 @@ func loadInstanceEnv(envPath string, skipIfMissing bool) (*spec.Env, error) {
 		}
 		return nil, fmt.Errorf("reading %s: %w", envPath, err)
 	}
-	return spec.ParseEnv(data)
+	return spec.LoadEnv(data, os.UserHomeDir)
 }
 
-// instanceCommand resolves the CLI binary to reach instances through: the
-// --command override if given, else the platform's section command: in env.yaml
-// when the section is present, else the platform's own default -- the same
-// defaults applyKubeDefaults/applyDockerDefaults/applyPodmanDefaults fill in at
-// parse time, needed again here because a run can happen with no section at all
-// (explicit targets, or --all).
-func instanceCommand(platform, override string, e *spec.Env) string {
+// instanceCommand resolves the command line to reach instances through: the
+// --command override if given (its entries named by the flag), else the one the
+// platform's section builds from its client keys (the section's CommandLine)
+// when the section is present, else the platform's own default -- needed here
+// because a run can happen with no section at all (explicit targets, or --all).
+func instanceCommand(platform, override string, e *spec.Env) spec.Command {
 	if override != "" {
-		return override
+		return spec.OverrideCommand(commandFlagName, override)
+	}
+	if e == nil {
+		e = &spec.Env{}
 	}
 	switch platform {
 	case validate.PlatformKubernetes:
-		if e != nil && e.Kubernetes != nil && e.Kubernetes.Command != "" {
-			return e.Kubernetes.Command
-		}
-		return spec.DefaultKubeCommand
+		return e.Kubernetes.CommandLine()
 	case validate.PlatformDocker:
-		if e != nil && e.Docker != nil && e.Docker.Command != "" {
-			return e.Docker.Command
-		}
-		return spec.DefaultDockerCommand
+		return e.Docker.CommandLine()
 	case validate.PlatformPodman:
-		if e != nil && e.Podman != nil && e.Podman.Command != "" {
-			return e.Podman.Command
-		}
-		return spec.DefaultPodmanCommand
+		return e.Podman.CommandLine()
 	default:
-		return ""
+		return spec.Command{}
 	}
 }
 
 // instanceNamespace resolves the kubernetes namespace to query: the --namespace
-// override if given, else the kubernetes section's deployment.namespace when
+// override if given, else the kubernetes section's namespace when
 // present, else "" (the CLI's current-context default). No effect on
 // docker/podman.
 func instanceNamespace(platform, override string, e *spec.Env) string {
@@ -193,7 +230,7 @@ func instanceNamespace(platform, override string, e *spec.Env) string {
 		return override
 	}
 	if platform == validate.PlatformKubernetes && e != nil && e.Kubernetes != nil {
-		return e.Kubernetes.Deployment.Namespace
+		return e.Kubernetes.Namespace
 	}
 	return ""
 }
@@ -219,7 +256,7 @@ func kubeDiscovery(s instanceSession, pods []string, all bool) (selector, match,
 		if s.env == nil || s.env.Kubernetes == nil {
 			return "", "", "", exitcode.Usagef("no kubernetes: section in env.yaml to discover pods from; %s", namingHint(s))
 		}
-		name := s.env.Kubernetes.Deployment.Name
+		name := s.env.Kubernetes.Name
 		return "app=" + name, "", name, nil
 	}
 }

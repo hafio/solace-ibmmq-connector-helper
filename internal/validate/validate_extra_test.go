@@ -8,6 +8,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
 
@@ -114,125 +115,89 @@ func TestStoreSelectionMustBeDefined(t *testing.T) {
 	}
 }
 
+// TestCheckKubeRequiredAndReplicas pins the two halves of a kubernetes section
+// with neither name nor namespace and three replicas: the name and namespace
+// are the module's required keys (Shared), and one replica under standalone is
+// the tool's own rule, after it. Under an active mode the replicas pass.
 func TestCheckKubeRequiredAndReplicas(t *testing.T) {
-	k := &spec.Kubernetes{Deployment: spec.Deployment{Replicas: 3}}
+	three := 3
+	k := &spec.Kubernetes{Replicas: &three}
 	errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
-	for _, sub := range []string{"deployment.name is required", "deployment.namespace is required", "replicas: 1"} {
+	for _, sub := range []string{"env.yaml: kubernetes.name: is empty: state it", "env.yaml: kubernetes.namespace: is empty: state it"} {
 		if !hasErr(errs, sub) {
 			t.Errorf("want %q, got %v", sub, errs)
 		}
 	}
-}
-
-// TestCheckKubeServicePort pins checkPortRange applied to kubernetes.service.port
-// (a spec.Port, same host/container shape docker/podman ports already use):
-// each side is range-checked independently, and a "scalar" port (host ==
-// container, the common case) validates the same as a distinct host:container
-// pair -- the shape itself is enforced at parse in spec.Port.UnmarshalYAML,
-// not here.
-func TestCheckKubeServicePort(t *testing.T) {
-	run := func(p spec.Port) []Issue {
-		k := &spec.Kubernetes{Deployment: baseKubeDeploy(), Command: spec.DefaultKubeCommand, Service: spec.Service{Port: p}}
-		errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
-		return errs
-	}
-	// Scalar form (host == container): valid.
-	if e := run(spec.Port{Host: 8090, Container: 8090}); hasErr(e, "kubernetes.service.port") {
-		t.Errorf("valid scalar service.port should pass, got %v", e)
-	}
-	// host:container form with distinct values: valid.
-	if e := run(spec.Port{Host: 8080, Container: 9090}); hasErr(e, "kubernetes.service.port") {
-		t.Errorf("valid host:container service.port should pass, got %v", e)
-	}
-	// Host side out of range, container side left valid.
-	if e := run(spec.Port{Host: 0, Container: 8090}); !hasErr(e, "kubernetes.service.port host port 0 must be 1-65535") {
-		t.Errorf("want host-port range error, got %v", e)
-	}
-	if e := run(spec.Port{Host: 70000, Container: 8090}); !hasErr(e, "kubernetes.service.port host port 70000 must be 1-65535") {
-		t.Errorf("want host-port range error, got %v", e)
-	}
-	// Container side out of range, host side left valid.
-	if e := run(spec.Port{Host: 8090, Container: 0}); !hasErr(e, "kubernetes.service.port container port 0 must be 1-65535") {
-		t.Errorf("want container-port range error, got %v", e)
-	}
-	if e := run(spec.Port{Host: 8090, Container: 70000}); !hasErr(e, "kubernetes.service.port container port 70000 must be 1-65535") {
-		t.Errorf("want container-port range error, got %v", e)
-	}
-}
-
-// TestCheckKubeCredentialCreateRemovedKeys covers CredCreate.RemovedKeys(): the
-// values-file/env-var-list mechanism is gone (the Secret's keys are now derived
-// from the config's own credential fields), so a config still setting
-// source/variables/values-file must fail loudly instead of silently losing its
-// credentials.
-func TestCheckKubeCredentialCreateRemovedKeys(t *testing.T) {
-	base := spec.Deployment{Name: "c", Namespace: "ns", Replicas: 1}
-	run := func(c *spec.CredCreate) []Issue {
-		k := &spec.Kubernetes{Deployment: base, Secrets: spec.Secrets{Credentials: &spec.CredentialsSecret{Create: c}}}
-		errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
-		return errs
-	}
-	if e := run(&spec.CredCreate{Name: "s", Source: "env", Variables: []string{"P"}, ValuesFile: "vals.yaml"}); !hasErr(e, "no longer takes source/variables/values-file") || !hasErr(e, "Remove source, variables, values-file") {
-		t.Errorf("want removed-keys error naming all three, got %v", e)
-	}
-	if e := run(&spec.CredCreate{Name: "s", Source: "file"}); !hasErr(e, "no longer takes source") || !hasErr(e, "Remove source") {
-		t.Errorf("want removed-keys error naming source alone, got %v", e)
-	}
-	// The new shape -- just a name -- takes no removed keys.
-	if e := run(&spec.CredCreate{Name: "s"}); hasErr(e, "no longer takes") {
-		t.Errorf("a bare create.name should not trip the removed-keys check, got %v", e)
-	}
-}
-
-// TestRetiredStoresBlockTiers pins the migration of kubernetes.secrets.stores.
-// create: in any spelling -- and an empty or create: false block -- means what
-// the tool now does unasked, so generate and deploy ignore it and validate alone
-// asks for it to go. existing: NAME moved its meaning onto the stores, so every
-// kubernetes path but a teardown refuses it, naming each selected store's
-// replacement; remove only warns, since the teardown set needs no store.
-func TestRetiredStoresBlockTiers(t *testing.T) {
-	kube := func(st *spec.StoresSecret) *spec.Kubernetes {
-		return &spec.Kubernetes{Deployment: spec.Deployment{Name: "c", Namespace: "ns", Replicas: 1}, Secrets: spec.Secrets{Stores: st}}
-	}
-	run := func(st *spec.StoresSecret, lint, teardown bool) ([]Issue, []Issue) {
-		return Run(Context{Workflows: tlsSelectingWF(), Defaults: defsWithStores(), Image: imageOK(), Kube: kube(st), CheckKubernetes: true, Lint: lint, Teardown: teardown})
-	}
-	const gentle = "kubernetes.secrets.stores is no longer read: c-stores is rendered whenever a connection selects a store the tool holds"
-	for _, st := range []*spec.StoresSecret{{Create: &spec.StoreCreate{}}, {Create: &spec.StoreCreate{Name: "old"}}, {}} {
-		if errs, _ := run(st, false, false); hasErr(errs, "no longer read") {
-			t.Errorf("%+v: generate and deploy must ignore the gentle tier, got %v", st, errs)
-		}
-		if errs, _ := run(st, true, false); !hasErr(errs, gentle) {
-			t.Errorf("%+v: validate must ask for the block to go, got %v", st, errs)
-		}
-	}
-
-	hard := &spec.StoresSecret{Existing: "my-tls"}
-	errs, _ := run(hard, false, false)
-	for _, want := range []string{
-		"kubernetes.secrets.stores.existing is no longer read: a Secret you manage is named on each store it holds, with existing: {secret: {name: my-tls}}",
-		"tls.stores.ts: add secret: {name: my-tls} under existing:",
-		"Then remove kubernetes.secrets.stores.",
-	} {
-		if !hasErr(errs, want) {
-			t.Errorf("hard tier: want %q, got %v", want, errs)
-		}
-	}
-	if hasErr(errs, gentle) {
-		t.Errorf("existing: NAME is the hard tier only, got %v", errs)
-	}
-	errs, warns := run(hard, false, true)
-	if hasErr(errs, "no longer read") || !hasErr(warns, "kubernetes.secrets.stores.existing is no longer read") {
-		t.Errorf("a teardown warns and proceeds: errs %v, warns %v", errs, warns)
-	}
-
-	// A created store was not built while existing: NAME was set: the message
-	// offers both ways on.
-	d := defsWithStores()
-	d.TLS.Stores["ts"] = &spec.Store{PasswordEnv: "TRUSTSTORE_PASSWORD", Create: certsOf("./ca.pem")}
-	errs, _ = Run(Context{Workflows: tlsSelectingWF(), Defaults: d, Image: imageOK(), Kube: kube(hard), CheckKubernetes: true})
-	if want := "tls.stores.ts has create:, which was not built on kubernetes while existing: my-tls was set: add existing: {secret: {name: my-tls}} beside it"; !hasErr(errs, want) {
+	if want := "env.yaml: leaderElection.mode standalone requires kubernetes.replicas: 1 (got 3)"; !hasErr(errs, want) {
 		t.Errorf("want %q, got %v", want, errs)
+	}
+	for _, e := range errs {
+		if strings.Contains(e.Msg, "requires kubernetes.replicas") == e.Shared {
+			t.Errorf("only the module's problems are Shared: %+v", e)
+		}
+	}
+	// One replica, or an active mode, passes.
+	one := 1
+	k1 := kubeOK()
+	k1.Replicas = &one
+	if errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k1, CheckKubernetes: true}); len(errs) != 0 {
+		t.Errorf("standalone with one replica should pass, got %v", errs)
+	}
+	d := defsWithStores()
+	d.Connections = map[string]spec.Side{"mgmt": mgmtSide()}
+	d.LeaderElection = spec.LeaderElection{Present: true, Mode: spec.LeaderActiveStby, Queue: "mgmt-q", ConnRef: "mgmt"}
+	k3 := kubeOK()
+	k3.Replicas = &three
+	if errs, _ := Run(Context{Workflows: leWorkflows(), Defaults: d, Image: imageOK(), Kube: k3, CheckKubernetes: true}); len(errs) != 0 {
+		t.Errorf("active_standby with three replicas should pass, got %v", errs)
+	}
+}
+
+// TestCheckKubeServicePort pins kubernetes.service, the module's block: a
+// Service is written only for the ports it lists, each port 1-65535, a
+// targetPort 0 (the port) or 1-65535, a protocol of TCP or UDP, a name that is
+// a DNS label and required when there are several, and no port and protocol
+// twice; the type is ClusterIP when unset. Every problem is Shared.
+func TestCheckKubeServicePort(t *testing.T) {
+	run := func(svc envblock.Service) []Issue {
+		k := kubeOK()
+		k.Service = svc
+		errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
+		return errs
+	}
+	ports := func(ps ...envblock.ServicePort) envblock.Service { return envblock.Service{Ports: ps} }
+	for _, svc := range []envblock.Service{
+		{},
+		ports(envblock.ServicePort{Port: 8090}),
+		ports(envblock.ServicePort{Name: "management", Port: 8080, TargetPort: 8090, Protocol: "TCP"}),
+		ports(envblock.ServicePort{Name: "http", Port: 80}, envblock.ServicePort{Name: "dns", Port: 80, Protocol: "UDP"}),
+		{Type: "NodePort", Ports: []envblock.ServicePort{{Port: 8090}}},
+	} {
+		if e := run(svc); len(e) != 0 {
+			t.Errorf("service %+v should pass, got %v", svc, e)
+		}
+	}
+	for _, c := range []struct {
+		name string
+		svc  envblock.Service
+		want string
+	}{
+		{"port 0", ports(envblock.ServicePort{Port: 0}), `kubernetes.service.ports[0].port "0": is outside 1 to 65535`},
+		{"port above range", ports(envblock.ServicePort{Port: 70000}), `kubernetes.service.ports[0].port "70000": is outside 1 to 65535`},
+		{"targetPort above range", ports(envblock.ServicePort{Port: 8090, TargetPort: 70000}), `kubernetes.service.ports[0].targetPort "70000": is outside 0 to 65535`},
+		{"protocol", ports(envblock.ServicePort{Port: 8090, Protocol: "SCTP"}), "kubernetes.service.ports[0].protocol: must be empty, TCP or UDP"},
+		{"unnamed among several", ports(envblock.ServicePort{Port: 80}, envblock.ServicePort{Name: "b", Port: 81}), "kubernetes.service.ports[0].name: is empty: name every port when a Service has several"},
+		{"name not a label", ports(envblock.ServicePort{Name: "Mgmt", Port: 8090}), "kubernetes.service.ports[0].name: must be a DNS label"},
+		{"port and protocol twice", ports(envblock.ServicePort{Name: "a", Port: 80}, envblock.ServicePort{Name: "b", Port: 80, Protocol: "TCP"}), "kubernetes.service.ports[1].port: repeats the port and protocol of kubernetes.service.ports[0]"},
+		{"type", envblock.Service{Type: "Headless", Ports: []envblock.ServicePort{{Port: 8090}}}, "kubernetes.service.type: "},
+	} {
+		e := run(c.svc)
+		if len(e) != 1 || !e[0].Shared || !hasErr(e, "env.yaml: "+c.want) {
+			t.Errorf("%s: want the module's one error %q, got %v", c.name, c.want, e)
+		}
+	}
+	if kubeOK().HasService() {
+		t.Error("a section listing no service port writes no Service")
 	}
 }
 
@@ -246,7 +211,7 @@ func tlsSelectingWF() []spec.Workflow {
 // TestNoStoresWiringWarning pins that selecting a store is the whole request on
 // kubernetes, as on docker and podman: no secrets.stores block, no warning.
 func TestNoStoresWiringWarning(t *testing.T) {
-	k := &spec.Kubernetes{Deployment: spec.Deployment{Name: "c", Namespace: "ns", Replicas: 1}}
+	k := kubeOK()
 	_, warns := Run(Context{Workflows: tlsSelectingWF(), Defaults: defsWithStores(), Image: imageOK(), Kube: k, CheckKubernetes: true})
 	if hasErr(warns, "secrets.stores") {
 		t.Errorf("a selected store needs no stores block: %v", warns)
@@ -270,23 +235,22 @@ func TestClusterOnlyStoreNeedsAHostSource(t *testing.T) {
 		d := defsWithStores()
 		d.TLS.Stores["ts"] = c.st
 		for _, ctx := range []Context{
-			{Workflows: tlsSelectingWF(), Defaults: d, Image: imageOK(), Docker: &spec.Docker{Command: "docker", Name: "c"}, CheckDocker: true},
-			{Workflows: tlsSelectingWF(), Defaults: d, Image: imageOK(), Podman: &spec.Podman{Command: "podman", Name: "c"}, CheckPodman: true},
+			{Workflows: tlsSelectingWF(), Defaults: d, Image: imageOK(), Docker: dockerOK(), CheckDocker: true},
+			{Workflows: tlsSelectingWF(), Defaults: d, Image: imageOK(), Podman: podmanOK(), CheckPodman: true},
 		} {
 			errs, _ := Run(ctx)
 			if got := hasErr(errs, "tls.stores.ts is held only in a kubernetes Secret (existing.secret)"); got != c.want {
 				t.Errorf("%s (docker %v): refused = %v, want %v: %v", c.name, ctx.CheckDocker, got, c.want, errs)
 			}
 		}
-		k := &spec.Kubernetes{Deployment: spec.Deployment{Name: "c", Namespace: "ns", Replicas: 1}}
-		if errs, _ := Run(Context{Workflows: tlsSelectingWF(), Defaults: d, Image: imageOK(), Kube: k, CheckKubernetes: true}); hasErr(errs, "held only in a kubernetes Secret") {
+		if errs, _ := Run(Context{Workflows: tlsSelectingWF(), Defaults: d, Image: imageOK(), Kube: kubeOK(), CheckKubernetes: true}); hasErr(errs, "held only in a kubernetes Secret") {
 			t.Errorf("%s: kubernetes reads the Secret: %v", c.name, errs)
 		}
 	}
 	// Not selected by any TLS side: nothing delivers it, nothing to refuse.
 	d := defsWithStores()
 	d.TLS.Stores["ts"] = &spec.Store{PasswordEnv: "PW", Existing: &spec.StoreExisting{Secret: secret}}
-	if errs, _ := Run(Context{Workflows: wfOK(), Defaults: d, Image: imageOK(), Docker: &spec.Docker{Command: "docker", Name: "c"}, CheckDocker: true}); hasErr(errs, "held only in a kubernetes Secret") {
+	if errs, _ := Run(Context{Workflows: wfOK(), Defaults: d, Image: imageOK(), Docker: dockerOK(), CheckDocker: true}); hasErr(errs, "held only in a kubernetes Secret") {
 		t.Errorf("an unselected store is not refused: %v", errs)
 	}
 }
@@ -370,21 +334,17 @@ func TestConnRefValidResolvesNoError(t *testing.T) {
 	}
 }
 
-func baseKubeDeploy() spec.Deployment {
-	return spec.Deployment{Name: "c", Namespace: "ns", Replicas: 1}
-}
-
-// baseKubeService is a valid kubernetes.service (matching the port docker/podman
-// fixtures use) for tests that need checkPortRange to stay quiet while
-// exercising an unrelated check.
-func baseKubeService() spec.Service {
-	return spec.Service{Port: spec.Port{Host: 8090, Container: 8090}}
+// kubeOK is a kubernetes section that passes every check: the name and the
+// namespace the module's check requires. The defaults ParseEnv fills (cli,
+// replicas, the ids, readOnlyRootFilesystem, the Service type) are filled on a
+// copy by spec.KubernetesSet, so a test need not state them.
+func kubeOK() *spec.Kubernetes {
+	return &spec.Kubernetes{Kubernetes: envblock.Kubernetes{Name: "c", Namespace: "ns"}}
 }
 
 func TestCheckSyslog(t *testing.T) {
 	run := func(sys *spec.Syslog) (errs, warns []Issue) {
-		k := &spec.Kubernetes{Deployment: baseKubeDeploy(), Command: spec.DefaultKubeCommand, Service: baseKubeService(), Secrets: credsCreated()}
-		return Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{Syslog: sys}, Image: imageOK(), Kube: k, CheckKubernetes: true})
+		return Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{Syslog: sys}, Image: imageOK(), Kube: kubeOK(), CheckKubernetes: true})
 	}
 	if e, _ := run(&spec.Syslog{Port: 514, Protocol: spec.SyslogUDP}); !hasErr(e, "logging.syslog.host is required") {
 		t.Errorf("want missing host, got %v", e)
@@ -411,7 +371,8 @@ func TestCheckSyslog(t *testing.T) {
 
 func TestCheckLibs(t *testing.T) {
 	run := func(lb *spec.Libs) (errs, warns []Issue) {
-		k := &spec.Kubernetes{Deployment: baseKubeDeploy(), Command: spec.DefaultKubeCommand, Service: baseKubeService(), Secrets: credsCreated(), Libs: lb}
+		k := kubeOK()
+		k.Libs = lb
 		return Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
 	}
 	if e, _ := run(&spec.Libs{}); !hasErr(e, "exactly one of 'pvc' or 'download'") {
@@ -423,16 +384,17 @@ func TestCheckLibs(t *testing.T) {
 	if e, _ := run(&spec.Libs{PVC: &spec.LibsPVC{}}); !hasErr(e, "exactly one of 'create' or 'existing'") {
 		t.Errorf("want pvc-neither error, got %v", e)
 	}
-	if e, _ := run(&spec.Libs{PVC: &spec.LibsPVC{Create: &spec.PVCCreate{Name: "p", NFS: spec.NFS{Server: "s", Path: "/x"}}, Existing: "x"}}); !hasErr(e, "exactly one of 'create' or 'existing'") {
+	if e, _ := run(&spec.Libs{PVC: &spec.LibsPVC{Create: &spec.PVCCreate{NFS: spec.NFS{Server: "s", Path: "/x"}}, Existing: "x"}}); !hasErr(e, "exactly one of 'create' or 'existing'") {
 		t.Errorf("want pvc-both error, got %v", e)
 	}
-	if e, _ := run(&spec.Libs{PVC: &spec.LibsPVC{Create: &spec.PVCCreate{Name: "p"}}}); !hasErr(e, "requires nfs.server and nfs.path") {
+	if e, _ := run(&spec.Libs{PVC: &spec.LibsPVC{Create: &spec.PVCCreate{}}}); !hasErr(e, "requires nfs.server and nfs.path") {
 		t.Errorf("want missing nfs error, got %v", e)
 	}
-	// The claim is named after deployment.name, so the retired create.name is
-	// ignored outside validate -- even one that would not be a valid label.
-	if e, _ := run(&spec.Libs{PVC: &spec.LibsPVC{Create: &spec.PVCCreate{Name: "Bad_Name", NFS: spec.NFS{Server: "s", Path: "/x"}}}}); hasErr(e, "DNS-1123") || hasErr(e, "no longer accepted") {
-		t.Errorf("a retired claim name must be ignored outside validate, got %v", e)
+	if e, _ := run(&spec.Libs{PVC: &spec.LibsPVC{Existing: "Bad_Name"}}); !hasErr(e, `libs.pvc.existing "Bad_Name" is not a valid DNS-1123 label`) {
+		t.Errorf("want DNS-1123 pvc.existing error, got %v", e)
+	}
+	if e, _ := run(&spec.Libs{PVC: &spec.LibsPVC{Create: &spec.PVCCreate{NFS: spec.NFS{Server: "s", Path: "/x"}}}}); len(e) != 0 {
+		t.Errorf("valid pvc.create should have no errors, got %v", e)
 	}
 	if e, _ := run(&spec.Libs{Download: &spec.LibsDownload{}}); !hasErr(e, "non-empty 'urls' list") {
 		t.Errorf("want empty urls error, got %v", e)
@@ -457,8 +419,14 @@ func TestCheckLibs(t *testing.T) {
 	}
 }
 
+// dockerOK is a docker section that passes every check. The defaults ParseEnv
+// fills (cli, runAs, imagePullPolicy, readOnlyRoot) are filled on a copy by
+// spec.DockerSet.
 func dockerOK() *spec.Docker {
-	return &spec.Docker{Command: "docker", Name: "c", ProjectName: "proj", Restart: "unless-stopped", Ports: []spec.Port{{Host: 8090, Container: 8090}}}
+	return &spec.Docker{
+		Docker:  envblock.Docker{Name: "c", ProjectName: "proj", Restart: "unless-stopped"},
+		Network: envblock.Network{Ports: []string{"8090:8090"}},
+	}
 }
 
 func TestCheckDocker(t *testing.T) {
@@ -466,24 +434,18 @@ func TestCheckDocker(t *testing.T) {
 	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: dockerOK(), CheckDocker: true}); len(e) != 0 {
 		t.Fatalf("valid docker should pass, got %v", e)
 	}
-	// Empty command + bad port (the image is a top-level key now).
-	d := &spec.Docker{Command: "", Ports: []spec.Port{{Host: 0, Container: 0}}}
+	// A cli that is not docker and a bad port: the module's problems, each.
+	d := dockerOK()
+	d.CLI = "docker; rm -rf /"
+	d.Network.Ports = []string{"0:0"}
 	e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d, CheckDocker: true})
-	for _, sub := range []string{"docker.command is empty", "docker.ports host port 0 must be 1-65535"} {
+	for _, sub := range []string{"env.yaml: docker.cli: must be empty or docker", `env.yaml: docker.network.ports[0] "0": is outside 1 to 65535`} {
 		if !hasErr(e, sub) {
 			t.Errorf("want %q, got %v", sub, e)
 		}
 	}
-	// A command with a shell metacharacter is rejected as unsafe.
-	d2 := &spec.Docker{Command: "docker; rm -rf /", Name: "c", Ports: []spec.Port{{Host: 8090, Container: 8090}}}
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d2, CheckDocker: true}); !hasErr(e, "which is not allowed in a command token") {
-		t.Errorf("want unsafe-command error, got %v", e)
-	}
-	// stores is a removed key: any present block is rejected by name.
-	d3 := dockerOK()
-	d3.Stores = &spec.StoresMount{}
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d3, CheckDocker: true}); !hasErr(e, "docker.stores is no longer configured") {
-		t.Errorf("want stores-removed error, got %v", e)
+	if len(e) != 2 {
+		t.Errorf("want exactly the two problems, got %v", e)
 	}
 	// libs set but no dir.
 	d4 := dockerOK()
@@ -492,23 +454,24 @@ func TestCheckDocker(t *testing.T) {
 		t.Errorf("want libs-dir error, got %v", e)
 	}
 	// Gate off: the docker section is not checked when CheckDocker is false. The
-	// probe has to name an error an unchecked empty section WOULD produce -- the
-	// old "docker.image is required" no longer exists, so asserting its absence
-	// would pass whether the gate worked or not.
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Docker: &spec.Docker{}}); hasErr(e, "docker.command is empty") {
+	// probe has to name an error a checked section WOULD produce -- an empty one
+	// passes once its defaults are filled, so asserting its silence would pass
+	// whether the gate worked or not.
+	off := dockerOK()
+	off.CLI = "podman"
+	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Docker: off}); hasErr(e, "docker.") {
 		t.Errorf("docker checks must be gated by CheckDocker, got %v", e)
+	}
+	// An empty section is complete once ParseEnv's defaults are in.
+	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: &spec.Docker{}, CheckDocker: true}); len(e) != 0 {
+		t.Errorf("an empty docker section takes every default, got %v", e)
 	}
 }
 
-// TestCheckDockerProjectName covers the compose project name. It is held to the
-// same DNS-1123 rule as docker.name, which is deliberately stricter than docker
-// compose's own grammar: compose would accept an underscore and a trailing
-// hyphen, so those two are rejected here on purpose rather than by accident.
-//
-// The check is unconditional, unlike restart's -- ParseEnv always defaults
-// project-name, so an empty value means the section reached the validator
-// without going through it, and emitting a compose file with no project at all
-// is not a state to pass silently.
+// TestCheckDockerProjectName covers the compose project name, the module's
+// key: compose's own grammar, lower-case letters, digits, '_' and '-',
+// starting with a letter or digit -- so an underscore and a trailing hyphen
+// pass. An empty value takes the default ParseEnv fills.
 func TestCheckDockerProjectName(t *testing.T) {
 	for _, c := range []struct {
 		name    string
@@ -518,133 +481,58 @@ func TestCheckDockerProjectName(t *testing.T) {
 		{"lowercase and hyphens", "solace-ibmmq-connectors", false},
 		{"digits", "stack1", false},
 		{"single char", "a", false},
+		{"underscore", "solmq_prod", false},
+		{"trailing hyphen", "solmq-", false},
+		{"empty -- takes the default", "", false},
 		{"uppercase", "Solace-Connectors", true},
-		{"underscore -- compose allows it, DNS-1123 does not", "solmq_prod", true},
-		{"trailing hyphen -- compose allows it, DNS-1123 does not", "solmq-", true},
 		{"leading hyphen", "-solmq", true},
+		{"leading underscore", "_solmq", true},
 		{"embedded space", "solmq prod", true},
-		{"empty -- means defaults never ran", "", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			d := dockerOK()
 			d.ProjectName = c.project
 			e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d, CheckDocker: true})
-			// The message must carry the offending value, so an operator sees what
-			// was rejected rather than only which key.
-			got := hasErr(e, "docker.project-name") && hasErr(e, strconv.Quote(c.project))
+			got := hasErr(e, "env.yaml: docker.projectName: is not a compose project name")
 			if got != c.wantErr {
-				t.Errorf("project-name %q: error = %v, want %v (errors: %v)", c.project, got, c.wantErr, e)
+				t.Errorf("projectName %q: error = %v, want %v (errors: %v)", c.project, got, c.wantErr, e)
+			}
+			if c.wantErr && (len(e) != 1 || !e[0].Shared || (c.project != "" && hasErr(e, strconv.Quote(c.project)))) {
+				t.Errorf("projectName %q: want the module's one error, the value not shown, got %v", c.project, e)
 			}
 		})
 	}
 }
 
-// TestCheckPodmanHasNoProjectName pins that project-name is docker-only. It
-// names a compose project, and podman has no equivalent grouping, so the shared
-// containerTarget must not grow one and a podman section must not be held to it.
+// TestCheckPodmanHasNoProjectName pins that projectName is docker-only. It
+// names a compose project, and podman has no equivalent grouping, so a podman
+// section is not held to it.
 func TestCheckPodmanHasNoProjectName(t *testing.T) {
 	e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: podmanOK(), CheckPodman: true})
-	if hasErr(e, "project-name") {
+	if hasErr(e, "projectName") {
 		t.Errorf("podman must not be checked for a project name, got %v", e)
 	}
 }
 
-// TestCheckDockerPodmanSecretsRemoved covers the docker/podman `.secrets`
-// removal: credentials now come from the connection fields themselves and are
-// delivered as platform secrets, so a config still setting `.secrets` (old
-// env-var-list shape) must fail loudly instead of silently dropping it.
-func TestCheckDockerPodmanSecretsRemoved(t *testing.T) {
-	d := dockerOK()
-	d.Secrets = &spec.Secrets{Credentials: &spec.CredentialsSecret{Create: &spec.CredCreate{Name: "s"}}}
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d, CheckDocker: true}); !hasErr(e, "docker.secrets is no longer configured") {
-		t.Errorf("want docker secrets-removed error, got %v", e)
-	}
-	p := podmanOK()
-	p.Secrets = &spec.Secrets{Stores: &spec.StoresSecret{Existing: "x"}}
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: p, CheckPodman: true}); !hasErr(e, "podman.secrets is no longer configured") {
-		t.Errorf("want podman secrets-removed error, got %v", e)
-	}
-	// Nil secrets -- the new default shape -- trips no such error.
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: dockerOK(), CheckDocker: true}); hasErr(e, "secrets is no longer configured") {
-		t.Errorf("nil docker.secrets should not be rejected, got %v", e)
-	}
-}
-
-func TestCheckPodmanModeAndScope(t *testing.T) {
+// TestCheckPodman pins the podman section: a valid one passes, its network
+// mode takes the quadlet words (bridge is one, docker's nat is not), and the
+// section is not checked when CheckPodman is false.
+func TestCheckPodman(t *testing.T) {
 	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: podmanOK(), CheckPodman: true}); len(e) != 0 {
 		t.Fatalf("valid podman should pass, got %v", e)
 	}
-	// mode: is removed. Both of its former values are rejected, "quadlet"
-	// included -- that is now the only artifact, so the key decides nothing and a
-	// section still carrying it should be told rather than quietly humoured.
-	for _, mode := range []string{"run", "quadlet", "swarm"} {
+	for mode, ok := range map[string]bool{"bridge": true, "pasta": true, "host": true, "nat": false} {
 		p := podmanOK()
-		p.Mode = mode
-		if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: p, CheckPodman: true}); !hasErr(e, "podman.mode is no longer configured") {
-			t.Errorf("mode %q should be rejected, got %v", mode, e)
+		p.Network.Mode = mode
+		e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: p, CheckPodman: true})
+		if got := hasErr(e, "env.yaml: podman.network.mode: is not a quadlet network word"); got == ok {
+			t.Errorf("network mode %q: refused = %v, want %v (%v)", mode, got, !ok, e)
 		}
 	}
-	// The quadlet: block is removed entirely -- both keys. scope only ever worked
-	// when it agreed with the invoking uid, which is now the sole input, and dir
-	// could only move the unit somewhere systemd does not scan. A present block
-	// of any shape is rejected.
-	pq := podmanOK()
-	pq.Quadlet = &spec.Quadlet{}
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: pq, CheckPodman: true}); !hasErr(e, "podman.quadlet is no longer configured") {
-		t.Errorf("a present quadlet: block should be rejected, got %v", e)
-	}
-	// Omitting it -- the only remaining shape -- trips no such error.
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: podmanOK(), CheckPodman: true}); hasErr(e, "quadlet") {
-		t.Errorf("an omitted quadlet: should be clean, got %v", e)
-	}
-}
-
-// TestPodmanBaseDirIgnoredButNotedByValidate pins what is left of
-// podman.base-dir: deploy writes nothing there any more, so the key is never an
-// error -- set, unset, or holding what the old host-path gate refused -- and
-// only validate (Lint) notes it, once, naming the value and the files earlier
-// deploys left there, the first of which holds the status password.
-func TestPodmanBaseDirIgnoredButNotedByValidate(t *testing.T) {
-	for _, c := range []struct {
-		name, baseDir string
-		lint, noted   bool
-	}{
-		{"unset", "", true, false},
-		{"set, under validate", "/opt/solmq", true, true},
-		{"set, under generate or deploy", "/opt/solmq", false, false},
-		{"unsafe value, under validate", "/opt/my dir", true, true},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			p := podmanOK()
-			p.BaseDir = c.baseDir
-			errs, warns := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: p, CheckPodman: true, Lint: c.lint})
-			if hasErr(errs, "base-dir") {
-				t.Errorf("base-dir must never be an error, got %v", errs)
-			}
-			var notes []string
-			for _, w := range warns {
-				if strings.Contains(w.Msg, "podman.base-dir") {
-					notes = append(notes, w.Msg)
-				}
-			}
-			if !c.noted {
-				if len(notes) != 0 {
-					t.Errorf("want no base-dir note, got %q", notes)
-				}
-				return
-			}
-			if len(notes) != 1 {
-				t.Fatalf("want exactly one base-dir note, got %q", notes)
-			}
-			for _, want := range []string{
-				"podman.base-dir " + strconv.Quote(c.baseDir) + " is no longer used: deploy loads application.yml, the status script, the logback config and the tls stores into podman's secret store and writes nothing there.",
-				"delete what earlier deploys left in it: c-application.yml, c-status and c-logback-spring.xml (the first holds the solmq-status password)",
-			} {
-				if !strings.Contains(notes[0], want) {
-					t.Errorf("note %q\nmissing %q", notes[0], want)
-				}
-			}
-		})
+	off := podmanOK()
+	off.Name = "Bad_Name"
+	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Podman: off}); hasErr(e, "podman.") {
+		t.Errorf("podman checks must be gated by CheckPodman, got %v", e)
 	}
 }
 
@@ -679,52 +567,22 @@ func TestSafeHostPathAllowsWindowsShortNames(t *testing.T) {
 	}
 }
 
-// TestCheckLibsMountPathRemoved pins the last of the fixed-path keys. dir stays --
-// the host side is genuinely the operator's choice -- but mount-path is rejected
-// for both sections, because the image launches with /app/external/libs literally
-// on its classpath and a custom value silently put the jars out of its reach.
-func TestCheckLibsMountPathRemoved(t *testing.T) {
-	d := dockerOK()
-	d.Libs = &spec.LibsMount{Dir: "./libs", MountPath: "/custom/libs"}
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d, CheckDocker: true}); !hasErr(e, "docker.libs.mount-path is no longer configured") {
-		t.Errorf("want libs mount-path removed error, got %v", e)
-	}
-	p := podmanOK()
-	p.Libs = &spec.LibsMount{Dir: "./libs", MountPath: spec.DefaultLibsMountPath}
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: p, CheckPodman: true}); !hasErr(e, "podman.libs.mount-path is no longer configured") {
-		t.Errorf("even the fixed value should be rejected once the key is gone, got %v", e)
-	}
-	// dir alone is the supported shape and trips no such error.
-	d2 := dockerOK()
-	d2.Libs = &spec.LibsMount{Dir: "./libs"}
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d2, CheckDocker: true}); hasErr(e, "mount-path") {
-		t.Errorf("libs with dir alone should pass, got %v", e)
-	}
-}
-
-// TestCheckPodmanStoresRemoved is the podman half of the removed stores: block;
-// the docker half rides along in TestCheckDockerRules.
-func TestCheckPodmanStoresRemoved(t *testing.T) {
-	p := podmanOK()
-	p.Stores = &spec.StoresMount{}
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: p, CheckPodman: true}); !hasErr(e, "podman.stores is no longer configured: the files of the tls.stores a connection selects are loaded into podman's secret store and mounted under "+spec.DefaultStoresMountPath) {
-		t.Errorf("want stores-removed error naming podman's secret store, got %v", e)
-	}
-	// Nil stores -- the only shape left -- trips no such error.
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: podmanOK(), CheckPodman: true}); hasErr(e, "stores is no longer configured") {
-		t.Errorf("nil podman.stores should not be rejected, got %v", e)
-	}
-}
-
+// TestCheckCommandMultiToken pins the command line built from the client keys
+// (docker.cli, then --context with docker.context): fine when every token is
+// safe, while an unsafe token the module's check lets through is flagged by
+// the guard.
 func TestCheckCommandMultiToken(t *testing.T) {
-	// A multi-token command (extra kubeconfig/context args) is fine when every
-	// token is safe; an unsafe token anywhere is flagged.
-	d := &spec.Docker{Command: "docker --context prod", Name: "c", Ports: []spec.Port{{Host: 8090, Container: 8090}}}
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d, CheckDocker: true}); hasErr(e, "docker.command[") {
+	d := dockerOK()
+	d.Context = "prod"
+	if got := d.CommandLine().String(); got != "docker --context prod" {
+		t.Errorf("CommandLine() = %q, want docker --context prod", got)
+	}
+	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d, CheckDocker: true}); hasErr(e, "docker.cli =") || hasErr(e, "docker.context =") {
 		t.Errorf("safe multi-token command should pass, got %v", e)
 	}
-	d2 := &spec.Docker{Command: "docker --host $(evil)", Name: "c", Ports: []spec.Port{{Host: 8090, Container: 8090}}}
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d2, CheckDocker: true}); !hasErr(e, "docker.command[2] = \"$(evil)\" contains \"$\", which is not allowed in a command token") {
+	d2 := dockerOK()
+	d2.Context = "$(evil)"
+	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d2, CheckDocker: true}); !hasErr(e, "docker.context = \"$(evil)\" contains \"$\", which is not allowed in a command token") {
 		t.Errorf("want unsafe-token error, got %v", e)
 	}
 }
@@ -798,25 +656,28 @@ func TestConnectionDefinitionValidation(t *testing.T) {
 	}
 }
 
+// podmanOK is a podman section that passes every check, its defaults filled on
+// a copy by spec.PodmanSet.
 func podmanOK() *spec.Podman {
-	return &spec.Podman{Command: "podman", Name: "c", Ports: []spec.Port{{Host: 8090, Container: 8090}}}
+	return &spec.Podman{Podman: envblock.Podman{Name: "c"}, Network: envblock.Network{Ports: []string{"8090:8090"}}}
 }
 
 func TestCheckContainerNameRejected(t *testing.T) {
 	// docker.name/podman.name flow into filesystem paths and a systemctl unit
-	// token, so they must be valid DNS-1123 labels; traversal and uppercase/
-	// underscore names are rejected. (Defaults fill a valid name before validate,
-	// so only a user-supplied bad name reaches here.)
+	// token, so the module's check holds them to a DNS label; traversal and
+	// uppercase/underscore names are rejected, the value not shown. (Defaults
+	// fill a valid name before validate, so only a user-supplied bad name
+	// reaches here.)
 	for _, bad := range []string{"../evil", "Bad_Name"} {
 		d := dockerOK()
 		d.Name = bad
-		if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d, CheckDocker: true}); !hasErr(e, "docker.name") {
-			t.Errorf("docker.name %q should be rejected, got %v", bad, e)
+		if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d, CheckDocker: true}); len(e) != 1 || !e[0].Shared || !hasErr(e, "env.yaml: docker.name: must be a DNS label") || hasErr(e, bad) {
+			t.Errorf("docker.name %q should be the module's one error, got %v", bad, e)
 		}
 		p := podmanOK()
 		p.Name = bad
-		if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: p, CheckPodman: true}); !hasErr(e, "podman.name") {
-			t.Errorf("podman.name %q should be rejected, got %v", bad, e)
+		if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: p, CheckPodman: true}); len(e) != 1 || !e[0].Shared || !hasErr(e, "env.yaml: podman.name: must be a DNS label") || hasErr(e, bad) {
+			t.Errorf("podman.name %q should be the module's one error, got %v", bad, e)
 		}
 	}
 	// The default name is a valid DNS-1123 label and passes.
@@ -871,8 +732,7 @@ func TestContainerStorePathsGatedPerPlatform(t *testing.T) {
 	}
 	// Kubernetes stays exempt: it embeds the store content in a Secret rather
 	// than naming a host path, so it never reaches this gate.
-	k := &spec.Kubernetes{Deployment: baseKubeDeploy(), Command: spec.DefaultKubeCommand}
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: defs, Image: imageOK(), Kube: k, CheckKubernetes: true}); hasErr(e, "unsafe character") {
+	if e, _ := Run(Context{Workflows: wfOK(), Defaults: defs, Image: imageOK(), Kube: kubeOK(), CheckKubernetes: true}); hasErr(e, "unsafe character") {
 		t.Errorf("kubernetes should not gate the host store path, got %v", e)
 	}
 }
@@ -967,7 +827,7 @@ func TestSelectsStores(t *testing.T) {
 		want bool
 	}{"conn-ref leader session selecting", wfOK(), ref, true})
 	for _, c := range cases {
-		if got := len(selectedStoreNames(resolveWorkflows(c.wfs, c.d), c.d)) > 0; got != c.want {
+		if got := len(selectedStoreNames(resolvedOf(c.wfs, c.d), c.d)) > 0; got != c.want {
 			t.Errorf("%s: selectedStoreNames selects=%v want %v", c.name, got, c.want)
 		}
 	}
@@ -1013,12 +873,13 @@ func TestBinderIdentityUsesTheCredentialPair(t *testing.T) {
 //
 // restart is still concatenated unquoted into the quadlet unit and the compose
 // YAML, so an embedded newline is rejected at the gate -- by each engine's
-// restart vocabulary (TestRestartIsEachEnginesOwnWord), which admits no
-// character beyond its words. A realistic value (on-failure:N) must still pass.
+// restart vocabulary in the module's check (TestRestartIsEachEnginesOwnWord),
+// which admits no character beyond its words. A realistic value (on-failure:N)
+// must still pass.
 func TestCheckContainerRestartUnsafe(t *testing.T) {
 	dR := dockerOK()
 	dR.Restart = "unless-stopped\nprivileged: true"
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: dR, CheckDocker: true}); !hasErr(e, "docker.restart") {
+	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: dR, CheckDocker: true}); !hasErr(e, "env.yaml: docker.restart: is not a compose restart word") {
 		t.Errorf("want docker.restart rejection, got %v", e)
 	}
 	dOK := dockerOK()
@@ -1031,8 +892,9 @@ func TestCheckContainerRestartUnsafe(t *testing.T) {
 // TestRestartIsEachEnginesOwnWord is CR-0025: docker's restart lands in the
 // compose file and podman's in the quadlet as systemd's Restart=, and neither
 // knows the other's words. The compose default unless-stopped written into a
-// quadlet is ignored by systemd, so the connector was never restarted -- it is
-// now an error naming always, systemd's equivalent, and podman defaults to it.
+// quadlet is ignored by systemd, so the connector was never restarted -- the
+// module's check refuses it, naming the quadlet words, and podman defaults to
+// always.
 func TestRestartIsEachEnginesOwnWord(t *testing.T) {
 	docker := func(v string) []Issue {
 		d := dockerOK()
@@ -1052,7 +914,7 @@ func TestRestartIsEachEnginesOwnWord(t *testing.T) {
 		}
 	}
 	for _, v := range []string{"on-abnormal", "on-failure:0", "sometimes"} {
-		if e := docker(v); !hasErr(e, `docker.restart "`+v+`" is not a compose restart policy`) {
+		if e := docker(v); len(e) != 1 || !e[0].Shared || !hasErr(e, "env.yaml: docker.restart: is not a compose restart word (the value is not shown)") {
 			t.Errorf("docker restart %q must be refused, got %v", v, e)
 		}
 	}
@@ -1061,13 +923,9 @@ func TestRestartIsEachEnginesOwnWord(t *testing.T) {
 			t.Errorf("podman restart %q is systemd's, got %v", v, e)
 		}
 	}
-	for v, want := range map[string]string{
-		"unless-stopped": `podman.restart "unless-stopped" is docker's word, which systemd does not know: it ignores the line and never restarts the connector. Write always`,
-		"on-failure:5":   `podman.restart "on-failure:5" is docker's spelling: systemd's Restart= takes no retry count. Write on-failure`,
-		"sometimes":      `podman.restart "sometimes" is not a systemd restart policy: use no, always, on-success, on-failure, on-abnormal, on-abort, on-watchdog`,
-	} {
-		if e := podman(v); !hasErr(e, want) {
-			t.Errorf("podman restart %q: want %q, got %v", v, want, e)
+	for _, v := range []string{"unless-stopped", "on-failure:5", "sometimes"} {
+		if e := podman(v); len(e) != 1 || !e[0].Shared || !hasErr(e, "env.yaml: podman.restart: is not a quadlet restart word (the value is not shown)") || !hasErr(e, "always") {
+			t.Errorf("podman restart %q must be refused, naming the quadlet words, got %v", v, e)
 		}
 	}
 }
@@ -1098,32 +956,26 @@ func TestCheckContainerHostPathsUnsafe(t *testing.T) {
 }
 
 func TestCheckKubeSecretNames(t *testing.T) {
-	// Every existing: Secret name is emitted verbatim as a secretRef, so a
-	// non-DNS-1123 one is rejected before the manifest is built. A created
-	// Secret's name is derived from deployment.name, so it has no case here:
-	// TestDerivedNamesMustFitALabel covers its length.
-	base := spec.Deployment{Name: "c", Namespace: "ns", Replicas: 1}
-	cases := []struct {
-		name string
-		sec  spec.Secrets
-		want string
-	}{
-		{"cred existing bad", spec.Secrets{Credentials: &spec.CredentialsSecret{Existing: "my secret\nfoo: bar"}}, "kubernetes.secrets.credentials.existing"},
-	}
-	for _, c := range cases {
-		k := &spec.Kubernetes{Deployment: base, Secrets: c.sec}
+	// Every existing: Secret name is emitted verbatim as a secretRef, so the
+	// module's check refuses one outside the Secret-name grammar before the
+	// manifest is built. A created Secret's name is derived from
+	// kubernetes.name, so it has no case here: TestDerivedNamesMustFitALabel
+	// covers its length.
+	for _, key := range []string{"kubernetes.secrets.credentials.existing", "kubernetes.secrets.imagePull.existing"} {
+		k := kubeOK()
+		if key == "kubernetes.secrets.credentials.existing" {
+			k.Secrets.Credentials.Existing = "my secret\nfoo: bar"
+		} else {
+			k.Secrets.ImagePull.Existing = "my secret\nfoo: bar"
+		}
 		e, _ := Run(Context{Workflows: wfOK(), Defaults: defsWithStores(), Image: imageOK(), Kube: k, CheckKubernetes: true, Env: func(string) (string, bool) { return "v", true }})
-		if !hasErr(e, c.want) {
-			t.Errorf("%s: want %q, got %v", c.name, c.want, e)
+		if len(e) != 1 || !e[0].Shared || !hasErr(e, "env.yaml: "+key+": must be at most 253 letters") {
+			t.Errorf("%s: want the module's one error, got %v", key, e)
 		}
 	}
 	// Created Secrets need no name at all, and produce no name error.
-	k := &spec.Kubernetes{Deployment: base, Secrets: spec.Secrets{
-		Credentials: &spec.CredentialsSecret{Create: &spec.CredCreate{}},
-		Stores:      &spec.StoresSecret{Create: &spec.StoreCreate{}},
-	}}
-	e, _ := Run(Context{Workflows: wfOK(), Defaults: defsWithStores(), Image: imageOK(), Kube: k, CheckKubernetes: true, Env: func(string) (string, bool) { return "v", true }})
-	if hasErr(e, "DNS-1123") || hasErr(e, "is required") {
+	e, _ := Run(Context{Workflows: wfOK(), Defaults: defsWithStores(), Image: imageOK(), Kube: kubeOK(), CheckKubernetes: true, Env: func(string) (string, bool) { return "v", true }})
+	if len(e) != 0 {
 		t.Errorf("valid secret names should pass, got %v", e)
 	}
 }
@@ -1156,64 +1008,15 @@ func TestCheckCredRejectsReservedPrefix(t *testing.T) {
 	}
 }
 
-// TestCheckKubeSecretsCreateXorExisting pins the create/existing exclusivity for
-// both Secret kinds, the same rule libs.pvc already enforces. Both set is the
-// dangerous one: deploy.Render takes the create branch, so it would emit a Secret
-// doc over the very object 'existing' names. Neither set leaves the secrets
-// mount out of the pod with nothing to say why.
-func TestCheckKubeSecretsCreateXorExisting(t *testing.T) {
-	base := spec.Deployment{Name: "c", Namespace: "ns", Replicas: 1}
-	run := func(sec spec.Secrets) []Issue {
-		k := &spec.Kubernetes{Deployment: base, Secrets: sec}
-		e, _ := Run(Context{Workflows: wfOK(), Defaults: defsWithStores(), Image: imageOK(), Kube: k, CheckKubernetes: true, Env: func(string) (string, bool) { return "v", true }})
-		return e
-	}
-	cases := []struct {
-		name string
-		sec  spec.Secrets
-		want string
-	}{
-		{"cred both", spec.Secrets{Credentials: &spec.CredentialsSecret{Create: &spec.CredCreate{Name: "a"}, Existing: "b"}},
-			"kubernetes.secrets.credentials must set exactly one of 'create' or 'existing'"},
-		{"cred neither", spec.Secrets{Credentials: &spec.CredentialsSecret{}},
-			"kubernetes.secrets.credentials must set exactly one of 'create' or 'existing'"},
-	}
-	for _, c := range cases {
-		if e := run(c.sec); !hasErr(e, c.want) {
-			t.Errorf("%s: want %q, got %v", c.name, c.want, e)
-		}
-	}
-
-	// Exactly one set, either way round, passes for both kinds.
-	ok := []struct {
-		name string
-		sec  spec.Secrets
-	}{
-		{"create only", spec.Secrets{
-			Credentials: &spec.CredentialsSecret{Create: &spec.CredCreate{}},
-		}},
-		{"existing only", spec.Secrets{
-			Credentials: &spec.CredentialsSecret{Existing: "their-creds"},
-		}},
-		// Omitting the blocks entirely stays legal: that is the documented "no
-		// Secret is produced" path, not an undecided block.
-		{"blocks omitted", spec.Secrets{}},
-	}
-	for _, c := range ok {
-		if e := run(c.sec); hasErr(e, "exactly one of 'create' or 'existing'") {
-			t.Errorf("%s: should pass the XOR check, got %v", c.name, e)
-		}
-	}
-}
-
 func TestCheckLibsNFSFields(t *testing.T) {
 	// nfs.server/path land unquoted in the PersistentVolume manifest piped to
 	// kubectl, so a newline (which would inject a sibling key) is rejected.
-	base := spec.Deployment{Name: "c", Namespace: "ns", Replicas: 1}
 	kube := func(server, path string) *spec.Kubernetes {
-		return &spec.Kubernetes{Deployment: base, Libs: &spec.Libs{PVC: &spec.LibsPVC{
+		k := kubeOK()
+		k.Libs = &spec.Libs{PVC: &spec.LibsPVC{
 			Create: &spec.PVCCreate{Storage: "1Gi", NFS: spec.NFS{Server: server, Path: path}},
-		}}}
+		}}
+		return k
 	}
 	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: kube("nfs1.corp\nreadOnly: false", "/libs"), CheckKubernetes: true}); !hasErr(e, "nfs.server") {
 		t.Errorf("want nfs.server rejection, got %v", e)
@@ -1226,64 +1029,88 @@ func TestCheckLibsNFSFields(t *testing.T) {
 	}
 }
 
-// TestKubeQuantitiesAndDownloadImage covers the four kubernetes values the
-// manifest writes unquoted (CR-0001): cpu, memory and the libs claim size are
-// held to the quantity grammar the API server parses, and the download image
-// to the unsafe-character rule. Each injection would otherwise add keys to a
+// TestKubeQuantitiesAndDownloadImage covers the kubernetes values the manifest
+// writes unquoted (CR-0001): cpu and memory are the module's quantity checks,
+// the libs claim size the tool's own quantity rule, and the download image the
+// module's image grammar. Each injection would otherwise add keys to a
 // document piped to kubectl apply; each valid spelling must still pass.
 func TestKubeQuantitiesAndDownloadImage(t *testing.T) {
 	const inject = "1Gi\n    securityContext:\n      privileged: true"
-	fields := []struct {
-		field string
-		kube  func(v string) *spec.Kubernetes
-	}{
-		{"kubernetes.deployment.resources.cpu", func(v string) *spec.Kubernetes {
-			k := kubeWithImage()
-			k.Deployment.Resources.CPU = v
-			return k
-		}},
-		{"kubernetes.deployment.resources.memory", func(v string) *spec.Kubernetes {
-			k := kubeWithImage()
-			k.Deployment.Resources.Memory = v
-			return k
-		}},
-		{"libs.pvc.create.storage", func(v string) *spec.Kubernetes {
-			k := kubeWithImage()
-			k.Libs = &spec.Libs{PVC: &spec.LibsPVC{Create: &spec.PVCCreate{Storage: v, NFS: spec.NFS{Server: "nfs1", Path: "/libs"}}}}
-			return k
-		}},
-	}
 	run := func(k *spec.Kubernetes) []Issue {
 		errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
 		return errs
 	}
-	for _, f := range fields {
-		for _, v := range []string{"1", "500m", "0.5", ".5", "1.", "512Mi", "1Gi", "2Ti", "100k", "1e3", "5E-1"} {
-			if errs := run(f.kube(v)); hasErr(errs, "is not a Kubernetes quantity") {
+	moduleFields := []struct {
+		field string
+		ok    []string
+		set   func(k *spec.Kubernetes, v string)
+	}{
+		{"kubernetes.resources.cpu", []string{"1", "500m", "0.5", "1.5"}, func(k *spec.Kubernetes, v string) { k.Resources.CPU = v }},
+		{"kubernetes.resources.memory", []string{"1", "512Mi", "1Gi", "2Ti", "100k", "1e3", "0.5Gi"}, func(k *spec.Kubernetes, v string) { k.Resources.Memory = v }},
+	}
+	for _, f := range moduleFields {
+		for _, v := range f.ok {
+			k := kubeOK()
+			f.set(k, v)
+			if errs := run(k); len(errs) != 0 {
 				t.Errorf("%s %q is a valid quantity, got %v", f.field, v, errs)
 			}
 		}
 		for _, v := range []string{inject, "1 Gi", "1GB", "-1", "+1", "Gi", "1Gi;", "${MEMORY}"} {
-			if errs := run(f.kube(v)); !hasErr(errs, f.field+" "+strconv.Quote(v)+" is not a Kubernetes quantity") {
-				t.Errorf("%s %q must be refused as a quantity, got %v", f.field, v, errs)
+			k := kubeOK()
+			f.set(k, v)
+			if errs := run(k); len(errs) != 1 || !errs[0].Shared || !hasErr(errs, "env.yaml: "+f.field+": must be a number with an optional fraction") {
+				t.Errorf("%s %q must be the module's one error, got %v", f.field, v, errs)
 			}
 		}
 	}
 
-	download := func(img string) *spec.Kubernetes {
-		k := kubeWithImage()
+	storage := func(v string) *spec.Kubernetes {
+		k := kubeOK()
+		k.Libs = &spec.Libs{PVC: &spec.LibsPVC{Create: &spec.PVCCreate{Storage: v, NFS: spec.NFS{Server: "nfs1", Path: "/libs"}}}}
+		return k
+	}
+	for _, v := range []string{"1", "500m", "0.5", ".5", "1.", "512Mi", "1Gi", "2Ti", "100k", "1e3", "5E-1"} {
+		if errs := run(storage(v)); hasErr(errs, "is not a Kubernetes quantity") {
+			t.Errorf("libs.pvc.create.storage %q is a valid quantity, got %v", v, errs)
+		}
+	}
+	for _, v := range []string{inject, "1 Gi", "1GB", "-1", "+1", "Gi", "1Gi;", "${MEMORY}"} {
+		if errs := run(storage(v)); !hasErr(errs, "libs.pvc.create.storage "+strconv.Quote(v)+" is not a Kubernetes quantity") {
+			t.Errorf("libs.pvc.create.storage %q must be refused as a quantity, got %v", v, errs)
+		}
+	}
+
+	download := func(img envblock.ImageRef) *spec.Kubernetes {
+		k := kubeOK()
 		k.Libs = &spec.Libs{Download: &spec.LibsDownload{URLs: []string{"https://x/a.jar"}, Image: img}}
 		return k
 	}
-	for _, img := range []string{"busybox:1.37", "registry.local:5000/tools/busybox@sha256:0123abcd"} {
-		if errs := run(download(img)); hasErr(errs, "libs.download.image") {
-			t.Errorf("download image %q is valid, got %v", img, errs)
+	for _, img := range []envblock.ImageRef{
+		{Name: "busybox", Tag: "1.37"},
+		{Registry: "registry.local:5000", Name: "tools/busybox", Tag: "sha256:" + strings.Repeat("0", 64)},
+	} {
+		if errs := run(download(img)); len(errs) != 0 {
+			t.Errorf("download image %+v is valid, got %v", img, errs)
 		}
 	}
-	for _, img := range []string{"busybox:1.37\n        securityContext:\n          privileged: true", "busybox 1.37", "busybox;id"} {
-		if errs := run(download(img)); !hasErr(errs, "libs.download.image "+strconv.Quote(img)+" contains an unsafe character") {
-			t.Errorf("download image %q must be refused, got %v", img, errs)
+	for _, c := range []struct {
+		img  envblock.ImageRef
+		want string
+	}{
+		{envblock.ImageRef{Name: "busybox", Tag: "1.37\n        securityContext:\n          privileged: true"}, "kubernetes.libs.download.image.tag: the tag must be"},
+		{envblock.ImageRef{Name: "busybox 1.37", Tag: "1"}, "kubernetes.libs.download.image.name: the repository must be"},
+		{envblock.ImageRef{Name: "busybox;id", Tag: "1"}, "kubernetes.libs.download.image.name: the repository must be"},
+		{envblock.ImageRef{Registry: "reg $(evil)", Name: "busybox", Tag: "1"}, "kubernetes.libs.download.image.registry: the registry must be a host name"},
+		{envblock.ImageRef{Name: "busybox"}, "kubernetes.libs.download.image.tag: needs a tag or a sha256 digest"},
+	} {
+		if errs := run(download(c.img)); len(errs) != 1 || !errs[0].Shared || !hasErr(errs, "env.yaml: "+c.want) {
+			t.Errorf("download image %+v: want the module's one error %q, got %v", c.img, c.want, errs)
 		}
+	}
+	// No image stated: the tool's default busybox is filled in before the check.
+	if errs := run(download(envblock.ImageRef{})); len(errs) != 0 {
+		t.Errorf("an unstated download image takes the default, got %v", errs)
 	}
 }
 
@@ -1321,38 +1148,6 @@ func TestPasswordConflictOnSameBinder(t *testing.T) {
 	}
 	if e, _ := Run(Context{Workflows: distinct, Defaults: defsWithStores()}); hasErr(e, "conflicting password") {
 		t.Errorf("different binders may hold different passwords, got %v", e)
-	}
-}
-
-// TestRemovedDefaultsKeysRejected pins checkRemovedDefaultsKeys: security.enabled
-// and management.exposure are gone from the schema (management security can no
-// longer be turned off; the actuator exposure list is always the fixed one),
-// but both still parse a value through into spec.Defaults so a stale key from
-// an old env.yaml fails loudly here rather than being silently ignored.
-func TestRemovedDefaultsKeysRejected(t *testing.T) {
-	for _, enabled := range []bool{true, false} {
-		enabled := enabled
-		d := defsWithStores()
-		d.Security.Enabled = &enabled
-		errs, _ := Run(Context{Workflows: wfOK(), Defaults: d})
-		if !hasErr(errs, "security.enabled is no longer configurable") {
-			t.Errorf("security.enabled=%v: want removed-key error, got %v", enabled, errs)
-		}
-	}
-
-	for _, exposure := range []string{"health,info", ""} {
-		exposure := exposure
-		d := defsWithStores()
-		d.Management.Exposure = &exposure
-		errs, _ := Run(Context{Workflows: wfOK(), Defaults: d})
-		if !hasErr(errs, "management.exposure is no longer configurable") {
-			t.Errorf("management.exposure=%q: want removed-key error, got %v", exposure, errs)
-		}
-	}
-
-	// Neither key set (the new default shape): no removed-key error.
-	if errs, _ := Run(Context{Workflows: wfOK(), Defaults: defsWithStores()}); hasErr(errs, "no longer configurable") {
-		t.Errorf("neither removed key set should validate clean, got %v", errs)
 	}
 }
 
@@ -1538,98 +1333,55 @@ func TestCheckSyslogRunsForEveryPlatform(t *testing.T) {
 	}
 }
 
-// TestKubernetesLoggingIsRetired pins the migration path. ParseEnv decodes
-// non-strict, so a leftover kubernetes.logging block would otherwise be dropped
-// in silence and the instance would come up with no syslog and no diagnostic.
-func TestKubernetesLoggingIsRetired(t *testing.T) {
-	k := &spec.Kubernetes{
-		Deployment: baseKubeDeploy(),
-		Command:    spec.DefaultKubeCommand,
-		Service:    baseKubeService(),
-		Logging:    &spec.Logging{Syslog: &spec.Syslog{Host: "h", Port: 514, Protocol: spec.SyslogUDP}},
-	}
-	errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
-	if !hasErr(errs, "kubernetes.logging is no longer configured here") {
-		t.Fatalf("a leftover kubernetes.logging must be rejected, got %v", errs)
-	}
-	if !hasErr(errs, "top-level logging:") {
-		t.Errorf("the error must name where it moved to, got %v", errs)
-	}
-}
+// ---- the credentials Secret is built only when something needs it ---------------
 
-// ---- the credentials Secret has to be wired if anything needs it ---------------
+// credsName is the credentials Secret the tool derives for kubeOK.
+const credsName = "c" + spec.CredentialsSecretSuffix
 
-// kubeNoSecrets is a valid kubernetes section with no secrets block at all,
-// which is the shape that used to deploy a pod with no secrets mount and say
-// nothing about it.
-func kubeNoSecrets() *spec.Kubernetes {
-	return &spec.Kubernetes{Deployment: spec.Deployment{Name: "c", Namespace: "ns", Replicas: 1}}
-}
-
-// TestCredentialsNotWiredIsAnError is the gate for the failure that cost an
-// afternoon on OpenShift: the config references credentials, the kubernetes
-// section omits secrets.credentials, so nothing is mounted and every ${...}
-// stays unresolved -- and because the configtree import is optional, the
-// connector starts anyway and only fails later, against the broker. validate,
-// generate and deploy stop on it; remove, which needs no credential, warns.
-func TestCredentialsNotWiredIsAnError(t *testing.T) {
-	ctx := Context{
-		Workflows: []spec.Workflow{wf("x.yaml", vSolacePlainTCP("Q", spec.DestQueue), vMQ("M", spec.DestQueue, false))},
-		Defaults:  &spec.Defaults{}, Image: imageOK(), Kube: kubeNoSecrets(), CheckKubernetes: true,
-	}
-	errs, _ := Run(ctx)
-	for _, want := range []string{
-		"credentials are referenced but kubernetes.secrets.credentials is omitted",
-		secretsMountPath, // where they were going to be mounted
-		"add kubernetes.secrets.credentials with create: true (the tool builds c-credentials",
-	} {
-		if !hasErr(errs, want) {
-			t.Errorf("want %q among the errors, got %v", want, errs)
+// credentialsDerived reports whether the config puts a credential in the
+// application config, which is what makes the tool build the credentials
+// Secret (spec.Kubernetes.CreatedNames, and so the derived-name check).
+func credentialsDerived(t *testing.T, wfs []spec.Workflow, d *spec.Defaults) bool {
+	t.Helper()
+	for _, o := range kubeOK().CreatedNames(imageOK(), usesCredentials(resolvedOf(wfs, d), d)) {
+		if o.Name == credsName {
+			return true
 		}
 	}
-	ctx.Teardown = true
-	errs, warns := Run(ctx)
-	if hasErr(errs, "secrets.credentials is omitted") || !hasErr(warns, "secrets.credentials is omitted") {
-		t.Errorf("a teardown warns and proceeds: errs %v, warns %v", errs, warns)
-	}
+	return false
 }
 
-// TestCredentialsWiredNoError covers both ways of wiring it: neither is
-// reported, and the create/existing distinction is not this check's business.
-func TestCredentialsWiredNoError(t *testing.T) {
-	for _, c := range []struct {
-		name string
-		sec  spec.Secrets
-	}{
-		{"create", spec.Secrets{Credentials: &spec.CredentialsSecret{Create: &spec.CredCreate{Name: "s"}}}},
-		{"existing", spec.Secrets{Credentials: &spec.CredentialsSecret{Existing: "my-creds"}}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			k := kubeNoSecrets()
-			k.Secrets = c.sec
-			errs, warns := Run(Context{
-				Workflows: []spec.Workflow{wf("x.yaml", vSolacePlainTCP("Q", spec.DestQueue), vMQ("M", spec.DestQueue, false))},
-				Defaults:  &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true,
-			})
-			if hasErr(append(errs, warns...), "kubernetes.secrets.credentials is omitted") {
-				t.Errorf("credentials wired via %s must not be reported: %v %v", c.name, errs, warns)
-			}
-		})
+// resolvedOf resolves each side's conn-ref as Run does before its rules.
+func resolvedOf(wfs []spec.Workflow, d *spec.Defaults) []spec.Workflow {
+	out := make([]spec.Workflow, len(wfs))
+	for i, w := range wfs {
+		out[i] = w
+		out[i].Source, out[i].Target = d.Resolve(w.Source), d.Resolve(w.Target)
 	}
+	return out
 }
 
-// TestNoCredentialsNoError is the other half, and the reason this is a rule
-// about a mismatch rather than a mandatory block: a config whose connections
-// need no authentication needs no Secret either.
+// TestNoCredentialsNoError is the reason the credentials Secret is derived
+// rather than mandatory: a config whose connections need no authentication
+// builds no Secret and asks for no key, while one with an account builds it.
 func TestNoCredentialsNoError(t *testing.T) {
 	anon := spec.Side{System: spec.SystemSolace, Host: "tcp://b:55555", MsgVPN: "prod", DestKind: spec.DestQueue, Dest: "Q"}
 	mq := spec.Side{System: spec.SystemMQ, ConnName: "h(1414)", QueueManager: "QM", Channel: "CH", DestKind: spec.DestQueue, Dest: "M"}
 	errs, warns := Run(Context{
 		Workflows: []spec.Workflow{wf("x.yaml", anon, mq)},
-		Defaults:  &spec.Defaults{}, Image: imageOK(), Kube: kubeNoSecrets(), CheckKubernetes: true,
+		Defaults:  &spec.Defaults{}, Image: imageOK(), Kube: kubeOK(), CheckKubernetes: true,
 	})
-	if hasErr(append(errs, warns...), "kubernetes.secrets.credentials is omitted") {
+	if len(errs) != 0 || hasErr(warns, "credentials") {
 		t.Errorf("a config with no credentials needs no Secret: %v %v", errs, warns)
+	}
+	if credentialsDerived(t, []spec.Workflow{wf("x.yaml", anon, mq)}, &spec.Defaults{}) {
+		t.Error("no account, so no credentials Secret is derived")
+	}
+	if !credentialsDerived(t, []spec.Workflow{wf("x.yaml", vSolacePlainTCP("Q", spec.DestQueue), mq)}, &spec.Defaults{}) {
+		t.Error("a binder account derives the credentials Secret")
+	}
+	if n, created := kubeOK().CredentialsSecretName(); !created || n != credsName {
+		t.Errorf("CredentialsSecretName() = %q, %v; want %q, true", n, created, credsName)
 	}
 }
 
@@ -1643,7 +1395,7 @@ func TestCredentialsFoundOutsideAWorkflowSide(t *testing.T) {
 	mqTLS := mq
 	mqTLS.TLS, mqTLS.Cipher, mqTLS.Truststore = true, "TLS_RSA_WITH_AES_256_CBC_SHA256", "ts"
 	store := &spec.Defaults{TLS: spec.TLSConfig{Stores: map[string]*spec.Store{"ts": {Existing: &spec.StoreExisting{PKCS12: "t.p12"}, PasswordEnv: "TRUSTSTORE_PASSWORD"}}}}
-	// A session with an account, reached only through leader-election: no
+	// A session with an account, reached only through leaderElection: no
 	// workflow side uses it, so only the session can put it in the config.
 	sess := anon
 	sess.ClientUser, sess.ClientPassEnv = "mgmt", "MGMT_PASSWORD"
@@ -1666,9 +1418,8 @@ func TestCredentialsFoundOutsideAWorkflowSide(t *testing.T) {
 		{"a session standalone never renders", wf("x.yaml", anon, mq), unrendered, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			errs, _ := Run(Context{Workflows: []spec.Workflow{c.wf}, Defaults: c.defs, Image: imageOK(), Kube: kubeNoSecrets(), CheckKubernetes: true})
-			if got := hasErr(errs, "kubernetes.secrets.credentials is omitted"); got != c.want {
-				t.Errorf("%s: reported = %v, want %v: %v", c.name, got, c.want, errs)
+			if got := credentialsDerived(t, []spec.Workflow{c.wf}, c.defs); got != c.want {
+				t.Errorf("%s: credentials Secret derived = %v, want %v", c.name, got, c.want)
 			}
 		})
 	}
@@ -1676,24 +1427,23 @@ func TestCredentialsFoundOutsideAWorkflowSide(t *testing.T) {
 
 // TestLibsPVNameLengthIsCapped covers what namespacing the PersistentVolume
 // name costs: the name is still a single DNS-1123 label, so a long namespace
-// plus a long deployment name (which the claim is named after) can exceed 63
-// characters. Caught at the gate with both fields named, rather than by the
+// plus a long kubernetes.name (which the claim is named after) can exceed 63
+// characters. Caught at the gate with both keys named, rather than by the
 // API server part-way through an apply that has already created other objects.
 func TestLibsPVNameLengthIsCapped(t *testing.T) {
-	k := &spec.Kubernetes{
-		Deployment: spec.Deployment{Name: strings.Repeat("a", 30), Namespace: strings.Repeat("n", 30), Replicas: 1},
-		Libs: &spec.Libs{PVC: &spec.LibsPVC{Create: &spec.PVCCreate{
-			Storage: "1Gi", NFS: spec.NFS{Server: "nfs1", Path: "/libs"},
-		}}},
-	}
+	k := kubeOK()
+	k.Name, k.Namespace = strings.Repeat("a", 30), strings.Repeat("n", 30)
+	k.Libs = &spec.Libs{PVC: &spec.LibsPVC{Create: &spec.PVCCreate{
+		Storage: "1Gi", NFS: spec.NFS{Server: "nfs1", Path: "/libs"},
+	}}}
 	errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
-	if !hasErr(errs, "derives the PersistentVolume name") || !hasErr(errs, "shorten deployment.name or deployment.namespace") {
+	if !hasErr(errs, "derives the PersistentVolume name") || !hasErr(errs, "shorten kubernetes.name or kubernetes.namespace") {
 		t.Errorf("an over-long derived PV name must be refused, got %v", errs)
 	}
 
 	// A name that fits is not flagged, so the check cannot simply always fire.
-	k.Deployment.Name = "solmq"
-	k.Deployment.Namespace = "solconnector-tps-sit"
+	k.Name = "solmq"
+	k.Namespace = "solconnector-tps-sit"
 	errs, _ = Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
 	if hasErr(errs, "exceeds the 63-char DNS-1123 limit") {
 		t.Errorf("a name that fits must not be flagged, got %v", errs)
@@ -1754,33 +1504,30 @@ func TestMQTLSWithoutCipherWarns(t *testing.T) {
 	}
 }
 
-// kubernetes.deployment.node-selector is held to the label syntax the API
+// kubernetes.placement.nodeSelector is held to the label syntax the API
 // server enforces: a key is a name of at most 63 characters, optionally after
 // a DNS subdomain prefix and '/'; a value is empty or such a name. Each bad
 // key or value is its own error, naming it.
 func TestCheckKubeNodeSelector(t *testing.T) {
 	run := func(sel map[string]string) []Issue {
-		dep := baseKubeDeploy()
-		dep.NodeSelector = sel
-		k := &spec.Kubernetes{Deployment: dep, Command: spec.DefaultKubeCommand, Service: baseKubeService()}
-		errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
-		return errs
+		return kubeWith(func(k *spec.Kubernetes) { k.Placement.NodeSelector = sel })
 	}
 	good := map[string]string{"kubernetes.io/os": "linux", "node-role.example.com/connector": "", "zone": "ap-southeast-1a", "Rack_2.b": "A-1"}
-	if errs := run(good); hasErr(errs, "node-selector") {
+	if errs := run(good); len(errs) != 0 {
 		t.Errorf("valid labels must pass: %v", errs)
 	}
 	long := strings.Repeat("a", 64)
 	for _, c := range []struct{ key, val, want string }{
-		{"bad key", "x", `kubernetes.deployment.node-selector: "bad key" is not a Kubernetes label key`},
+		{"bad key", "x", `kubernetes.placement.nodeSelector: "bad key" is not a Kubernetes label key`},
 		{"-lead", "x", `"-lead" is not a Kubernetes label key`},
 		{"a/b/c", "x", `"a/b/c" is not a Kubernetes label key`},
 		{"Example.com/os", "x", `"Example.com/os" is not a Kubernetes label key`},
 		{"/os", "x", `"/os" is not a Kubernetes label key`},
 		{long, "x", `"` + long + `" is not a Kubernetes label key`},
-		{"zone", "-a", `kubernetes.deployment.node-selector.zone: "-a" is not a Kubernetes label value`},
+		{"zone", "-a", `kubernetes.placement.nodeSelector.zone: "-a" is not a Kubernetes label value`},
 		{"zone", "a b", `"a b" is not a Kubernetes label value`},
 		{"zone", long, `"` + long + `" is not a Kubernetes label value`},
+		{"zone", "${ZONE}", `"${ZONE}" is not a Kubernetes label value`},
 	} {
 		if errs := run(map[string]string{c.key: c.val}); !hasErr(errs, c.want) {
 			t.Errorf("%q: %q: want %q, got %v", c.key, c.val, c.want, errs)
@@ -1788,12 +1535,11 @@ func TestCheckKubeNodeSelector(t *testing.T) {
 	}
 }
 
-// kubeWith runs validate over a valid kubernetes section whose deployment is
-// edited by edit, returning the errors.
-func kubeWith(edit func(*spec.Deployment)) []Issue {
-	dep := baseKubeDeploy()
-	edit(&dep)
-	k := &spec.Kubernetes{Deployment: dep, Command: spec.DefaultKubeCommand, Service: baseKubeService()}
+// kubeWith runs validate over a valid kubernetes section edited by edit,
+// returning the errors.
+func kubeWith(edit func(*spec.Kubernetes)) []Issue {
+	k := kubeOK()
+	edit(k)
 	errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
 	return errs
 }
@@ -1801,7 +1547,8 @@ func kubeWith(edit func(*spec.Deployment)) []Issue {
 // Each toleration is held to the rules the API server applies: a known
 // operator and effect, a key unless operator: Exists, no value with Exists,
 // label syntax for the key and value, and tolerationSeconds only with
-// effect: NoExecute.
+// effect: NoExecute. An entry that states nothing would tolerate every taint,
+// so it is refused outright.
 func TestCheckKubeTolerations(t *testing.T) {
 	secs := int64(60)
 	ok := []spec.Toleration{
@@ -1810,14 +1557,15 @@ func TestCheckKubeTolerations(t *testing.T) {
 		{Operator: "Exists"},
 		{Key: "node.kubernetes.io/unreachable", Operator: "Exists", Effect: "NoExecute", TolerationSeconds: &secs},
 	}
-	if errs := kubeWith(func(d *spec.Deployment) { d.Tolerations = ok }); hasErr(errs, "tolerations") {
+	if errs := kubeWith(func(k *spec.Kubernetes) { k.Placement.Tolerations = ok }); len(errs) != 0 {
 		t.Errorf("valid tolerations must pass: %v", errs)
 	}
 	for _, c := range []struct {
 		tol  spec.Toleration
 		want string
 	}{
-		{spec.Toleration{Value: "x"}, "tolerations[0]: a toleration without a key matches every taint, which only operator: Exists can express"},
+		{spec.Toleration{}, "kubernetes.placement.tolerations[0] is empty: Kubernetes reads a toleration with no fields as one that tolerates every taint"},
+		{spec.Toleration{Value: "x"}, "kubernetes.placement.tolerations[0]: a toleration without a key matches every taint, which only operator: Exists can express"},
 		{spec.Toleration{Key: "k", Operator: "Exists", Value: "x"}, `tolerations[0]: operator: Exists matches the key alone, so it takes no value; remove value: "x"`},
 		{spec.Toleration{Key: "k", Operator: "equal"}, `tolerations[0].operator: "equal" is not one Kubernetes accepts`},
 		{spec.Toleration{Key: "k", Effect: "NoScheduled"}, `tolerations[0].effect: "NoScheduled" is not one Kubernetes accepts`},
@@ -1825,15 +1573,19 @@ func TestCheckKubeTolerations(t *testing.T) {
 		{spec.Toleration{Key: "k", Value: "-x"}, `tolerations[0].value: "-x" is not a Kubernetes label value`},
 		{spec.Toleration{Key: "k", Effect: "NoSchedule", TolerationSeconds: &secs}, "tolerations[0]: tolerationSeconds bounds how long the pod stays on a node after a NoExecute taint appears, so it needs effect: NoExecute"},
 	} {
-		if errs := kubeWith(func(d *spec.Deployment) { d.Tolerations = []spec.Toleration{c.tol} }); !hasErr(errs, c.want) {
+		if errs := kubeWith(func(k *spec.Kubernetes) { k.Placement.Tolerations = []spec.Toleration{c.tol} }); !hasErr(errs, c.want) {
 			t.Errorf("%+v: want %q, got %v", c.tol, c.want, errs)
 		}
 	}
+	// The empty entry is reported alone: no rule after it piles on.
+	if errs := kubeWith(func(k *spec.Kubernetes) { k.Placement.Tolerations = []spec.Toleration{{}} }); len(errs) != 1 {
+		t.Errorf("an empty toleration is one error, got %v", errs)
+	}
 }
 
-// spread takes none, preferred or required. affinity is checked for its
-// outline only -- a mapping of the three affinity kinds, plain keys, no
-// anchors -- and may not carry a podAntiAffinity beside a spread.
+// spread takes none, preferred or required (the module's word). affinity is
+// checked for its outline only -- a mapping of the three affinity kinds, plain
+// keys, no anchors -- and may not carry a podAntiAffinity beside a spread.
 func TestCheckKubeSpreadAndAffinity(t *testing.T) {
 	node := func(src string) *yaml.Node {
 		var doc yaml.Node
@@ -1842,13 +1594,13 @@ func TestCheckKubeSpreadAndAffinity(t *testing.T) {
 		}
 		return doc.Content[0]
 	}
-	valid := node("nodeAffinity:\n  requiredDuringSchedulingIgnoredDuringExecution:\n    nodeSelectorTerms:\n      - matchExpressions:\n          - key: kubernetes.io/arch\n            operator: In\n            values: [amd64]\npodAntiAffinity:\n  preferredDuringSchedulingIgnoredDuringExecution: []\n")
+	valid := node("nodeAffinity:\n  requiredDuringSchedulingIgnoredDuringExecution:\n    nodeSelectorTerms:\n      - matchExpressions:\n          - key: kubernetes.io/arch\n            operator: In\n            values:\n              - amd64\npodAntiAffinity:\n  preferredDuringSchedulingIgnoredDuringExecution:\n    - weight: 1\n      podAffinityTerm:\n        topologyKey: kubernetes.io/hostname\n")
 	for _, spread := range []string{"", spec.SpreadNone} {
-		if errs := kubeWith(func(d *spec.Deployment) { d.Spread, d.Affinity = spread, *valid }); hasErr(errs, "affinity") || hasErr(errs, "spread") {
+		if errs := kubeWith(func(k *spec.Kubernetes) { k.Placement.Spread, k.Placement.Affinity = spread, *valid }); len(errs) != 0 {
 			t.Errorf("spread %q with a valid affinity must pass: %v", spread, errs)
 		}
 	}
-	if errs := kubeWith(func(d *spec.Deployment) { d.Affinity = *node("~\n") }); hasErr(errs, "affinity") {
+	if errs := kubeWith(func(k *spec.Kubernetes) { k.Placement.Affinity = *node("~\n") }); hasErr(errs, "affinity") {
 		t.Errorf("affinity: with no value is unset, not an error: %v", errs)
 	}
 	for _, c := range []struct {
@@ -1856,22 +1608,24 @@ func TestCheckKubeSpreadAndAffinity(t *testing.T) {
 		spread string
 		aff    *yaml.Node
 		want   string
+		shared bool
 	}{
-		{"unknown spread", "always", nil, `kubernetes.deployment.spread: "always" is not one of none, preferred or required`},
-		{"not a mapping", "", node("- nodeAffinity\n"), "kubernetes.deployment.affinity must be a mapping of nodeAffinity, podAffinity and podAntiAffinity"},
-		{"unknown kind", "", node("nodeAfinity: {}\n"), "kubernetes.deployment.affinity.nodeAfinity is not an affinity kind"},
-		{"anti-affinity twice", spec.SpreadRequired, node("podAntiAffinity: {}\n"), "kubernetes.deployment.affinity.podAntiAffinity and spread: required both write the pod's anti-affinity"},
-		{"an alias", "", node("nodeAffinity: &a {}\npodAffinity: *a\n"), "kubernetes.deployment.affinity uses a YAML anchor or alias"},
-		{"a key that is not plain", "", node("nodeAffinity:\n  \"a: b\": x\n"), `kubernetes.deployment.affinity has the key "a: b", which is not a Kubernetes field name or label key`},
+		{"unknown spread", "always", nil, "env.yaml: kubernetes.placement.spread: is not one of none, preferred or required", true},
+		{"not a mapping", "", node("- nodeAffinity\n"), "kubernetes.placement.affinity must be a mapping of nodeAffinity, podAffinity and podAntiAffinity", false},
+		{"unknown kind", "", node("nodeAfinity:\n  x: y\n"), "kubernetes.placement.affinity.nodeAfinity is not an affinity kind", false},
+		{"anti-affinity twice", spec.SpreadRequired, node("podAntiAffinity:\n  x: y\n"), "kubernetes.placement.affinity.podAntiAffinity and placement.spread: required both write the pod's anti-affinity", false},
+		{"an alias", "", node("nodeAffinity: &a\n  x: y\npodAffinity: *a\n"), "kubernetes.placement.affinity uses a YAML anchor or alias", false},
+		{"a key that is not plain", "", node("nodeAffinity:\n  \"a: b\": x\n"), `kubernetes.placement.affinity has the key "a: b", which is not a Kubernetes field name or label key`, false},
 	} {
-		edit := func(d *spec.Deployment) {
-			d.Spread = c.spread
+		edit := func(k *spec.Kubernetes) {
+			k.Placement.Spread = c.spread
 			if c.aff != nil {
-				d.Affinity = *c.aff
+				k.Placement.Affinity = *c.aff
 			}
 		}
-		if errs := kubeWith(edit); !hasErr(errs, c.want) {
-			t.Errorf("%s: want %q, got %v", c.name, c.want, errs)
+		errs := kubeWith(edit)
+		if len(errs) != 1 || errs[0].Shared != c.shared || !hasErr(errs, c.want) {
+			t.Errorf("%s: want one error %q (Shared %v), got %v", c.name, c.want, c.shared, errs)
 		}
 	}
 }

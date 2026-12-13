@@ -1,0 +1,139 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/hafio/go-deploy-utility/containerart/compose"
+	gdurunner "github.com/hafio/go-deploy-utility/runner"
+	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/dockergen"
+	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
+	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/podmangen"
+	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/runner"
+	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
+	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/validate"
+)
+
+// This file is remove: the instance an env.yaml names, torn down by name. Only
+// validate, generate and deploy need the whole env file; remove reads the file
+// runAction decoded strictly and derives what to delete from the keys it
+// states (gen.KubernetesRemoveSet, dockergen.Teardown, gen.PodmanRemoveSecrets),
+// renders nothing, resolves no credential and opens no store. Neither the shared
+// module's check nor the tool's own rules run, so a file holding only the names
+// is enough, a part it leaves out is left out of the teardown, and a value
+// either check would refuse does not stop it. Every object is found by its
+// derived name, never by label, and one that is not there is no error. A file
+// other than the one used to deploy removes what that file names. The
+// platform's section is present: resolvePlatform demands it for remove. Each
+// name a remove puts on a command line was held by checkRemoveNames, which
+// runAction calls before the confirmation.
+
+// checkRemoveNames holds what remove reads from env.yaml for the platform before
+// it asks or runs anything: each name it puts on a command line to a DNS-1123
+// label (checkInstanceName), docker.projectName to a compose project name, and
+// on kubernetes the namespace the set needs (gen.KubernetesRemoveSet). A file
+// remove would refuse is so refused before the question, not after a yes.
+func checkRemoveNames(platform string, e *spec.Env) error {
+	switch platform {
+	case validate.PlatformKubernetes:
+		if err := checkInstanceName("kubernetes.name", e.Kubernetes.Name); err != nil {
+			return err
+		}
+		set, err := gen.KubernetesRemoveSet(e)
+		if err != nil {
+			return err
+		}
+		return checkInstanceName("kubernetes.namespace", set.Namespace)
+	case validate.PlatformDocker:
+		if err := checkInstanceName("docker.name", e.Docker.Name); err != nil {
+			return err
+		}
+		if p := e.Docker.ProjectName; !compose.ValidProject(p) {
+			return fmt.Errorf("docker.projectName %q is not a compose project name (lower-case letters, digits, '_' and '-', starting with a letter or digit); run validate", p)
+		}
+		return nil
+	case validate.PlatformPodman:
+		return checkInstanceName("podman.name", e.Podman.Name)
+	}
+	return nil
+}
+
+// removeKubernetes deletes the objects the file names (gen.KubernetesRemoveSet)
+// with one `kubectl delete -f - --ignore-not-found`, after asking delete of
+// exactly the kinds in that set, then offers the namespace (removeNamespace),
+// counting the same set as the instance's own. A file without
+// kubernetes.namespace was refused by checkRemoveNames: remove deletes where the
+// instance was deployed, and only the file can say where that is.
+func removeKubernetes(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
+	k := e.Kubernetes
+	set, serr := gen.KubernetesRemoveSet(e)
+	if serr != nil {
+		return usageExit(serr)
+	}
+	base, berr := runner.ParseCommand(validate.PlatformKubernetes, k.CommandLine(), o.approvals)
+	if berr != nil {
+		return report(o.action, tgtKubernetes, "", berr)
+	}
+	kprobes, kerr := runner.KubernetesProbes(o.action, set.Namespace, set.Objects, set.PV != "")
+	if kerr != nil {
+		return errExit(kerr)
+	}
+	if code, ok := preflight(r, o.action, validate.PlatformKubernetes, k.CommandLine(), false, kprobes, o.approvals); !ok {
+		return code
+	}
+	out, rerr := runner.Kubernetes(bg(), r, k.CommandLine(), o.action, set.Manifest(), o.approvals)
+	if code := report(o.action, tgtKubernetes, out, rerr); code != 0 {
+		// A failed teardown leaves the namespace alone: whatever did not come
+		// down is still in there.
+		return code
+	}
+	return removeNamespace(r, o, k, set.Objects, base)
+}
+
+// removeDocker takes the compose project down with a file naming only the
+// project and its service (dockergen.Teardown): `docker compose down` removes
+// the container and the project's network, and reads no credential. It reads
+// docker.name, docker.projectName and the client keys.
+func removeDocker(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
+	d := e.Docker
+	if code, ok := preflight(r, o.action, validate.PlatformDocker, d.CommandLine(), false, nil, o.approvals); !ok {
+		return code
+	}
+	out, rerr := runner.Docker(bg(), r, d.CommandLine(), o.action, dockergen.Teardown(d), envDirOf(o.envPath), nil, o.approvals)
+	return report(o.action, tgtDocker, out, rerr)
+}
+
+// removePodman stops the service, removes its unit and reloads the generator,
+// then deletes the instance's secrets from podman's store: those env.yaml names
+// plus those the deployed unit names, read before the unit is deleted
+// (gen.PodmanRemoveSecrets). It reads podman.name, podman.rootful (which manager
+// and quadlet directory) and, when stated, the credentials, logging.syslog and
+// tls.stores. The secrets go last, after the unit that mounted them is gone;
+// podman ignores a name that is not in its store. Leaving credential or key
+// material behind is worth reporting even when the teardown itself succeeded.
+func removePodman(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
+	p := e.Podman
+	// The refusals from the rootless rule and the quadlet directory exit 2, a
+	// session that cannot be repaired exits 1: see runner.ResolveQuadletScope.
+	sc, serr := runner.ResolveQuadletScope(o.host.scope, p.Rootful)
+	if serr != nil {
+		return errExit(serr)
+	}
+	if code, ok := preflight(r, o.action, validate.PlatformPodman, p.CommandLine(), sc.UserMode, nil, o.approvals); !ok {
+		return code
+	}
+	unitFile := podmangen.UnitFilename(p.Name)
+	unit := ""
+	if b, err := os.ReadFile(filepath.Join(sc.Dir, unitFile)); err == nil {
+		unit = string(b)
+	}
+	names := gen.PodmanRemoveSecrets(e, unit)
+	out, rerr := runner.PodmanRemove(bg(), r, sc, []string{gen.PodmanServiceName(p.Name)}, []string{unitFile})
+	so, serr2 := runner.PodmanSecretRemove(bg(), r, p.CommandLine(), names, o.approvals)
+	out += so
+	if rerr == nil {
+		rerr = serr2
+	}
+	return report(o.action, tgtPodman, out, rerr)
+}

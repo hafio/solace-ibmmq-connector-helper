@@ -1,6 +1,39 @@
 package spec
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/hafio/go-deploy-utility/envblock"
+)
+
+// imageOf is a top-level image of registry, name and tag, without an account.
+func imageOf(registry, name, tag string) *Image {
+	return &Image{Image: envblock.Image{ImageRef: envblock.ImageRef{Registry: registry, Name: name, Tag: tag}}}
+}
+
+// TestParseEnvImageBlock pins the keys of the top-level image block, the
+// module's own: registry, name and tag, and the registry account as two
+// literal/variable pairs.
+func TestParseEnvImageBlock(t *testing.T) {
+	e, err := ParseEnv([]byte(`image:
+  registry: registry.internal:5000
+  name: team/connector
+  tag: 3.2.0
+  user: svc
+  passEnv: REG_PASS
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := envblock.Image{User: "svc", PassEnv: "REG_PASS"}
+	want.ImageRef = envblock.ImageRef{Registry: "registry.internal:5000", Name: "team/connector", Tag: "3.2.0"}
+	if e.Image == nil || e.Image.Image != want {
+		t.Errorf("image = %+v, want %+v", e.Image, want)
+	}
+	if e.Image.UserCred() != (Cred{Literal: "svc"}) || e.Image.PassCred() != (Cred{EnvVar: "REG_PASS"}) {
+		t.Errorf("credentials = %+v / %+v", e.Image.UserCred(), e.Image.PassCred())
+	}
+}
 
 // TestImageRef covers assembling the reference every platform pulls. The digest
 // case is the one worth pinning: a sha256: tag has to join with '@', because
@@ -12,12 +45,12 @@ func TestImageRef(t *testing.T) {
 		img  *Image
 		want string
 	}{
-		{"hub image, namespace in the name", &Image{Name: "solace/connector", Tag: "2.14.1"}, "solace/connector:2.14.1"},
-		{"private registry", &Image{Repo: "registry.internal:5000", Name: "team/connector", Tag: "2.14.1"}, "registry.internal:5000/team/connector:2.14.1"},
-		{"digest joins with @", &Image{Name: "connector", Tag: "sha256:abc123"}, "connector@sha256:abc123"},
-		{"trailing slash on repo is not doubled", &Image{Repo: "registry.internal/", Name: "connector", Tag: "1"}, "registry.internal/connector:1"},
-		{"no tag (validate rejects it; Ref still renders)", &Image{Name: "connector"}, "connector"},
-		{"no name at all", &Image{Tag: "1"}, ""},
+		{"hub image, namespace in the name", imageOf("", "solace/connector", "2.14.1"), "solace/connector:2.14.1"},
+		{"private registry", imageOf("registry.internal:5000", "team/connector", "2.14.1"), "registry.internal:5000/team/connector:2.14.1"},
+		{"digest joins with @", imageOf("", "connector", "sha256:abc123"), "connector@sha256:abc123"},
+		{"trailing slash on the registry is not doubled", imageOf("registry.internal/", "connector", "1"), "registry.internal/connector:1"},
+		{"no tag (validate rejects it; Ref still renders)", imageOf("", "connector", ""), "connector"},
+		{"no name at all", imageOf("", "", "1"), ""},
 		{"nil", nil, ""},
 	}
 	for _, tt := range tests {
@@ -38,16 +71,16 @@ func TestImageRelease(t *testing.T) {
 		major, minor int
 		ok           bool
 	}{
-		{"full version", &Image{Tag: "3.2.0"}, 3, 2, true},
-		{"older release", &Image{Tag: "2.14.1"}, 2, 14, true},
-		{"two parts", &Image{Tag: "3.10"}, 3, 10, true},
-		{"suffix after the minor", &Image{Tag: "3.2.4-rc1"}, 3, 2, true},
-		{"name is not checked", &Image{Name: "mirror/other", Tag: "3.3.0"}, 3, 3, true},
-		{"digest", &Image{Tag: "sha256:abc123"}, 0, 0, false},
-		{"latest", &Image{Tag: "latest"}, 0, 0, false},
-		{"v prefix", &Image{Tag: "v1"}, 0, 0, false},
-		{"major only", &Image{Tag: "3"}, 0, 0, false},
-		{"missing minor", &Image{Tag: "3."}, 0, 0, false},
+		{"full version", imageOf("", "", "3.2.0"), 3, 2, true},
+		{"older release", imageOf("", "", "2.14.1"), 2, 14, true},
+		{"two parts", imageOf("", "", "3.10"), 3, 10, true},
+		{"suffix after the minor", imageOf("", "", "3.2.4-rc1"), 3, 2, true},
+		{"name is not checked", imageOf("", "mirror/other", "3.3.0"), 3, 3, true},
+		{"digest", imageOf("", "", "sha256:abc123"), 0, 0, false},
+		{"latest", imageOf("", "", "latest"), 0, 0, false},
+		{"v prefix", imageOf("", "", "v1"), 0, 0, false},
+		{"major only", imageOf("", "", "3"), 0, 0, false},
+		{"missing minor", imageOf("", "", "3."), 0, 0, false},
 		{"empty", &Image{}, 0, 0, false},
 		{"nil", nil, 0, 0, false},
 	}
@@ -61,71 +94,53 @@ func TestImageRelease(t *testing.T) {
 	}
 }
 
-// TestImageRegistry pins the auths key credentials are stored under. The Docker
-// Hub case matters because the key is the historical v1 URL, not a hostname --
-// get it wrong and the kubelet looks up credentials that are not there.
+// TestImageAuthRegistry pins the auths key credentials are stored under. The
+// Docker Hub case matters because the key is the historical v1 URL, not a
+// hostname -- get it wrong and the kubelet looks up credentials that are not
+// there.
 //
 // A Hub namespace must never reach this: solace/connector puts "solace" in the
-// name, so Repo stays empty and the lookup falls back to Hub.
-func TestImageRegistry(t *testing.T) {
+// name, so the registry stays empty and the lookup falls back to Hub.
+func TestImageAuthRegistry(t *testing.T) {
 	tests := []struct {
 		name string
 		img  *Image
 		want string
 	}{
-		{"no repo means Docker Hub", &Image{Name: "solace/connector", Tag: "1"}, DefaultRegistry},
+		{"no registry means Docker Hub", imageOf("", "solace/connector", "1"), DefaultRegistry},
 		{"nil", nil, DefaultRegistry},
-		{"private registry with a port", &Image{Repo: "registry.internal:5000", Name: "c", Tag: "1"}, "registry.internal:5000"},
-		{"trailing slash trimmed", &Image{Repo: "registry.internal/", Name: "c", Tag: "1"}, "registry.internal"},
+		{"private registry with a port", imageOf("registry.internal:5000", "c", "1"), "registry.internal:5000"},
+		{"trailing slash trimmed", imageOf("registry.internal/", "c", "1"), "registry.internal"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := tt.img.Registry(); got != tt.want {
-				t.Errorf("Registry() = %q, want %q", got, tt.want)
+			if got := tt.img.AuthRegistry(); got != tt.want {
+				t.Errorf("AuthRegistry() = %q, want %q", got, tt.want)
 			}
 		})
 	}
 }
 
-// TestRetiredPerPlatformImageStillParses pins the mechanism behind the loud
-// error: the fields stay on the structs so a stale env.yaml is caught by
-// validate. Deleting them would make yaml drop the key silently and deploy an
-// image the operator never chose.
-func TestRetiredPerPlatformImageStillParses(t *testing.T) {
-	e, err := ParseEnv([]byte("docker:\n  image: old\npodman:\n  image: old\nkubernetes:\n  deployment:\n    name: c\n    namespace: n\n    image: old\n"))
-	if err != nil {
-		t.Fatal(err)
+// TestImagePullAccount pins the registry account as the Cred pairs every other
+// credential uses, and HasPullAccount, which is true when any half of either
+// pair is stated -- the material the image-pull Secret is built from. All three
+// are nil-safe.
+func TestImagePullAccount(t *testing.T) {
+	var none *Image
+	if !none.UserCred().Empty() || !none.PassCred().Empty() || none.HasPullAccount() {
+		t.Error("a nil image must have no account")
 	}
-	if e.Docker.Image != "old" || e.Podman.Image != "old" || e.Kubernetes.Deployment.Image != "old" {
-		t.Errorf("the retired keys must still parse so validate can reject them: %q / %q / %q",
-			e.Docker.Image, e.Podman.Image, e.Kubernetes.Deployment.Image)
+	if imageOf("", "c", "1").HasPullAccount() {
+		t.Error("an image without user or pass must have no account")
 	}
-}
-
-// TestImagePullSecretCreateDefaultsFalse pins the safe default: naming a Secret
-// references one the operator manages, and only an explicit create has the tool
-// build it. Defaulting the other way would overwrite a Secret it did not make.
-func TestImagePullSecretCreateDefaultsFalse(t *testing.T) {
-	e, err := ParseEnv([]byte("kubernetes:\n  deployment:\n    name: c\n    namespace: n\n  secrets:\n    image-pull:\n      name: regcred\n"))
-	if err != nil {
-		t.Fatal(err)
+	for _, img := range []envblock.Image{{User: "u"}, {UserEnv: "U"}, {Pass: "p"}, {PassEnv: "P"}} {
+		i := &Image{Image: img}
+		if !i.HasPullAccount() {
+			t.Errorf("%+v: HasPullAccount() = false, want true", img)
+		}
 	}
-	ip := e.Kubernetes.Secrets.ImagePull
-	if ip == nil {
-		t.Fatal("image-pull block should parse")
-	}
-	if ip.Name != "regcred" {
-		t.Errorf("name = %q", ip.Name)
-	}
-	if ip.Create {
-		t.Error("create must default to false when the key is absent")
-	}
-
-	e2, err := ParseEnv([]byte("kubernetes:\n  deployment:\n    name: c\n    namespace: n\n  secrets:\n    image-pull:\n      name: regcred\n      create: true\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !e2.Kubernetes.Secrets.ImagePull.Create {
-		t.Error("create: true must be honoured")
+	both := &Image{Image: envblock.Image{User: "u", UserEnv: "U", Pass: "p", PassEnv: "P"}}
+	if both.UserCred() != (Cred{Literal: "u", EnvVar: "U"}) || both.PassCred() != (Cred{Literal: "p", EnvVar: "P"}) {
+		t.Errorf("UserCred/PassCred = %+v / %+v", both.UserCred(), both.PassCred())
 	}
 }

@@ -191,7 +191,7 @@ func TestConfigIsWhatDeployShips(t *testing.T) {
 		r.Env = &gen.File{Name: "env.yaml", Data: append(append([]byte(nil), req.Env.Data...), section...)}
 		return r
 	}
-	plan, errs, _ := gen.GeneratePodman(withSection("podman:\n  command: podman\n  name: c\n"), res)
+	plan, errs, _ := gen.GeneratePodman(withSection("podman:\n  name: c\n"), res)
 	if len(errs) > 0 {
 		t.Fatalf("podman: %v", errs)
 	}
@@ -204,7 +204,7 @@ func TestConfigIsWhatDeployShips(t *testing.T) {
 	if shipped == nil || shipped.Data != cfg {
 		t.Errorf("podman ships a different application.yml than generate config writes")
 	}
-	dp, errs, _ := gen.GenerateDocker(withSection("docker:\n  command: docker\n  name: c\n"), res)
+	dp, errs, _ := gen.GenerateDocker(withSection("docker:\n  cli: docker\n  name: c\n"), res)
 	if len(errs) > 0 {
 		t.Fatalf("docker: %v", errs)
 	}
@@ -321,7 +321,7 @@ func configMapDoc(appYAML string, withLogback bool) string {
 // credDoc lists every credential the golden spec's config references, in
 // first-use order: the two mq-conn-1 positions, the two shared store
 // passwords (referenced first by the mq-conn-1 bundle), prod-solace,
-// mq-archive and sol-conn-1. The leader-election session adds nothing: it
+// mq-archive and sol-conn-1. The leaderElection session adds nothing: it
 // conn-refs prod-solace, so it reuses that binder's two names rather than
 // mounting the same value a second time. The
 // golden spec configures no operator security.users, so the reserved
@@ -333,7 +333,7 @@ func configMapDoc(appYAML string, withLogback bool) string {
 // (MQ_CONN_1_USER, PROD_SOLACE_CLIENT_USERNAME, ...), while every password is
 // -env and is keyed by the host variable the spec names -- so SOL_PASSWORD, not
 // PROD_SOLACE_CLIENT_PASSWORD. That is what makes this list reproducible by hand
-// for a `credentials.existing` Secret: the keys are read straight off the spec.
+// for a `secrets.credentials.existing` Secret: the keys are read straight off the spec.
 // The values are the literal text and the six t.Setenv values set by
 // setGoldenCredEnv respectively.
 const credDoc = `apiVersion: v1
@@ -427,7 +427,7 @@ spec:
 // two directories the connector's spring.config.import configtree names, S3: no secret in an env var a
 // child process or crash dump could see) -- and automountServiceAccountToken
 // is always false regardless of credsSecret (the connector never calls the
-// Kubernetes API). The pod runs as the default non-root run-as with the
+// Kubernetes API). The pod runs as the default non-root identity with the
 // posture every pod carries.
 func deploymentDoc(credsSecret string, stores, syslog, libs bool) string {
 	var b strings.Builder
@@ -555,20 +555,21 @@ spec:
 }
 
 // kubeNoSecrets is a full kubernetes: section with no syslog or libs, and no
-// Secret the tool creates: the credentials Secret, which the config's ${...}
-// references require, is the operator's own.
+// Secret the tool creates but the stores: the credentials Secret, which the
+// config's ${...} references require, is the operator's own.
 const kubeNoSecrets = `kubernetes:
-  command: kubectl
-  deployment:
-    name: solmq-connector
-    namespace: solace-connectors
-    replicas: 2
-    resources:
-      cpu: "1"
-      memory: 1Gi
+  cli: kubectl
+  name: solmq-connector
+  namespace: solace-connectors
+  replicas: 2
+  resources:
+    cpu: "1"
+    memory: 1Gi
   service:
-    enabled: true
-    port: 8090
+    ports:
+    - name: management
+      port: 8090
+      targetPort: 8090
   secrets:
     credentials:
       existing: their-creds

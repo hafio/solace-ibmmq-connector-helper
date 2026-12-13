@@ -73,10 +73,13 @@ type Resolver struct {
 	// Tests pin it; empty means runtime.GOOS.
 	GOOS string
 	// Approvals are the operator's --allow-command approvals for this run,
-	// threaded into every command-field check. The zero value approves nothing,
+	// threaded into every command-line check. The zero value approves nothing,
 	// which is what `generate` and `validate` use, so an exotic command validates
 	// clean only at deploy time.
 	Approvals execguard.Approvals
+	// Home returns the home directory a leading ~ in a path key expands to
+	// (spec.LoadEnv; CLI: os.UserHomeDir). Nil fails such a path.
+	Home func() (string, error)
 }
 
 func (res Resolver) now() time.Time {
@@ -181,7 +184,7 @@ func Validate(r Request, res Resolver) (errs, warns []Issue) {
 		errs, warns = append(errs, serrs...), append(warns, swarns...)
 		if k := e.Kubernetes; k != nil {
 			status := statusscript.Render(e.Defaults.EffectiveManagementPort(), spec.StatusUserName)
-			if err := kubeConfigMapSizeError(k.Deployment.Name+spec.ConfigMapSuffix, b.appYAML, status, syslogXML(&e.Defaults)); err != nil {
+			if err := kubeConfigMapSizeError(k.Name+spec.ConfigMapSuffix, b.appYAML, status, syslogXML(&e.Defaults)); err != nil {
 				errs = append(errs, Issue{File: fileEnv, Msg: err.Error()})
 			}
 		}
@@ -197,25 +200,19 @@ const statusPasswordPlaceholder = "validate-only-placeholder"
 // Credentials/stores are resolved and embedded (stringData/base64), so this is
 // the same rendered output the deploy path applies.
 //
-// res.Approvals threads the --allow-command approvals into the kubernetes.command
-// allowlist check; plain `generate kubernetes` leaves it empty, so an exotic
+// res.Approvals threads the --allow-command approvals into the kubernetes
+// command-line check; plain `generate kubernetes` leaves it empty, so an exotic
 // command validates clean only at deploy time.
 // KubeOpts steers the kubernetes render, mirroring PodmanOpts rather than
 // widening the signature every time a caller needs a variant.
 type KubeOpts struct {
-	// Teardown renders the set for `delete -f -`: no Namespace document, and the
-	// manifest carrying a Namespace, piped to `kubectl delete -f -`, takes the
-	// namespace and everything else living in it. Nothing is resolved for it:
-	// every Secret is rendered by name alone (deploy.Input.Teardown), so remove
-	// needs no exported credential and no store source.
-	Teardown bool
 	// OmitNamespace renders a deploy without the Namespace document
 	// (deploy.Input.OmitNamespace), for a caller that creates the namespace on its
 	// own only when it is absent. `generate kubernetes` leaves it false.
 	OmitNamespace bool
 	// Written, when non-nil, receives the objects the rendered set writes, by kind
 	// and name (deploy.Written), for the permission probes that run before the
-	// apply or the delete.
+	// apply.
 	Written *[]nsgate.Object
 	// Probes, when non-nil, receives the Secrets the rendered pod reads but the
 	// tool does not write -- each operator Secret a store names
@@ -248,7 +245,6 @@ func GenerateKubernetes(r Request, res Resolver, opts KubeOpts) (out string, err
 		ExtraHosts:      e.ExtraHosts,
 		Kube:            k,
 		CheckKubernetes: true,
-		Teardown:        opts.Teardown,
 		Env:             res.Env,
 		AllowCommands:   res.Approvals,
 	})
@@ -270,45 +266,41 @@ func GenerateKubernetes(r Request, res Resolver, opts KubeOpts) (out string, err
 		return "", []Issue{{File: fileEnv, Msg: err.Error()}}, warns
 	}
 
-	runAs, rerrs := runAsOf("kubernetes", k.RunAs)
-	if rerrs != nil {
-		return "", rerrs, warns
+	// validate.Run has reported a pair the module refuses, so this fails only
+	// for a caller that skipped it.
+	runAs, err := k.RunAsID()
+	if err != nil {
+		return "", []Issue{{File: fileEnv, Msg: "kubernetes.containerSecurity: " + err.Error()}}, warns
 	}
-	in := deploy.Input{Kube: k, Defaults: &e.Defaults, Syslog: e.Defaults.Syslog, Teardown: opts.Teardown,
+	in := deploy.Input{Kube: k, Image: e.Image, Defaults: &e.Defaults, Syslog: e.Defaults.Syslog,
 		OmitNamespace: opts.OmitNamespace}
-	switch {
-	case opts.Teardown:
-		// Delete needs names only: no credential is resolved, no store opened.
-		if name, _ := k.ImagePullSecretName(); name != "" {
-			in.ImagePull = &deploy.PullSecret{Name: name}
-		}
-	default:
-		if c := k.Secrets.Credentials; c != nil && c.Create != nil {
-			kvs, err := ResolveCredentials(b.model.Secrets, res)
-			if err != nil {
-				return "", []Issue{{File: fileEnv, Msg: err.Error()}}, warns
-			}
-			in.CredKVs = kvs
-		}
-		files, sw, err := resolveStores(b.model.Stores, e.Defaults.TLS, res)
-		warns = append(warns, sw...)
+	// The tool builds the credentials Secret from the config's own credentials
+	// unless the operator names one they manage.
+	if _, created := k.CredentialsSecretName(); created && len(b.model.Secrets) > 0 {
+		kvs, err := ResolveCredentials(b.model.Secrets, res)
 		if err != nil {
 			return "", []Issue{{File: fileEnv, Msg: err.Error()}}, warns
 		}
-		in.Stores = files
-		if name, created := k.ImagePullSecretName(); name != "" {
-			ps, err := resolvePullSecret(name, created, e.Image, res)
-			if err != nil {
-				return "", []Issue{{File: fileEnv, Msg: err.Error()}}, warns
-			}
-			in.ImagePull = ps
+		in.CredKVs = kvs
+	}
+	files, sw, err := resolveStores(b.model.Stores, e.Defaults.TLS, res)
+	warns = append(warns, sw...)
+	if err != nil {
+		return "", []Issue{{File: fileEnv, Msg: err.Error()}}, warns
+	}
+	in.Stores = files
+	if name, created := k.ImagePullSecretName(e.Image); name != "" {
+		ps, err := resolvePullSecret(name, created, e.Image, res)
+		if err != nil {
+			return "", []Issue{{File: fileEnv, Msg: err.Error()}}, warns
 		}
+		in.ImagePull = ps
 	}
 	if opts.Probes != nil {
 		*opts.Probes = secretProbes(k, b.model)
 	}
 	in.Instance = deploy.Instance{
-		Name:         k.Deployment.Name,
+		Name:         k.Name,
 		Image:        e.Image.Ref(),
 		Timezone:     e.Timezone,
 		AppYAML:      b.appYAML,
@@ -318,10 +310,8 @@ func GenerateKubernetes(r Request, res Resolver, opts KubeOpts) (out string, err
 		ExtraHosts:   e.ExtraHosts,
 		RunAs:        runAs,
 	}
-	if !opts.Teardown {
-		if err := kubeConfigMapSizeError(k.Deployment.Name+spec.ConfigMapSuffix, b.appYAML, in.Instance.StatusScript, syslogXML(&e.Defaults)); err != nil {
-			return "", []Issue{{File: fileEnv, Msg: err.Error()}}, warns
-		}
+	if err := kubeConfigMapSizeError(k.Name+spec.ConfigMapSuffix, b.appYAML, in.Instance.StatusScript, syslogXML(&e.Defaults)); err != nil {
+		return "", []Issue{{File: fileEnv, Msg: err.Error()}}, warns
 	}
 	if opts.Written != nil {
 		*opts.Written = deploy.Written(in)
@@ -409,8 +399,8 @@ func StoreField(store string) string { return "tls.stores." + store + ".existing
 // application.yml inlined under compose configs:). Store/libs host paths are
 // resolved to absolute so the compose is portable regardless of cwd.
 //
-// res.Approvals threads the --allow-command approvals into the docker.command
-// allowlist check; plain `generate docker` leaves it empty.
+// res.Approvals threads the --allow-command approvals into the docker
+// command-line check; plain `generate docker` leaves it empty.
 func GenerateDocker(r Request, res Resolver) (plan DockerPlan, errs, warns []Issue) {
 	wfs, e, pissues, ewarns := parse(r, res)
 	d := e.Docker
@@ -437,7 +427,7 @@ func GenerateDocker(r Request, res Resolver) (plan DockerPlan, errs, warns []Iss
 		return DockerPlan{}, []Issue{{File: fileEnv, Msg: err.Error()}}, warns
 	}
 
-	runAs, rerrs := runAsOf("docker", d.RunAs)
+	runAs, rerrs := runAsOf("docker", spec.NormalizeRunAs(d.RunAs))
 	if rerrs != nil {
 		return DockerPlan{}, rerrs, warns
 	}
@@ -469,11 +459,13 @@ func GenerateDocker(r Request, res Resolver) (plan DockerPlan, errs, warns []Iss
 	return DockerPlan{Compose: dockergen.Render(in), Secrets: b.model.Secrets, RunAs: runAs, Mounts: hostMounts(sm, lm), Stores: stores, Existing: existing, Digest: digest, Image: e.Image.Ref()}, nil, warns
 }
 
-// resolvePullSecret turns the image-pull block into the wiring deploy renders.
-// A reference-only block resolves to the name alone -- deploy then emits the
-// imagePullSecrets entry and no Secret, so the one the operator manages is left
-// untouched. create additionally reads the registry password here and builds
-// the payload, keeping deploy pure and the value inside this call.
+// resolvePullSecret turns the image-pull Secret into the wiring deploy renders.
+// A Secret the operator manages (kubernetes.secrets.imagePull.existing, which
+// the module's check refuses beside a registry account) resolves to the name
+// alone -- deploy then emits the imagePullSecrets entry and no Secret, so
+// theirs is left untouched. One the tool builds (create, from the
+// registry account in the image block) additionally reads the account here and
+// builds the payload, keeping deploy pure and the value inside this call.
 func resolvePullSecret(name string, create bool, img *spec.Image, res Resolver) (*deploy.PullSecret, error) {
 	out := &deploy.PullSecret{Name: name}
 	if !create {
@@ -484,7 +476,7 @@ func resolvePullSecret(name string, create bool, img *spec.Image, res Resolver) 
 	// skipped it. The guard makes that an error rather than a Secret built from
 	// an empty account.
 	if user.Empty() || pass.Empty() {
-		return nil, fmt.Errorf("kubernetes.secrets.image-pull.create needs image.user and image.pass (or their -env forms)")
+		return nil, fmt.Errorf("the image-pull Secret is built from image.user and image.pass (or image.userEnv and image.passEnv), and one of them is not set")
 	}
 	// Resolved through the same path as every other credential, so a literal
 	// passes through, an -env form is read from the environment, and an unset
@@ -496,7 +488,7 @@ func resolvePullSecret(name string, create bool, img *spec.Image, res Resolver) 
 	if err != nil {
 		return nil, err
 	}
-	doc, err := dockerConfigJSON(img.Registry(), kvs[0].Val, kvs[1].Val)
+	doc, err := dockerConfigJSON(img.AuthRegistry(), kvs[0].Val, kvs[1].Val)
 	if err != nil {
 		return nil, fmt.Errorf("building the image-pull secret: %w", err)
 	}
@@ -542,8 +534,8 @@ func stableNames(refs []consolidate.SecretRef) []string {
 // PodmanFile is one file the quadlet unit mounts out of podman's secret store
 // rather than from the host: a rendered document, carried whole in Data, or a
 // TLS store -- an existing one named by Source, a created one by Build -- read
-// or built only when deploy loads it (ResolvePodmanFiles); generate and remove
-// never open a store.
+// or built only when deploy loads it (ResolvePodmanFiles); generate never opens
+// a store, and remove builds no plan.
 type PodmanFile struct {
 	StoreName string      // the secret's name in podman's store: <name>-<document>, or <name>-tls-<store>
 	Data      string      // a rendered document; empty for a store
@@ -586,8 +578,9 @@ const (
 // PodmanFileSecretNames lists every document secret an instance can own,
 // mounted by its current spec or not: deploy deletes the ones it no longer
 // mounts, and remove deletes them all. Store secrets are named after stores the
-// spec may no longer define, so they cannot be listed from it; deploy and remove
-// read them from the instance's own unit instead (PodmanUnitStoreSecrets).
+// spec may no longer define, so they cannot be listed from it; deploy reads them
+// from the instance's own unit instead (PodmanUnitStoreSecrets), and remove reads
+// every secret of the unit (PodmanUnitSecrets).
 func PodmanFileSecretNames(container string) []string {
 	suffixes := []string{podmanAppYAMLSuffix, podmanStatusSuffix, podmanLogbackSuffix}
 	out := make([]string, 0, len(suffixes))
@@ -609,7 +602,21 @@ func PodmanStoreSecretName(container, store string) string {
 // scanning podman's store by prefix, is what keeps another instance whose name
 // happens to start the same way out of the result.
 func PodmanUnitStoreSecrets(unit, container string) []string {
-	prefix := PodmanStoreSecretName(container, "")
+	return unitSecrets(unit, PodmanStoreSecretName(container, ""))
+}
+
+// PodmanUnitSecrets returns every secret a previously written unit for
+// container mounts that is named after the container -- its credentials, its
+// documents and its stores -- in the order of the unit's Secret= lines: what
+// remove deletes from podman's store, read from the instance's own unit by name,
+// since the credentials' names come from a config remove does not read.
+func PodmanUnitSecrets(unit, container string) []string {
+	return unitSecrets(unit, PodmanSecretStoreName(container, ""))
+}
+
+// unitSecrets returns the names of a unit's Secret= lines that start with prefix
+// and run past it.
+func unitSecrets(unit, prefix string) []string {
 	var out []string
 	for _, line := range strings.Split(unit, "\n") {
 		v, ok := strings.CutPrefix(strings.TrimSpace(line), "Secret=")
@@ -694,7 +701,7 @@ func ResolvePodmanFiles(files []PodmanFile, res Resolver) ([]KV, []Issue, error)
 // documents and stores it mounts are returned on the plan for deploy to load
 // into podman's secret store; nothing is read from or written to the host here.
 //
-// res.Approvals threads the --allow-command approvals into the podman.command
+// res.Approvals threads the --allow-command approvals into the podman command
 // allowlist check; plain `generate podman` leaves it empty.
 func GeneratePodman(r Request, res Resolver) (plan PodmanPlan, errs, warns []Issue) {
 	wfs, e, pissues, ewarns := parse(r, res)
@@ -723,7 +730,7 @@ func GeneratePodman(r Request, res Resolver) (plan PodmanPlan, errs, warns []Iss
 	}
 
 	plan.Secrets = b.model.Secrets
-	runAs, rerrs := runAsOf("podman", p.RunAs)
+	runAs, rerrs := runAsOf("podman", spec.NormalizeRunAs(p.RunAs))
 	if rerrs != nil {
 		return PodmanPlan{}, rerrs, warns
 	}
@@ -781,14 +788,14 @@ func GeneratePodman(r Request, res Resolver) (plan PodmanPlan, errs, warns []Iss
 	return plan, nil, warns
 }
 
-// runAsOf parses a platform section's run-as for its renderer. validate.Run
+// runAsOf parses a platform section's runAs for its renderer. validate.Run
 // has already refused every value ParseRunAs rejects, so a failure here means a
 // caller rendered without validating -- reported as an issue rather than
 // rendered as the zero identity, which would be root.
 func runAsOf(section, raw string) (spec.RunAsID, []Issue) {
 	id, err := spec.ParseRunAs(raw)
 	if err != nil {
-		return spec.RunAsID{}, []Issue{{File: fileEnv, Msg: fmt.Sprintf("%s.run-as %q: %v", section, raw, err)}}
+		return spec.RunAsID{}, []Issue{{File: fileEnv, Msg: fmt.Sprintf("%s.runAs %q: %v", section, raw, err)}}
 	}
 	return id, nil
 }
@@ -1095,17 +1102,14 @@ func parse(r Request, res Resolver) (wfs []spec.Workflow, e *spec.Env, issues, w
 	if r.Env != nil {
 		data = r.Env.Data
 	}
-	pe, err := spec.ParseEnv(data)
+	// The strict decode, the tool's defaults and the ~ step; the module's check
+	// and the tool's own rules follow in validate.Run. A ${VAR} is passed on as
+	// written: a field with a grammar refuses it there.
+	pe, err := spec.LoadEnv(data, res.Home)
 	if err != nil {
 		issues = append(issues, Issue{File: fileEnv, Msg: err.Error()})
 		pe, _ = spec.ParseEnv(nil) // fall back to a defaulted env so downstream code has a value
 	}
-	spec.Expand(spec.Expander{
-		Lookup: res.Env,
-		Warn: func(format string, a ...any) {
-			warns = append(warns, Issue{File: fileEnv, Msg: fmt.Sprintf(format, a...)})
-		},
-	}, pe, wfs)
 	return wfs, pe, issues, warns
 }
 

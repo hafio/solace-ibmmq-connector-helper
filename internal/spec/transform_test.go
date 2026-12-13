@@ -2,6 +2,7 @@ package spec
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -170,25 +171,29 @@ transform-headers:
 }
 
 // TestMisplacedEnvTransforms covers env.yaml, where no transform belongs at
-// all: a transform is per workflow. Its top level and each connection, with
-// that connection's solace:/mq: block, are scanned -- through both ParseEnv
-// and ParseDefaults, so the two cannot disagree.
+// all: a transform is per workflow. A solace: or mq: block keeps the keys it
+// does not read as connector properties, so a transform there would ride along
+// as one; the scan reports it instead -- through both ParseEnv and
+// ParseDefaults, so the two cannot disagree. At the top level and directly
+// under a connection the strict decode refuses a transform key, and its error
+// tells where a transform belongs -- the words validate gives for one inside a
+// block -- with no unknown-key remedy unless an unknown key is refused with it.
+// A transform key anywhere else no struct reads it (under docker:) stays an
+// unknown key.
 func TestMisplacedEnvTransforms(t *testing.T) {
-	doc := []byte(`transform:
-  expressions: []
-transform-headers:
-  expressions: {a: b}
-connections:
+	doc := []byte(`connections:
   sol:
-    transform: x
     solace:
       host: tcp://b
-      transform-headers: {expressions: {a: b}}
+      transform-headers:
+        expressions:
+          a: b
   mq1:
     mq:
       conn-name: h(1414)
+      transform: x
 `)
-	want := []string{"transform", "transform-headers", "connections.sol.transform", "connections.sol.solace.transform-headers"}
+	want := []string{"connections.sol.solace.transform-headers", "connections.mq1.mq.transform"}
 	e, err := ParseEnv(doc)
 	if err != nil {
 		t.Fatalf("ParseEnv: %v", err)
@@ -202,6 +207,31 @@ connections:
 	}
 	if !reflect.DeepEqual(d.MisplacedTransforms, want) {
 		t.Errorf("ParseDefaults misplaced = %v, want %v", d.MisplacedTransforms, want)
+	}
+
+	const remedy = "A key this tool does not read is refused"
+	for _, refused := range []struct{ doc, path string }{
+		{"transform:\n  expressions:\n    a: b\n", "line 1: transform"},
+		{"transform-headers:\n  expressions:\n    a: b\n", "line 1: transform-headers"},
+		{"connections:\n  sol:\n    transform: x\n    solace:\n      host: tcp://b\n", "line 3: connections.sol.transform"},
+	} {
+		want := refused.path + " is not read here: a transform belongs to one workflow, so write transform: (or the deprecated transform-headers:) at the top level of each workflow file it applies to"
+		_, err := ParseEnv([]byte(refused.doc))
+		if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), remedy) || strings.Contains(err.Error(), "not one this tool reads") {
+			t.Errorf("ParseEnv(%q) error = %v, want only %q", refused.doc, err, want)
+		}
+		if _, err := ParseDefaults([]byte(refused.doc)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("ParseDefaults(%q) error = %v, want %q", refused.doc, err, want)
+		}
+	}
+	_, err = ParseEnv([]byte("transform: x\nbogus: 1\n"))
+	if err == nil || !strings.Contains(err.Error(), "line 1: transform is not read here") ||
+		!strings.Contains(err.Error(), "line 2: the key bogus is not one this tool reads here") || !strings.Contains(err.Error(), remedy) {
+		t.Errorf("a transform with an unknown key must carry both texts and the remedy, got %v", err)
+	}
+	_, err = ParseEnv([]byte("docker:\n  transform: x\n"))
+	if err == nil || !strings.Contains(err.Error(), "line 2: the key transform is not one this tool reads here") || strings.Contains(err.Error(), "is not read here") {
+		t.Errorf("a transform key under docker: stays an unknown key, got %v", err)
 	}
 
 	clean, err := ParseEnv([]byte("timezone: UTC\nconnections:\n  sol:\n    solace:\n      host: tcp://b\n"))

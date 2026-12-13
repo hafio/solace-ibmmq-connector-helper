@@ -2,6 +2,7 @@ package consolidate
 
 import (
 	"regexp"
+	"slices"
 	"testing"
 
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
@@ -252,5 +253,37 @@ func TestGeneratedSecretNamesStayOutOfChildEnvDanger(t *testing.T) {
 	// to the fixture could silently retire one of them.
 	if literals == 0 || envs == 0 {
 		t.Errorf("fixture produced %d literal and %d -env secrets; it must exercise both naming paths", literals, envs)
+	}
+}
+
+// TestEnvCredentialNames pins the mount names remove derives from env.yaml alone:
+// each connection's username and password in connection-name order (a literal
+// under the name its binder gives it, the sanitized connection name; an -env one
+// under its variable), an inline leader-election session's, each management
+// user's password and each store's password in store-name order -- an unset
+// position contributing nothing and a name met twice listed once.
+func TestEnvCredentialNames(t *testing.T) {
+	d := &spec.Defaults{
+		Connections: map[string]spec.Side{
+			"prod-solace": {System: spec.SystemSolace, ClientUser: "connector", ClientPassEnv: "SOL_PASSWORD"},
+			"mq.archive":  {System: spec.SystemMQ, User: "app", Password: "secret"},
+			"bare":        {System: spec.SystemSolace, Host: "tcp://b:55555"},
+		},
+		LeaderElection: spec.LeaderElection{Session: &spec.Side{System: spec.SystemSolace, ClientUserEnv: "LE_USER", ClientPassEnv: "SOL_PASSWORD"}},
+		Security:       spec.Security{Users: []spec.User{{Name: "ops", Password: "pw"}, {Name: "viewer"}}},
+		TLS:            spec.TLSConfig{Stores: map[string]*spec.Store{"ts": {PasswordEnv: "TS_PW"}, "ks": {Password: "lit"}, "none": {}}},
+	}
+	want := []string{
+		"_GEN_MQ_ARCHIVE_USER", "_GEN_MQ_ARCHIVE_PASSWORD",
+		"_GEN_PROD_SOLACE_CLIENT_USERNAME", "SOL_PASSWORD",
+		"LE_USER",
+		"_GEN_SECURITY_USER_OPS_PASSWORD",
+		"_GEN_TLS_KS_PASSWORD", "TS_PW",
+	}
+	if got := EnvCredentialNames(d); !slices.Equal(got, want) {
+		t.Errorf("EnvCredentialNames = %q, want %q", got, want)
+	}
+	if got := EnvCredentialNames(&spec.Defaults{}); got != nil {
+		t.Errorf("a file stating no credential names none, got %q", got)
 	}
 }

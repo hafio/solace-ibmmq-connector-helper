@@ -168,7 +168,7 @@ func TestCreatedStoresOnEachPlatform(t *testing.T) {
 		return storeFiles(map[string][]byte{"./ca.pem": certfixture.PEM(ca)})(p)
 	}}
 
-	kube := "kubernetes:\n  command: kubectl\n  deployment:\n    name: c\n    namespace: ns\n  secrets:\n    credentials:\n      create: true\n"
+	kube := "kubernetes:\n  cli: kubectl\n  name: c\n  namespace: ns\n"
 	first, errs, _ := GenerateKubernetes(createdEnv(kube), res, KubeOpts{})
 	if len(errs) > 0 {
 		t.Fatalf("kubernetes: %v", errs)
@@ -204,7 +204,7 @@ func TestCreatedStoresOnEachPlatform(t *testing.T) {
 		t.Errorf("want no tool stores Secret and the operator's projected:\n%s", out)
 	}
 
-	plan, errs, _ := GeneratePodman(createdEnv("podman:\n  command: podman\n  name: c\n"), res)
+	plan, errs, _ := GeneratePodman(createdEnv("podman:\n  name: c\n"), res)
 	if len(errs) > 0 {
 		t.Fatalf("podman: %v", errs)
 	}
@@ -225,7 +225,7 @@ func TestCreatedStoresOnEachPlatform(t *testing.T) {
 		t.Errorf("the podman secret is not the built truststore: %v", err)
 	}
 
-	dp, errs, _ := GenerateDocker(createdEnv("docker:\n  command: docker\n  name: c\n"), res)
+	dp, errs, _ := GenerateDocker(createdEnv("docker:\n  cli: docker\n  name: c\n"), res)
 	if len(errs) > 0 {
 		t.Fatalf("docker: %v", errs)
 	}
@@ -260,12 +260,12 @@ func TestCreatedStoreWarningsSurface(t *testing.T) {
 	now := time.Now()
 	soon := certfixture.CA(t, "Soon", certfixture.Validity(now.Add(-time.Hour), now.Add(5*24*time.Hour)))
 	res := Resolver{Env: storeEnv, Rand: fixedStatusRand, Now: func() time.Time { return now }, ReadFile: storeFiles(map[string][]byte{"./ca.pem": certfixture.PEM(soon)})}
-	kube := "kubernetes:\n  command: kubectl\n  deployment:\n    name: c\n    namespace: ns\n  secrets:\n    credentials:\n      create: true\n    stores:\n      create: true\n"
+	kube := "kubernetes:\n  cli: kubectl\n  name: c\n  namespace: ns\n"
 	_, errs, warns := GenerateKubernetes(createdEnv(kube), res, KubeOpts{})
 	if len(errs) > 0 || !hasIssue(warns, "expires on") {
 		t.Errorf("kubernetes: errs %v, warns %v; want the expiry warning", errs, warns)
 	}
-	plan, _, _ := GeneratePodman(createdEnv("podman:\n  command: podman\n  name: c\n"), res)
+	plan, _, _ := GeneratePodman(createdEnv("podman:\n  name: c\n"), res)
 	if _, pw, err := ResolvePodmanFiles(plan.Files, res); err != nil || !hasIssue(pw, "expires on") {
 		t.Errorf("podman: err %v, warns %v; want the expiry warning", err, pw)
 	}
@@ -343,25 +343,6 @@ func TestResolveDockerStoresDigestsExistingStores(t *testing.T) {
 	}
 }
 
-// compose down resolves every secret the file declares without reading them,
-// so remove hands it placeholders: no store is built and no source is needed.
-// A store's secret is named inside the generated-name prefix, after the store.
-func TestDockerStorePlaceholders(t *testing.T) {
-	plan := DockerPlan{Digest: true, Stores: dockerStores([]consolidate.StoreUse{{Name: "mq-ca", Trusted: true, Created: true}, {Name: "have", File: "./t.p12"}}, spec.TLSConfig{})}
-	got := DockerStorePlaceholders(plan)
-	want := []KV{{Key: "_GEN_TLS_MQ_CA_STORE", Val: "-"}, {Key: "_GEN_TLS_STORES_SHA256", Val: "-"}}
-	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
-		t.Errorf("placeholders = %v, want %v (the existing store is not a docker secret)", got, want)
-	}
-	if DockerStorePlaceholders(DockerPlan{}) != nil {
-		t.Error("no selected store needs no placeholder")
-	}
-	existingOnly := DockerStorePlaceholders(DockerPlan{Digest: true})
-	if len(existingOnly) != 1 || existingOnly[0] != (KV{Key: "_GEN_TLS_STORES_SHA256", Val: "-"}) {
-		t.Errorf("existing stores alone need the digest placeholder only, got %v", existingOnly)
-	}
-}
-
 // One environment variable holds 32767 characters on Windows; 131072 bytes is
 // Linux's cap on one string, kept everywhere else.
 func TestEnvVarMax(t *testing.T) {
@@ -388,9 +369,9 @@ func validateEnv(stores string, sections ...string) Request {
 // a docker bind mount (the verb checks those on its host) are never read.
 func TestValidateReadsWhatDeployReads(t *testing.T) {
 	const (
-		kube   = "kubernetes:\n  command: kubectl\n  deployment:\n    name: c\n    namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n"
-		podman = "podman:\n  command: podman\n  name: c\n"
-		docker = "docker:\n  command: docker\n  name: c\n"
+		kube   = "kubernetes:\n  cli: kubectl\n  name: c\n  namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n"
+		podman = "podman:\n  name: c\n"
+		docker = "docker:\n  cli: docker\n  name: c\n"
 	)
 	existing := func(name, file string) string {
 		return "    " + name + ":\n      password-env: CA_PW\n      existing:\n        pkcs12: " + file + "\n"
@@ -537,40 +518,6 @@ func TestValidateStoreBytesWithoutAccess(t *testing.T) {
 	}
 }
 
-// A kubernetes teardown resolves nothing: no credential is read from the
-// environment, no store file opened or built, and every Secret the tool owns
-// reaches kubectl delete by name alone. A retired stores existing: does not
-// stop it either -- the teardown set needs no store -- and is only a warning.
-func TestKubernetesTeardownResolvesNothing(t *testing.T) {
-	kube := "kubernetes:\n  command: kubectl\n  deployment:\n    name: c\n    namespace: ns\n  secrets:\n    credentials:\n      create: true\n    stores:\n      existing: my-tls\n"
-	var reads []string
-	res := Resolver{Rand: fixedStatusRand, ReadFile: func(p string) ([]byte, error) {
-		reads = append(reads, p)
-		return nil, fmt.Errorf("must not be read")
-	}}
-	out, errs, warns := GenerateKubernetes(createdEnv(kube), res, KubeOpts{Teardown: true})
-	if len(errs) > 0 {
-		t.Fatalf("teardown: %v", errs)
-	}
-	if len(reads) > 0 {
-		t.Errorf("a teardown opens no store, read %v", reads)
-	}
-	if !hasIssue(warns, "kubernetes.secrets.stores.existing is no longer read") {
-		t.Errorf("the retired existing: is a warning on teardown, got %v", warns)
-	}
-	for _, want := range []string{"kind: Secret\nmetadata:\n  name: c-credentials\n  namespace: ns\n", "kind: Secret\nmetadata:\n  name: c-stores\n  namespace: ns\n"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("teardown missing %q:\n%s", want, out)
-		}
-	}
-	if strings.Contains(out, "stringData:") || strings.Contains(out, "\n  ts: ") {
-		t.Errorf("a teardown carries no Secret payload:\n%s", out)
-	}
-	if _, errs, _ := GenerateKubernetes(createdEnv(kube), res, KubeOpts{}); !hasIssue(errs, "kubernetes.secrets.stores.existing is no longer read") {
-		t.Errorf("deploy refuses the retired existing:, got %v", errs)
-	}
-}
-
 // The probes are the operator Secrets the pod reads: one per distinct Secret a
 // selected store names, with every key the volume lists from it, then an
 // existing credentials Secret with every credential's mount name. A Secret the
@@ -579,7 +526,7 @@ func TestKubernetesSecretProbes(t *testing.T) {
 	env := "image:\n  name: img\n  tag: v1\ntls:\n  stores:\n" +
 		"    ts:\n      password-env: CA_PW\n      existing:\n        secret:\n          name: broker-cert\n          key: truststore.p12\n" +
 		"    ks:\n      password-env: CA_PW\n      existing:\n        secret:\n          name: broker-cert\n          key: keystore.p12\n" +
-		"kubernetes:\n  command: kubectl\n  deployment:\n    name: c\n    namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n"
+		"kubernetes:\n  cli: kubectl\n  name: c\n  namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n"
 	req := Request{Env: &File{Name: "env.yaml", Data: []byte(env)}, Workflows: synthTLSWorkflowFiles(1, "ts", "ks")}
 	var probes []SecretProbe
 	if _, errs, _ := GenerateKubernetes(req, Resolver{Env: storeEnv, Rand: fixedStatusRand}, KubeOpts{Probes: &probes}); len(errs) > 0 {

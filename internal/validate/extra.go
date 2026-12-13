@@ -30,19 +30,19 @@ var secretKeyRE = regexp.MustCompile(`(?i)password|passwd|secret|token|passphras
 // extraSite is one place a block's other keys are read from.
 type extraSite struct {
 	file   string
-	label  string // what the finding opens with: "source", "connections.edge", "leader-election session", "mq-defaults"
+	label  string // what the finding opens with: "source", "connections.edge", "leaderElection session", "mqDefaults"
 	prop   string // the property prefix the keys land under: ibm.mq, solace.java, solace.connector.management.session
 	system string
 	side   spec.Side // the block's known keys, for the checks that depend on them (cipher, tls)
 	extra  *yaml.Node
-	// defaults marks mq-defaults, a block with no connection of its own: a key
+	// defaults marks mqDefaults, a block with no connection of its own: a key
 	// the tool reads per connection has no place there at all.
 	defaults bool
 }
 
 // checkAllExtraKeys runs checkExtraKeys over every block that can carry other
 // keys: each connection, each workflow's raw sides (so a key is reported where
-// it was written, once), the inline leader-election session, and mq-defaults.
+// it was written, once), the inline leaderElection session, and mqDefaults.
 func checkAllExtraKeys(add, warn func(string, string, ...any), wfs []spec.Workflow, d *spec.Defaults) {
 	mode := d.LeaderElection.EffectiveMode()
 	names := make([]string, 0, len(d.Connections))
@@ -66,10 +66,10 @@ func checkAllExtraKeys(add, warn func(string, string, ...any), wfs []spec.Workfl
 		}
 	}
 	if sess := d.LeaderElection.Session; sess != nil {
-		checkExtraKeys(add, warn, extraSite{file: fileEnv, label: "leader-election session", prop: "solace.connector.management.session", system: spec.SystemSolace, side: *sess, extra: sess.Extra}, d, mode)
+		checkExtraKeys(add, warn, extraSite{file: fileEnv, label: "leaderElection session", prop: "solace.connector.management.session", system: spec.SystemSolace, side: *sess, extra: sess.Extra}, d, mode)
 	}
 	if d.MQDefaults != nil {
-		checkExtraKeys(add, warn, extraSite{file: fileEnv, label: "mq-defaults", prop: "ibm.mq", system: spec.SystemMQ, extra: d.MQDefaults, defaults: true}, d, mode)
+		checkExtraKeys(add, warn, extraSite{file: fileEnv, label: "mqDefaults", prop: "ibm.mq", system: spec.SystemMQ, extra: d.MQDefaults, defaults: true}, d, mode)
 	}
 }
 

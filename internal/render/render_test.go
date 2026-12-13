@@ -25,15 +25,11 @@ func wf(t *testing.T, name, y string) spec.Workflow {
 // richSrcYAML and richDefsYAML are the shared fixture for the "rich" Application
 // case: an MQ->Solace workflow exercising TLS/mTLS, cipher, verbatim passthrough
 // (nested and quoted), a durable topic subscription, and the full set of
-// defaults blocks (management/security/logging/solace-defaults). Used by both
+// defaults blocks (management/security/logging/solaceDefaults). Used by both
 // TestApplicationRich (Contains spot-checks) and TestApplicationRichExact (full
-// output comparison) so the fixture is defined once.
-//
-// richDefsYAML's management.exposure: health,info is a removed key by this
-// point in the change (see internal/spec): ParseDefaults still parses it, but
-// consolidate.applyStatusAccess ignores the value entirely and always renders
-// the fixed five-entry list. It is left in deliberately, differing from that
-// fixed list, to prove the operator value has no effect.
+// output comparison) so the fixture is defined once. The actuator exposure is
+// the fixed five-entry list consolidate.applyStatusAccess renders: env.yaml has
+// no key for it (the retired management.exposure is refused at parse).
 const richSrcYAML = `
 source:
   mq:
@@ -90,14 +86,12 @@ logging:
     root: INFO
 management:
   port: 8090
-  exposure: health,info
   health-show-details: always
 security:
-  enabled: true
   users:
     - name: hc
       password: ${H}
-solace-defaults:
+solaceDefaults:
   connect-retries: -1
 `
 
@@ -477,14 +471,14 @@ tls:
       existing:
         pkcs12: ./certs/keystore.jks
       password: ${K}
-leader-election:
+leaderElection:
   mode: active_standby
   queue: mgmt-q
   conn-ref: edge
   fail-over:
     max-attempts: 5
     back-off-multiplier: 1.5
-solace-defaults:
+solaceDefaults:
   connect-retries: -1
 `
 
@@ -511,7 +505,7 @@ func TestApplicationLeaderElection(t *testing.T) {
 		}
 	}
 	// The session block is asserted whole rather than line by line: key ORDER is
-	// the contract -- solace-defaults between the credentials and api-properties,
+	// the contract -- solaceDefaults between the credentials and api-properties,
 	// verbatim passthrough last -- and a Contains loop cannot see order at all.
 	// The credentials carry the edge binder's stable names rather than a second
 	// LEADER_ELECTION_* pair, because the session resolves to that connection.
@@ -564,7 +558,7 @@ func blockKeys(t *testing.T, out, header string) []string {
 // guard. The connector documents solace.connector.management.session.* as the
 // same interface as solace.java.*, but the two blocks are built and rendered by
 // separate code and have silently diverged before -- the session used to drop
-// solace-defaults and the connection's own api-properties. Rendered from one
+// solaceDefaults and the connection's own api-properties. Rendered from one
 // connection the two key sequences must be identical: values differ, keys
 // must not.
 func TestApplicationLeaderElectionSessionMatchesBinderKeySet(t *testing.T) {
@@ -580,13 +574,13 @@ func TestApplicationLeaderElectionSessionMatchesBinderKeySet(t *testing.T) {
 }
 
 // TestApplicationLeaderElectionSessionPlaintext covers the non-TLS session: no
-// tcps:// host means no tool-managed api-properties, but solace-defaults and the
+// tcps:// host means no tool-managed api-properties, but solaceDefaults and the
 // connection's own passthrough must still render. No workflow uses this broker,
 // so there is no binder to share credential names with and the session falls
 // back to the LEADER_ELECTION_* pair.
 func TestApplicationLeaderElectionSessionPlaintext(t *testing.T) {
 	defs := `
-leader-election:
+leaderElection:
   mode: active_active
   queue: mgmt-q
   session:
@@ -596,7 +590,7 @@ leader-election:
     client-password: ${SOL}
     api-properties:
       REAPPLY_SUBSCRIPTIONS: true
-solace-defaults:
+solaceDefaults:
   connect-retries: -1
   reconnect-retries: -1
 `
@@ -683,7 +677,6 @@ target:
 `
 	defs := `
 security:
-  enabled: true
   users:
     - name: "no"
       password: x
@@ -937,17 +930,17 @@ tls:
       password-env: TS
 `
 
-const extraDefs = truststoreDefs + `solace-defaults:
+const extraDefs = truststoreDefs + `solaceDefaults:
   connect-retries: -1
   reconnect-retries: -1
-mq-defaults:
+mqDefaults:
   application-name: fleet
 `
 
 // TestApplicationRendersExtraKeys pins where a block's other keys land in
 // application.yml: an MQ binder's after ssl-bundle and before
-// additional-properties, mq-defaults first and the connection's own after; a
-// Solace binder's where solace-defaults render, the connection's value in
+// additional-properties, mqDefaults first and the connection's own after; a
+// Solace binder's where solaceDefaults render, the connection's value in
 // place of the default it overrides; a nested mapping whole. The document
 // reads back with the key as a sibling of queue-manager, never inside
 // additional-properties.

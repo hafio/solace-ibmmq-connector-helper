@@ -1,50 +1,34 @@
 package spec
 
 import (
-	"fmt"
-
+	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"gopkg.in/yaml.v3"
 )
 
-// Resources is the container's cpu/memory, on every platform. Kubernetes emits
-// requests and limits with the same value (guaranteed QoS), so only one
-// cpu/memory pair is specified; docker and podman set the limit alone. CPU is a
-// quota in the same sense everywhere, but each platform keeps its own grammar:
-// a Kubernetes quantity there, a plain number of CPUs on docker and podman, and
-// memory as <n>[b|k|m|g] on those two. CPUSet pins the container to specific
-// cores and is docker and podman only: Kubernetes has no such field, so
-// validate rejects it there.
-type Resources struct {
-	CPU    string `yaml:"cpu"`
-	CPUSet string `yaml:"cpuset"`
-	Memory string `yaml:"memory"`
+// KubeResources is kubernetes.resources: the module's memory, and cpu, a
+// Kubernetes CPU quantity, which the tool declares beside it and hands to the
+// module's check as its optional key. Kubernetes emits requests and limits with
+// the same value (guaranteed QoS), so only one pair is specified. There is no
+// cpuset: a pod spec has no field that pins a container to cores.
+type KubeResources struct {
+	envblock.KubeResources `yaml:",inline"`
+	CPU                    string `yaml:"cpu"`
 }
 
-// Deployment mirrors the kubernetes.deployment section of env.yaml.
-//
-// Image and Timezone are parsed but rejected: both moved to their own
-// top-level keys so one declaration serves every platform. The fields stay so a
-// stale config fails loudly in validate rather than being silently ignored.
-type Deployment struct {
-	Name      string    `yaml:"name"`
-	Namespace string    `yaml:"namespace"`
-	Image     string    `yaml:"image"` // removed; non-empty is a validation error
-	Replicas  int       `yaml:"replicas"`
-	Resources Resources `yaml:"resources"`
-	Timezone  string    `yaml:"timezone"` // removed; non-empty is a validation error
+// Placement is kubernetes.placement: where the scheduler may put the pods. The
+// module's spread, and the tool's own nodeSelector, tolerations and affinity,
+// each in Kubernetes' own words.
+type Placement struct {
+	envblock.Placement `yaml:",inline"`
 
 	// NodeSelector is the pod's nodeSelector: the node labels, by key, a node
 	// must carry for the pod to be scheduled onto it. Nil when unset.
-	NodeSelector map[string]string `yaml:"node-selector"`
+	NodeSelector map[string]string `yaml:"nodeSelector"`
 
 	// Tolerations are the pod's tolerations, in Kubernetes' own shape, letting
 	// it onto nodes with the matching taints.
 	Tolerations []Toleration `yaml:"tolerations"`
-
-	// Spread asks for the replicas on different nodes: SpreadNone (the default,
-	// also when empty), SpreadPreferred or SpreadRequired.
-	Spread string `yaml:"spread"`
 
 	// Affinity is the pod's affinity block, written into the Deployment as it
 	// stands -- nodeAffinity, podAffinity, podAntiAffinity -- with only its
@@ -65,7 +49,14 @@ type Toleration struct {
 	TolerationSeconds *int64 `yaml:"tolerationSeconds"` // NoExecute only
 }
 
-// The kubernetes.deployment.spread values: how the replicas are kept off one
+// Empty reports whether the toleration states nothing at all. Kubernetes reads
+// such an entry as "tolerate every taint", which nothing else here can say by
+// accident, so validate refuses it.
+func (t Toleration) Empty() bool {
+	return t.Key == "" && t.Operator == "" && t.Value == "" && t.Effect == "" && t.TolerationSeconds == nil
+}
+
+// The kubernetes.placement.spread values: how the replicas are kept off one
 // node, by a pod anti-affinity on kubernetes.io/hostname against the
 // Deployment's own app label.
 const (
@@ -74,187 +65,12 @@ const (
 	SpreadRequired  = "required"  // never two replicas on one node; extra ones stay Pending
 )
 
-// Service mirrors the kubernetes.service section of env.yaml. Port.Host is
-// the Service's own port; Port.Container is the container targetPort it
-// forwards to -- the same scalar / "host:container" shape docker and podman
-// ports accept, via Port.UnmarshalYAML.
-type Service struct {
-	Enabled bool `yaml:"enabled"`
-	Port    Port `yaml:"port"`
-}
-
-// CredCreate builds the credentials Secret. Its contents are no longer declared
-// here: the keys are every credential the config references, derived from the
-// spec itself, and their values come from the literals and `-env` variables
-// those positions name. Nor is its name: the Secret is
-// <deployment.name>-credentials (Kubernetes.CredentialsSecretName).
-//
-// It is written create: true. The older mapping form, create: {name: ...},
-// still means "create" so an old env.yaml keeps deploying.
-type CredCreate struct {
-	// Name is retired: generate and deploy ignore it quietly, and only validate
-	// reports it, asking for it to be removed. A user-chosen name let two
-	// instances in one namespace render the same Secret, so each deploy
-	// overwrote the other's credentials and either remove deleted both.
-	Name string `yaml:"name"`
-
-	// Removed keys, kept only to fail loudly. yaml.v3 ignores unknown fields, so
-	// without these an old env.yaml would parse cleanly and silently drop its
-	// entire credential configuration.
-	Source     string   `yaml:"source"`
-	Variables  []string `yaml:"variables"`
-	ValuesFile string   `yaml:"values-file"`
-}
-
-// RemovedKeys names any key that no longer has meaning, so the caller can reject
-// a stale config instead of quietly ignoring it.
-func (c *CredCreate) RemovedKeys() []string {
-	if c == nil {
-		return nil
-	}
-	var out []string
-	if c.Source != "" {
-		out = append(out, "source")
-	}
-	if len(c.Variables) > 0 {
-		out = append(out, "variables")
-	}
-	if c.ValuesFile != "" {
-		out = append(out, "values-file")
-	}
-	return out
-}
-
-// CredentialsSecret is the credentials Secret, mounted as a volume at
-// /run/secrets with one file per credential name -- never envFrom, so no
-// credential is ever an environment variable in the container. Create XOR
-// Existing, enforced by validate.
-type CredentialsSecret struct {
-	Create   *CredCreate `yaml:"create"`
-	Existing string      `yaml:"existing"`
-}
-
-// UnmarshalYAML accepts create: in both spellings (see decodeCreate), so Create
-// is non-nil exactly when the tool is to build the Secret.
-func (c *CredentialsSecret) UnmarshalYAML(node *yaml.Node) error {
-	var raw struct {
-		Create   yaml.Node `yaml:"create"`
-		Existing string    `yaml:"existing"`
-	}
-	if err := node.Decode(&raw); err != nil {
-		return err
-	}
-	var cc CredCreate
-	create, err := decodeCreate(&raw.Create, "kubernetes.secrets.credentials.create", &cc)
-	if err != nil {
-		return err
-	}
-	if create {
-		c.Create = &cc
-	}
-	c.Existing = raw.Existing
-	return nil
-}
-
-// StoreCreate is the retired kubernetes.secrets.stores.create block. It is
-// kept parsed, with its own retired name: key, so validate can name it.
-type StoreCreate struct {
-	Name string `yaml:"name"`
-}
-
-// StoresSecret is the retired kubernetes.secrets.stores block. It no longer
-// decides anything: the tool renders <deployment.name>-stores whenever a
-// connection selects a store it holds (Kubernetes.StoresSecretName), as docker
-// and podman deliver every selected store without a switch, and a store held
-// in a Secret the operator manages names that Secret on the store itself
-// (tls.stores.<name>.existing.secret).
-//
-// The type survives so an old env.yaml still decodes into it: ParseEnv decodes
-// without KnownFields, so a deleted field would drop the block in silence.
-// create: (any spelling) is ignored by generate and deploy and reported by
-// validate; existing: NAME moved its meaning to the stores and is refused on
-// every kubernetes path but remove (validate.checkKube).
-type StoresSecret struct {
-	Create   *StoreCreate `yaml:"create"`
-	Existing string       `yaml:"existing"`
-}
-
-// UnmarshalYAML accepts create: in both spellings (see decodeCreate), so Create
-// is non-nil exactly when the tool is to build the Secret.
-func (s *StoresSecret) UnmarshalYAML(node *yaml.Node) error {
-	var raw struct {
-		Create   yaml.Node `yaml:"create"`
-		Existing string    `yaml:"existing"`
-	}
-	if err := node.Decode(&raw); err != nil {
-		return err
-	}
-	var sc StoreCreate
-	create, err := decodeCreate(&raw.Create, "kubernetes.secrets.stores.create", &sc)
-	if err != nil {
-		return err
-	}
-	if create {
-		s.Create = &sc
-	}
-	s.Existing = raw.Existing
-	return nil
-}
-
-// decodeCreate reads a secrets create: value. true means the tool builds the
-// Secret and false, empty or absent means it does not. The older mapping form
-// (create: {name: ...}) still means "create", so an env.yaml written before the
-// names were derived keeps deploying; its keys are decoded into legacy so
-// validate can report the ones that are retired.
-func decodeCreate(n *yaml.Node, field string, legacy any) (bool, error) {
-	if n.Kind == yaml.AliasNode && n.Alias != nil {
-		n = n.Alias
-	}
-	switch n.Kind {
-	case 0:
-		return false, nil // the key is absent
-	case yaml.MappingNode:
-		if err := n.Decode(legacy); err != nil {
-			return false, err
-		}
-		return true, nil
-	case yaml.ScalarNode:
-		if n.ShortTag() == "!!null" {
-			return false, nil
-		}
-		var b bool
-		if err := n.Decode(&b); err != nil {
-			return false, fmt.Errorf("%s must be true or false, got %q", field, n.Value)
-		}
-		return b, nil
-	}
-	return false, fmt.Errorf("%s must be true or false, got a %s", field, YAMLKind(n))
-}
-
-// Secrets groups the optional secret wirings. Stores is retired (see
-// StoresSecret) and kept only so validate can name it.
-type Secrets struct {
-	Credentials *CredentialsSecret `yaml:"credentials"`
-	Stores      *StoresSecret      `yaml:"stores"`
-	ImagePull   *ImagePullSecret   `yaml:"image-pull"`
-}
-
-// ImagePullSecret wires the registry credential the kubelet pulls the image
-// with. Name alone references a Secret the operator manages; Create instead has
-// the tool render one from the top-level image block, named
-// <deployment.name>-image-pull (Kubernetes.ImagePullSecretName). Either way the
-// Secret reaches the pod template as an imagePullSecrets entry.
-//
-// With Create, Name is retired: generate and deploy ignore it quietly and only
-// validate reports it, for the reason CredCreate.Name is.
-//
-// Create defaults to false -- absent and false mean the same thing, which is
-// why a plain bool is enough. Building a Secret is a mutation, and naming one
-// you manage yourself must not overwrite it; asking the tool to own it is the
-// explicit choice, matching how Credentials makes create/existing explicit.
-type ImagePullSecret struct {
-	Name   string `yaml:"name"`
-	Create bool   `yaml:"create"`
+// ContainerSecurity is kubernetes.containerSecurity: the module's container
+// identity pair, and readOnlyRootFilesystem, which the tool declares and hands
+// to the module's check as its optional key.
+type ContainerSecurity struct {
+	envblock.ContainerSecurity `yaml:",inline"`
+	ReadOnlyRootFilesystem     *bool `yaml:"readOnlyRootFilesystem"`
 }
 
 // NFS locates the export backing a created PersistentVolume.
@@ -264,15 +80,9 @@ type NFS struct {
 }
 
 // PVCCreate emits an NFS PersistentVolume + PersistentVolumeClaim pair, named
-// after deployment.name (Kubernetes.LibsPVCName, LibsPVName). Several instances
+// after kubernetes.name (Kubernetes.LibsPVCName, LibsPVName). Several instances
 // may point at the same export: each gets its own PV and claim onto it.
 type PVCCreate struct {
-	// Name is retired: generate and deploy ignore it quietly, and only validate
-	// reports it. A user-chosen claim name let two instances in one namespace
-	// share one claim, so remove of either one hung -- kubectl delete waits on
-	// kubernetes.io/pvc-protection while the other instance's pod still
-	// mounts it -- and the other instance lost its libs at its next restart.
-	Name    string `yaml:"name"`
 	Storage string `yaml:"storage"` // default 1Gi
 	NFS     NFS    `yaml:"nfs"`
 }
@@ -283,12 +93,38 @@ type LibsPVC struct {
 	Existing string     `yaml:"existing"`
 }
 
-// LibsDownload downloads the jars in an initContainer at pod start.
+// LibsDownload downloads the jars in an initContainer at pod start. Image is
+// the module's image block (registry, name, tag); unset means the default
+// download image.
 type LibsDownload struct {
-	URLs  []string `yaml:"urls"`
-	Image string   `yaml:"image"` // default busybox:1.37 (needs wget)
-	PVC   string   `yaml:"pvc"`   // optional existing PVC; empty = emptyDir
+	URLs  []string          `yaml:"urls"`
+	Image envblock.ImageRef `yaml:"image"`
+	PVC   string            `yaml:"pvc"` // optional existing PVC; empty = emptyDir
 }
+
+// The libs download image when none is stated: it needs wget, which busybox
+// has.
+const (
+	DefaultDownloadImageName = "busybox"
+	DefaultDownloadImageTag  = "1.37"
+)
+
+// defaultDownloadImage is the default download image as the module's block.
+func defaultDownloadImage() envblock.ImageRef {
+	return envblock.ImageRef{Name: DefaultDownloadImageName, Tag: DefaultDownloadImageTag}
+}
+
+// ImageRef is the download image: Image, or the default download image when
+// none of its three keys is stated.
+func (d *LibsDownload) ImageRef() envblock.ImageRef {
+	if d.Image == (envblock.ImageRef{}) {
+		return defaultDownloadImage()
+	}
+	return d.Image
+}
+
+// ImageText is the download image as the initContainer's image: line writes it.
+func (d *LibsDownload) ImageText() string { return refText(d.ImageRef()) }
 
 // Libs provides the IBM MQ java libraries at /app/external/libs. Exactly one mode.
 type Libs struct {
@@ -309,10 +145,10 @@ type Libs struct {
 // rather than letting the API server reject it mid-apply.
 func LibsPVName(namespace, claim string) string { return namespace + "-" + claim + "-pv" }
 
-// The suffixes of the objects the tool creates and names after
-// kubernetes.deployment.name. A Deployment name is already unique within its
-// namespace, so every derived name is too: two instances can never render,
-// and then tear down, the same Secret or claim.
+// The suffixes of the objects the tool creates and names after kubernetes.name.
+// A Deployment name is already unique within its namespace, so every derived
+// name is too: two instances can never render, and then tear down, the same
+// Secret or claim.
 const (
 	ConfigMapSuffix         = "-config"
 	CredentialsSecretSuffix = "-credentials"
@@ -321,49 +157,121 @@ const (
 	LibsPVCSuffix           = "-libs"
 )
 
-// CredentialsSecretName is the credentials Secret the pod mounts, and whether
-// the tool creates it: the derived name when it does, the existing: name when
-// it only references one, "" when there is none.
-func (k *Kubernetes) CredentialsSecretName() (name string, created bool) {
-	c := k.Secrets.Credentials
-	switch {
-	case c == nil:
-		return "", false
-	case c.Create != nil:
-		return k.Deployment.Name + CredentialsSecretSuffix, true
+// DefaultKubeCommand is kubernetes.cli when unset.
+const DefaultKubeCommand = "kubectl"
+
+// DefaultServiceType is kubernetes.service.type when unset. It is read by the
+// module's renderer (step 2 of the adoption round); today the Service is
+// written without a type, which Kubernetes reads as this one.
+const DefaultServiceType = "ClusterIP"
+
+// Kubernetes is the parsed kubernetes section of env.yaml: the module's keys
+// (cli, contextFile, context, name, namespace, imagePullPolicy) and blocks
+// (resources, placement, service, secrets, securityContext,
+// containerSecurity), the optional replicas, and the tool's own libs.
+//
+// The credentials Secret and the image-pull Secret follow the material in the
+// file: the tool builds each under its derived name, unless
+// secrets.<kind>.existing names a Secret the operator manages.
+type Kubernetes struct {
+	envblock.Kubernetes `yaml:",inline"`
+
+	// Replicas is kubernetes.replicas, 1 when unset.
+	Replicas          *int                     `yaml:"replicas"`
+	Resources         KubeResources            `yaml:"resources"`
+	Placement         Placement                `yaml:"placement"`
+	Service           envblock.Service         `yaml:"service"`
+	Secrets           envblock.Secrets         `yaml:"secrets"`
+	SecurityContext   envblock.SecurityContext `yaml:"securityContext"`
+	ContainerSecurity ContainerSecurity        `yaml:"containerSecurity"`
+	Libs              *Libs                    `yaml:"libs"`
+}
+
+// ReplicaCount is the number of pods the Deployment runs: replicas, or 1 when
+// unset. Nil-safe.
+func (k *Kubernetes) ReplicaCount() int {
+	if k == nil || k.Replicas == nil {
+		return 1
 	}
-	return c.Existing, false
+	return *k.Replicas
+}
+
+// HasService reports whether the tool writes a Service: it does when
+// service.ports lists a port, and not otherwise.
+func (k *Kubernetes) HasService() bool { return k != nil && len(k.Service.Ports) > 0 }
+
+// CommandLine is the kubernetes command line: kubernetes.cli (kubectl when
+// unset), with --kubeconfig when contextFile is stated and --context when
+// context is. Nil-safe.
+func (k *Kubernetes) CommandLine() Command {
+	if k == nil {
+		return SectionCommand("kubernetes", DefaultKubeCommand, "", "")
+	}
+	return SectionCommand("kubernetes", orDefault(k.CLI, DefaultKubeCommand), k.ContextFile, k.Context)
+}
+
+// RunAsID is the one identity the Deployment's pod runs as until the module's
+// renderer writes the pod and the container apart (step 2 of the adoption
+// round): the container pair, containerSecurity.runAsUser and runAsGroup, whose
+// gid is also the pod's fsGroup. A pair with both ids unset is the default ids,
+// as ParseEnv fills them; one written with the word default and nothing else
+// keeps the image's own user. securityContext.runAsUser and fsGroup are checked
+// now and take effect with that renderer. The error is a pair the module's
+// check refuses, which validate has reported first.
+func (k *Kubernetes) RunAsID() (RunAsID, error) {
+	u, g := k.ContainerSecurity.RunAsUser, k.ContainerSecurity.RunAsGroup
+	switch {
+	case u == "" && g == "":
+		u, g = DefaultRunAsUID, DefaultRunAsGID
+	case (u == "" || u == RunAsDefault) && (g == "" || g == RunAsDefault):
+		return RunAsID{Image: true}, nil
+	}
+	return ParseRunAs(u + ":" + g)
+}
+
+// CredentialsSecretName is the credentials Secret the pod mounts, and whether
+// the tool creates it: the existing: name when the operator manages it,
+// otherwise the derived <name>-credentials, which the tool builds from the
+// config's own credentials -- when the config references one (CreatedNames'
+// creds; deploy renders, mounts and removes it only then).
+func (k *Kubernetes) CredentialsSecretName() (name string, created bool) {
+	if e := k.Secrets.Credentials.Existing; e != "" {
+		return e, false
+	}
+	return k.Name + CredentialsSecretSuffix, true
 }
 
 // StoresSecretName is the Secret the tool carries the stores it holds in --
 // every selected store read from a file or built, keyed by store name. The
 // name belongs to the instance whether or not this spec renders it: deploy
 // renders it only when a selected store is not held in an operator's Secret
-// (deploy.Render decides from the model), and remove always deletes it, which
-// also clears one an earlier deploy or an older spec left.
+// (deploy.Render decides from the model), and remove deletes it when tls.stores
+// lists a store the tool holds.
 func (k *Kubernetes) StoresSecretName() (name string, created bool) {
-	return k.Deployment.Name + StoresSecretSuffix, true
+	return k.Name + StoresSecretSuffix, true
 }
 
 // ImagePullSecretName is the registry Secret the pod pulls with, and whether
-// the tool creates it: the derived name with create, the operator's own name
-// without, "" when there is no image-pull block.
-func (k *Kubernetes) ImagePullSecretName() (name string, created bool) {
-	ip := k.Secrets.ImagePull
+// the tool creates it: the existing: name when the operator manages it, the
+// derived <name>-image-pull when img states a registry account (the material
+// the tool builds it from), "" when neither is set. Both set is refused by the
+// module's check, on kubernetes.secrets.imagePull.existing, before anything is
+// rendered, so neither is picked over the other here.
+func (k *Kubernetes) ImagePullSecretName(img *Image) (name string, created bool) {
 	switch {
-	case ip == nil:
-		return "", false
-	case ip.Create:
-		return k.Deployment.Name + ImagePullSecretSuffix, true
+	case k.Secrets.ImagePull.Existing != "":
+		return k.Secrets.ImagePull.Existing, false
+	case img.HasPullAccount():
+		return k.Name + ImagePullSecretSuffix, true
 	}
-	return ip.Name, false
+	return "", false
 }
 
 // LibsPVCName is the claim the tool creates for libs.pvc.create, or "" when it
 // creates none. Its PersistentVolume is LibsPVName(namespace, LibsPVCName()).
 func (k *Kubernetes) LibsPVCName() string {
 	if lb := k.Libs; lb != nil && lb.PVC != nil && lb.PVC.Create != nil {
-		return k.Deployment.Name + LibsPVCSuffix
+		return k.Name + LibsPVCSuffix
 	}
 	return ""
 }
@@ -371,26 +279,29 @@ func (k *Kubernetes) LibsPVCName() string {
 // CreatedNames lists every namespaced object the tool creates for this
 // instance, by kind and name, in a fixed order: the Deployment and its Service
 // (which shares the name), the ConfigMap, then each Secret and claim the config
-// asks it to build -- the stores Secret always, since its name is reserved for
-// the instance. validate holds each name to the DNS-1123 label limit, the
-// namespace gate passes the list to nsgate.Occupants to tell a straggler of
-// its own from someone else's object, and deploy.Written narrows it to what one
-// render writes, for the permission probes. The libs PersistentVolume is
-// cluster-scoped and not listed.
-func (k *Kubernetes) CreatedNames() []nsgate.Object {
-	name := k.Deployment.Name
+// asks it to build -- the credentials Secret when creds says the config
+// references a credential and the operator manages no Secret for them, and the
+// stores Secret always, since its name is reserved for the instance. img is the
+// top-level image block, whose registry account decides the image-pull Secret.
+// validate holds each name to the DNS-1123 label limit, and deploy.Written
+// narrows it to what one render writes, for a deploy's permission probes.
+// remove derives its own set from the keys the file states
+// (gen.KubernetesRemoveSet). The libs PersistentVolume is cluster-scoped and
+// not listed.
+func (k *Kubernetes) CreatedNames(img *Image, creds bool) []nsgate.Object {
+	name := k.Name
 	out := []nsgate.Object{
 		{Kind: "Deployment", Name: name},
 		{Kind: "Service", Name: name},
 		{Kind: "ConfigMap", Name: name + ConfigMapSuffix},
 	}
-	if n, created := k.CredentialsSecretName(); created {
+	if n, created := k.CredentialsSecretName(); created && creds {
 		out = append(out, nsgate.Object{Kind: "Secret", Name: n})
 	}
 	if n, created := k.StoresSecretName(); created {
 		out = append(out, nsgate.Object{Kind: "Secret", Name: n})
 	}
-	if n, created := k.ImagePullSecretName(); created {
+	if n, created := k.ImagePullSecretName(img); created {
 		out = append(out, nsgate.Object{Kind: "Secret", Name: n})
 	}
 	if n := k.LibsPVCName(); n != "" {
@@ -399,67 +310,45 @@ func (k *Kubernetes) CreatedNames() []nsgate.Object {
 	return out
 }
 
-// DefaultKubeCommand is the CLI used to apply/delete manifests when the
-// kubernetes.command key is unset.
-const DefaultKubeCommand = "kubectl"
-
-// Kubernetes is the parsed kubernetes section of env.yaml.
-//
-// Logging is parsed but rejected: syslog moved to the top-level logging: block,
-// beside logging.level, so one declaration serves every platform. The field
-// stays so a stale config fails loudly in validate rather than being silently
-// ignored -- ParseEnv decodes non-strict, so a deleted field would simply be
-// dropped and the instance would come up with no syslog and no diagnostic.
-type Kubernetes struct {
-	Command    string     `yaml:"command"` // deploy CLI (default kubectl; e.g. "oc" or "kubectl --context prod")
-	Deployment Deployment `yaml:"deployment"`
-	Service    Service    `yaml:"service"`
-	Logging    *Logging   `yaml:"logging"` // removed; non-nil is a validation error
-	Libs       *Libs      `yaml:"libs"`
-	Secrets    Secrets    `yaml:"secrets"`
-	// RunAs is the uid[:gid] the pod runs as (ParseRunAs), or "image" to leave
-	// the ids to the image -- or, on OpenShift, to the SCC. Defaulted to
-	// DefaultRunAs; the gid is also the pod's fsGroup.
-	RunAs string `yaml:"run-as"`
+// fillKubeShared fills the module's keys the check expects stated: cli, the
+// replica count, each identity pair whose two ids are both unset (the default
+// ids), readOnlyRootFilesystem and the Service type. A pair with one id stated
+// is left for the module's check, which takes a pair whole or not at all. It
+// changes k's own fields only, never what k points at, so it is safe on a
+// copy.
+func fillKubeShared(k *Kubernetes) {
+	if k.CLI == "" {
+		k.CLI = DefaultKubeCommand
+	}
+	if k.Replicas == nil {
+		one := 1
+		k.Replicas = &one
+	}
+	if sc := &k.SecurityContext; sc.RunAsUser == "" && sc.FSGroup == "" {
+		sc.RunAsUser, sc.FSGroup = DefaultRunAsUID, DefaultRunAsGID
+	}
+	if cs := &k.ContainerSecurity; cs.RunAsUser == "" && cs.RunAsGroup == "" {
+		cs.RunAsUser, cs.RunAsGroup = DefaultRunAsUID, DefaultRunAsGID
+	}
+	if k.ContainerSecurity.ReadOnlyRootFilesystem == nil {
+		k.ContainerSecurity.ReadOnlyRootFilesystem = boolPtr(true)
+	}
+	if k.Service.Type == "" {
+		k.Service.Type = DefaultServiceType
+	}
 }
 
-// ParseKubernetes decodes a standalone kubernetes document (env.yaml reuses
-// applyKubeDefaults via ParseEnv). Replicas defaults to 1 when unset; there is
-// no defaults.Management in this standalone path, so the service port falls
-// back to DefaultMgmtPort.
-func ParseKubernetes(data []byte) (*Kubernetes, error) {
-	var k Kubernetes
-	if err := yaml.Unmarshal(data, &k); err != nil {
-		return nil, fmt.Errorf("env.yaml: %v", err)
-	}
-	applyKubeDefaults(&k, DefaultMgmtPort)
-	return &k, nil
-}
-
-// applyKubeDefaults fills in the defaults the connector runtime expects:
-// command kubectl, replicas 1, run-as DefaultRunAs, 1Gi libs storage, busybox
-// download image. mgmtPort is the effective management.port (see
-// EffectiveManagementPort): an unset service.port defaults to publishing that
-// port to itself, since that is the only port the pod actually listens on.
-func applyKubeDefaults(k *Kubernetes, mgmtPort int) {
-	if k.Command == "" {
-		k.Command = DefaultKubeCommand
-	}
-	if k.Deployment.Replicas == 0 {
-		k.Deployment.Replicas = 1
-	}
-	if k.RunAs == "" {
-		k.RunAs = DefaultRunAs
-	}
-	if k.Service.Port == (Port{}) {
-		k.Service.Port = Port{Host: mgmtPort, Container: mgmtPort}
-	}
+// applyKubeDefaults fills the kubernetes defaults: the module's keys
+// (fillKubeShared), then the tool's own -- 1Gi libs storage and the download
+// image.
+func applyKubeDefaults(k *Kubernetes) {
+	fillKubeShared(k)
 	if lb := k.Libs; lb != nil {
 		if lb.PVC != nil && lb.PVC.Create != nil && lb.PVC.Create.Storage == "" {
 			lb.PVC.Create.Storage = "1Gi"
 		}
-		if lb.Download != nil && lb.Download.Image == "" {
-			lb.Download.Image = "busybox:1.37"
+		if lb.Download != nil && lb.Download.Image == (envblock.ImageRef{}) {
+			lb.Download.Image = defaultDownloadImage()
 		}
 	}
 }

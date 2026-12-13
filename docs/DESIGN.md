@@ -49,8 +49,11 @@ the java options, ports, `user:` and bind-mount entries) goes through
 `compose.Quote`, so a name such as `yes` or `0123` stays a string; the image
 reference, numbers and the tool's own constants stay bare. A quadlet
 `Environment=` is quoted whole (`quadlet.Environment`). Both come from the shared
-`containerart` packages. `${VAR}` expansion is the one exception: output then
-depends on the environment the tool runs in.
+`containerart` packages. Nothing in `env.yaml` is expanded from the
+environment the tool runs in: a `${VAR}` is passed on as written, or refused
+where the key has a grammar
+([configuration.md section 3](configuration.md#3-variable-references)).
+Credentials alone come from the environment, through their `-env` names.
 
 **One folder is one connector instance.** The connector binds workflow ids 0 to
 19 before release 3.2 and 0 to 99 from 3.2, and silently ignores anything higher.
@@ -73,10 +76,22 @@ to a Solace queue only warns: it works, it just couples the flow to one
 endpoint against publish-subscribe practice.
 
 **Transforms live in the workflow file.** Workflows are numbered by sorted file
-name, so only the file knows which `<N>` it becomes. Both files are parsed
-leniently, so a transform in any other place would be dropped silently. Every
+name, so only the file knows which `<N>` it becomes. A workflow file is parsed
+leniently, and `env.yaml`, though strict, passes any key of a connector block
+on as a connector property, so a transform in any other place would be dropped
+silently or reach the connector as a stray property. Every
 key beginning `transform` outside a workflow file's top level is therefore an
 error.
+
+**`env.yaml` is decoded strictly.** A key the tool does not read is an error
+naming it, so a typo, or a key a release renamed, fails the load instead of
+being dropped while the file says otherwise. No key is kept only to refuse it
+by name: a retired key is an unknown key like any other, and
+[migration.md](migration.md) lists them. The blocks of connector properties
+(`connections.<name>.solace`, `.mq`, `leaderElection.session`) are the
+exception, since the connector owns that vocabulary. The keys shared with
+`solace-util` are the shared module's typed blocks: the tool fills their
+defaults before the module's check and runs its own rules after it.
 
 **Durable subscription names** are UUIDv5 (namespace
 `6ba7f4e2-9c1d-5a3b-8e47-2f9a0c7d13e5`, key = `conn-name || queue-manager ||
@@ -106,7 +121,10 @@ agrees with the prompts.
 
 **`validate` reports everything; `generate` fails fast.** `validate` is the
 linter and must surface every error `generate` or `deploy` would hit, TLS store
-files included. `generate` stops at the first error and writes nothing. Its
+files included. `generate` stops at the first error and writes nothing, with
+one exception: the keys shared with `solace-util` are checked by the shared
+module as one list, and every command prints that whole list before it stops,
+so a file with three wrong shared keys is fixed in one pass. Its
 output is buffered, so a failed run never leaves a half-written `-o` file.
 
 **Exit codes are 0, 1 or 2**, except for `cli`. 2 means the tool refused before
@@ -138,8 +156,12 @@ interleave would be worse than a list.
 
 ## 3. Deploy execution
 
-**Never a shell.** `internal/runner` runs the CLI named by each section's
-`command:` through an argv slice. Every config-derived token is checked against a
+**Never a shell.** `internal/runner` runs the command line each section's
+`cli`, `context` and `contextFile` build (the section's `CommandLine`, a
+`spec.Command`) through an argv slice: each value is its own entry, so a context
+file holding a space is one argument (which the guard refuses), never split
+again. A refusal names the key the entry came from (`docker.context`,
+`kubernetes.contextFile`, `--command`), not an argv index. The shared module holds `cli` to the platform's own program first. Every config-derived token is checked against a
 safe charset first. The shared `execguard.Check` (rules from
 `validate.CommandRules`) pins argv[0] to a bare, per-platform allowlisted binary
 and requires later tokens to be flag-shaped, since the tool appends its own
@@ -155,14 +177,16 @@ someone hands you cannot approve a binary for itself. A privilege-escalation
 wrapper such as `sudo` cannot be approved at all, by the flag or the file:
 elevate the tool (`sudo solmq-conn-util ...`), not the commands it issues.
 `env.yaml` is still
-executable configuration: its `command:` runs with your privileges, so review it
-like a Makefile. `generate` is the dry run.
+executable configuration: its command line runs with your privileges, and its
+context decides where, so review it like a Makefile. `generate` is the dry run.
 
 **Preflight is read-only and asks for the least it needs.** Docker and podman run
 `info`. Kubernetes asks `auth can-i` only for what the command is about to write:
-`create` (deploy) or `delete` (remove) of each kind the manifest holds
-(deployments, configmaps and, when written, services, secrets,
-persistentvolumeclaims, and cluster-wide persistentvolumes), `patch deployments`
+`create` (deploy) of each kind the manifest holds (deployments, configmaps
+and, when written, services, secrets, persistentvolumeclaims, and cluster-wide
+persistentvolumes), `delete` (remove) of exactly the kinds in the set it
+derives from the env file (so an identity whose Role covers only what was
+deployed passes), `patch deployments`
 for start, stop and restart. `status`, `logs` and `cli` are not probed at all on
 kubernetes: they read what they may and report what they are refused, so a
 read-only account is never turned away by a question. Every probe of a command
@@ -202,12 +226,23 @@ carries no Namespace document either (`generate` still does, for a manual apply)
 the namespace is read, and only an absent one is created, on its own, when this
 identity may.
 
-**Teardown reverses the manifest order.** kubectl deletes documents in file
-order and waits on each. In creation order a `libs.pvc.create` claim precedes the
-Deployment that mounts it, and `kubernetes.io/pvc-protection` holds the claim
-while a pod still mounts it, so the delete deadlocks. Reversed, the workload goes
-first. Every Secret the tool owns is reduced to kind and name, so `remove`
-resolves no credential and opens no store.
+**Teardown deletes what the file names, workload first.** Only `validate`,
+`generate` and `deploy` need the whole env file. `remove` decodes it strictly,
+runs neither the shared module's check nor the tool's own rules, reads no
+workflow and renders nothing; it derives the objects `deploy` builds from the
+keys the file states (`gen.KubernetesRemoveSet`, `gen.PodmanRemoveSecrets`,
+`dockergen.Teardown`) and hands kubectl their kinds and names alone
+(`deploy.Teardown`). A part the file leaves out is left out, never an error, so
+a file other than the one used to deploy removes what that file names, and the
+permission probes ask only for the kinds in the set. `--ignore-not-found`
+makes a missing object no error, and a Secret the file names as the
+operator's (`secrets.*.existing`, a store's `existing.secret`) is never in the
+set. The namespace is the one key past the name it requires: deleting in the
+context's namespace on a guess could reach another instance, so it is checked,
+with the names, before the confirmation is asked. kubectl deletes documents in
+file order and waits on each; `kubernetes.io/pvc-protection` holds a claim
+while a pod still mounts it, so the Service and the Deployment go first and the
+claim after, its PersistentVolume right behind it.
 
 ## 4. Kubernetes
 
@@ -218,7 +253,7 @@ it runs `kubectl rollout restart`. After a deploy, start and restart the tool
 waits for the rollout (300s). The wait is a convenience: a refusal warns and the
 command succeeds, a timeout or failed rollout is exit 1.
 
-**Everything is named after `deployment.name`.** `<name>-config`,
+**Everything is named after `kubernetes.name`.** `<name>-config`,
 `<name>-credentials`, `<name>-stores`, `<name>-image-pull`, `<name>-libs`. A
 Deployment name is unique in its namespace, so these are too. Earlier releases
 let each object take its own name, and two instances given the same one shared
@@ -226,9 +261,11 @@ it: each deploy overwrote the other's credentials, either `remove` deleted them
 for both, and a shared libs claim made `remove` hang on `pvc-protection`. A
 PersistentVolume is cluster-scoped, so its name also carries the namespace.
 `spec.CreatedNames` lists them by kind and name (Deployment, Service, ConfigMap,
-each Secret, the claim), the one list that `validate` holds to 63 characters and
-that `remove` passes to the namespace gate as its own, so another kind of object
-that merely shares a name still keeps the namespace.
+each Secret, the claim), the list that `validate` holds to 63 characters;
+`gen.KubernetesRemoveSet` is the ones the env file makes, the list `remove`
+deletes and passes to the namespace gate as its own, so another kind of object
+that merely shares a name, or one of ours the file no longer names, still keeps
+the namespace.
 
 **Liveness and readiness are different checks.** Liveness is a `tcpSocket` probe
 on the management port, because it decides whether kubelet restarts the
@@ -248,27 +285,33 @@ complete for `kubectl apply`, so the credentials Secret and every store the tool
 holds are rendered into it. With `-o` the file is written `0600`. The other
 platforms never write a credential to disk.
 
-**`image-pull.create` defaults to false.** Building a Secret is a mutation, and
-naming one you manage must not overwrite it. It also keeps the registry account
-optional in `env.yaml`.
+**The image-pull Secret follows the file.** The tool builds `<name>-image-pull`
+only when `image.user` and `image.pass` are set, and a Secret named in
+`secrets.imagePull.existing` is used as named, never overwritten. Setting both
+is refused by the shared module's check, so neither silently wins. The registry
+account stays optional in `env.yaml`.
 
 **A store kept in a Secret you manage** (`existing.secret`) is read by the pod
 directly. `deploy` checks that the Secret holds every key the pod reads before
 applying, because `validate` cannot see the cluster. The tool never writes or
 deletes such a Secret.
 
-**Omitting `credentials` once a credential is set is an error.** The connector
-would still start, since the configtree import is optional, and fail later
-against whatever it could not authenticate to. `remove` only warns: a teardown
-needs no credential.
+**The credentials Secret follows the file.** The tool builds
+`<name>-credentials` whenever the config names a credential, unless
+`secrets.credentials.existing` names a Secret you manage. There is no switch to
+forget: without the Secret the connector would still start, since the
+configtree import is optional, and fail later against whatever it could not
+authenticate to.
 
-**`host-gateway` is left out with a warning, and `cpuset` is refused.** One
-`env.yaml` serves every platform, so an entry meant for docker and podman should
-not block a file that also has a `kubernetes` section. A pod has no static host
-address, and `hostAliases` takes an address only, so the entry is skipped and
-`validate` warns. A pod spec has no field that pins to cores, so a `cpuset`
-would be dropped silently; refusing it keeps the pinning you asked for from
-going missing.
+**`host-gateway` fails `validate` and is left out elsewhere, and there is no
+`cpuset`.** A pod has no static host address, and `hostAliases` takes an
+address only, so the entry cannot be applied. `validate`, whose job is to say
+what will not be applied, fails on it. One `env.yaml` serves every platform, so
+an entry meant for docker and podman does not block `generate` or `deploy` of
+the `kubernetes` section: they leave it out of the Deployment without a word.
+A pod spec has no field that pins to cores, so `kubernetes.resources` has no
+`cpuset` key, and the strict decoder refuses one instead of dropping the
+pinning you asked for.
 
 ## 5. Docker
 
@@ -324,7 +367,7 @@ into the file.
 **The healthcheck is exec form and never restarts.** Exec form gives compose no
 shell string to reinterpret. What to do about an unhealthy instance stays yours.
 
-**`project-name` is declared in the file.** Without `name:` compose names the
+**`projectName` is declared in the file.** Without `name:` compose names the
 project after the directory, which would make `status`'s grouping an accident of
 where `env.yaml` lives. Compose resolves `-p`, then `COMPOSE_PROJECT_NAME`, then
 the file, so an exported variable silently wins. `container_name` is host-unique
@@ -337,18 +380,20 @@ so `memory` is checked against that grammar and `1Gi` is refused with the fix.
 neither engine reads `500m`. `cpuset` is a separate key because a quota limits
 CPU time and does not choose cores; pinning needs both.
 
-**`extra-hosts` is written as `host:ip`.** Compose, docker and podman all split
+**`extraHosts` is written as `host:ip`.** Compose, docker and podman all split
 at the first colon, so a bare IPv6 address survives. The `host=ip` separator
 needs Compose 2.24.1, above the Compose 2.23.1 floor.
 
-**Docker has no host probe for `resources`.** `docker.command` can name a remote
-`--context` or podman's docker shim, so the host this tool can inspect need not
-be the host the container lands on. An answer from the wrong machine is worse
+**Docker has no host probe for `resources`.** `docker.context` can name a
+remote engine, and `docker` may be podman's docker shim, so the host this tool
+can inspect need not be the host the container lands on. An answer from the wrong machine is worse
 than none, so the engine reports an unmet limit when it creates the container.
 
-**`name` and `project-name` are DNS-1123 labels**, stricter than compose's own
-rule, which also allows an underscore and a trailing hyphen. One grammar for
-every name in the spec is worth more than those two spellings.
+**`name` is a DNS label; `projectName` takes compose's own rule.** The project
+name is a key both tools share, so the shared module checks it, with compose's
+grammar: lower-case letters, digits, `_` and `-`, starting with a letter or
+digit. The container name stays a DNS label, the grammar of every other name in
+the spec.
 
 **Bind-mount sources are checked before `up`.** Compose creates a missing bind
 source as an empty directory, so the connector would start without its store and
@@ -363,7 +408,8 @@ leave the status password on disk. `deploy` loads credentials, `application.yml`
 the status script, the logback config and every selected store as secrets, on
 stdin, and writes only the `.container` unit. `libs.dir` is the one `Volume=`.
 Secrets are named `<name>-<role>` so `deploy` can delete the ones a spec stops
-mounting and `remove` can delete them all.
+mounting and `remove` can delete them all by name: those env.yaml names and
+those the deployed unit mounts, read before it is removed, without a workflow.
 
 **`target=` is an absolute path.** Given a bare name podman places a mount secret
 under `/run/secrets`, and the connector reads credentials only from
@@ -440,7 +486,7 @@ restarts a unit. Nothing is written before the answer:
 The `systemctl`, `loginctl` and `podman` argv come from the shared `systemd` and
 `podman` packages, and the docker commands from `containercli`.
 
-**`resources` and `extra-hosts` use `PodmanArgs=`, not native keys.** The
+**`resources` and `extraHosts` use `PodmanArgs=`, not native keys.** The
 quadlet `Memory=` key needs podman 5.5, and `AddHost=` is newer than the podman
 4.5 floor. `PodmanArgs=` dates from 4.4, so one spelling works on every
 supported release. Each argument gets its own line, in the order memory, cpus,
@@ -480,7 +526,7 @@ that would widen it. `TestQuadletKeysAreWithinTheFloor` holds every quadlet key
 to podman 4.5, and `TestSecretTargetsAreAbsolutePaths` holds every secret to an
 absolute target.
 
-**`run-as: image` keeps the restrictions.** It drops only the identity. Root
+**`runAs: default` keeps the restrictions.** It drops only the identity. Root
 without `CAP_DAC_OVERRIDE` reads only what the file modes allow, so deploy's
 mount check (`cmd/solmq-conn-util/runas.go`) judges root by the mode bits like
 any uid. Group 0 is the default gid because the image's own files belong to it.
@@ -492,7 +538,7 @@ source such as SSSD grants and which the files cannot show, and `rootless.CheckI
 refuses a numeric run-as id outside it. A refusal appends `rootless.SubIDFix`, the
 `usermod` line for a range `rootless.NextFreeRange` computes from `/etc/subuid` and
 `/etc/subgid` (marked as not computed when they cannot be read), then this tool's
-own alternatives. Id 0 and `run-as: image` need no range. Deploy exits 1 before it
+own alternatives. Id 0 and `runAs: default` need no range. Deploy exits 1 before it
 stores or writes anything; validate reports a host error. The static
 `checkRootlessRange` lint in validate stays, for a host that is not this one. No
 core-limit check: the unit sets no core ulimit, so there is nothing to compare the
@@ -536,7 +582,7 @@ mutual TLS refuses with `MQRC_JSSE_ERROR` (2397). A hand-written
 of one queue manager per connector.
 
 **`useIBMCipherMappings=false`** is set in `JAVA_TOOL_OPTIONS` whenever an MQ
-binder uses TLS, because `cipher:` takes a JCE name. User `java-options.tool`
+binder uses TLS, because `cipher:` takes a JCE name. User `javaOptions.tool`
 values are appended after it, so a user option that sets the same property wins.
 IBM MQ 9.3.3 CD and 9.4.0 removed the property, so with the client `download
 jar mq` fetches by default the flag is inert.
@@ -793,7 +839,7 @@ preflight `info` and its one failure message, compose with its file on stdin, th
 lifecycle verbs, the container listing, exec, upload and logs) and read back with
 `containercli/inspect`, which decodes `container inspect` and strips control
 characters (`inspect.Printable`) from anything the engine supplied before it is
-printed. This module keeps the `command:` allowlist and the `runner.Runner` calls;
+printed. This module keeps the command allowlist and the `runner.Runner` calls;
 the package only builds `Cmd` values. Names read back from the engine are held to
 `containercli.ValidName` before they can reach an argv.
 

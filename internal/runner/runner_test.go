@@ -38,6 +38,10 @@ func approve(t *testing.T, names ...string) execguard.Approvals {
 	return a
 }
 
+// line is a command line a test writes as one string, the way a --command
+// override arrives: split on whitespace, every entry named by the flag.
+func line(s string) spec.Command { return spec.OverrideCommand("--command", s) }
+
 // fakeRunner records every invocation so tests can assert the exact argv/stdin
 // crossing the exec boundary without starting a process.
 type fakeRunner struct {
@@ -124,7 +128,7 @@ func TestParseCommand(t *testing.T) {
 		{"/tmp/evil", nil, false},                  // path, not a bare name
 	}
 	for _, c := range cases {
-		got, err := ParseCommand(validate.PlatformKubernetes, c.in, noApprovals)
+		got, err := ParseCommand(validate.PlatformKubernetes, line(c.in), noApprovals)
 		if c.ok {
 			if err != nil {
 				t.Errorf("ParseCommand(%q) unexpected error: %v", c.in, err)
@@ -150,10 +154,10 @@ func TestParseCommand(t *testing.T) {
 // approval reaches: `sudo podman` is refused as a usage error whatever the
 // approvals say, and --allow-command sudo is refused by Approve itself.
 func TestParseCommandExtraAllowed(t *testing.T) {
-	if _, err := ParseCommand(validate.PlatformPodman, "lima podman", noApprovals); err == nil {
+	if _, err := ParseCommand(validate.PlatformPodman, line("lima podman"), noApprovals); err == nil {
 		t.Fatal("lima podman must be rejected without --allow-command lima")
 	}
-	got, err := ParseCommand(validate.PlatformPodman, "lima podman", approve(t, "lima"))
+	got, err := ParseCommand(validate.PlatformPodman, line("lima podman"), approve(t, "lima"))
 	if err != nil {
 		t.Fatalf("ParseCommand with lima approved unexpected error: %v", err)
 	}
@@ -162,8 +166,8 @@ func TestParseCommandExtraAllowed(t *testing.T) {
 		t.Errorf("ParseCommand(%q) = %v, want %v", "lima podman", got, want)
 	}
 
-	_, err = ParseCommand(validate.PlatformPodman, "sudo podman", approve(t, "lima"))
-	if err == nil || !strings.Contains(err.Error(), `podman.command[0] = "sudo" is a privilege-escalation wrapper (sudo), which is never permitted`) {
+	_, err = ParseCommand(validate.PlatformPodman, line("sudo podman"), approve(t, "lima"))
+	if err == nil || !strings.Contains(err.Error(), `--command = "sudo" is a privilege-escalation wrapper (sudo), which is never permitted`) {
 		t.Fatalf("sudo podman must be refused as an escalation wrapper, got %v", err)
 	}
 	if !exitcode.IsUsage(err) {
@@ -174,10 +178,44 @@ func TestParseCommandExtraAllowed(t *testing.T) {
 	}
 }
 
+// TestParseCommandNamesTheKey pins that a section's command line reaches the
+// guard as the argv entries it was built from: a refusal names the key the entry
+// was written in (a context file holding a space stays one entry, refused as
+// one argument under kubernetes.contextFile), and the argv handed back is a
+// copy, so appending a subcommand never writes into the section's line.
+func TestParseCommandNamesTheKey(t *testing.T) {
+	_, err := ParseCommand(validate.PlatformKubernetes, spec.SectionCommand("kubernetes", "kubectl", "/home/u/my kube/config", ""), noApprovals)
+	if err == nil || !strings.Contains(err.Error(), `kubernetes.contextFile = "/home/u/my kube/config" contains whitespace inside one argument`) {
+		t.Errorf("a context file with a space must be refused as one argument named by its key, got %v", err)
+	}
+	if !exitcode.IsUsage(err) {
+		t.Errorf("the refusal must be a usage error (exit 2), got %v", err)
+	}
+	_, err = ParseCommand(validate.PlatformDocker, spec.SectionCommand("docker", "docker", "", "prod;id"), noApprovals)
+	if err == nil || !strings.Contains(err.Error(), `docker.context = "prod;id" contains ";"`) {
+		t.Errorf("a refused context must be named docker.context, got %v", err)
+	}
+	c := spec.SectionCommand("kubernetes", "kubectl", "/k/config", "")
+	c.Argv = append(make([]string, 0, 8), c.Argv...)
+	first, err := ParseCommand(validate.PlatformKubernetes, c, noApprovals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply := append(first, "apply")
+	second, err := ParseCommand(validate.PlatformKubernetes, c, noApprovals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	del := append(second, "delete")
+	if apply[3] != "apply" || del[3] != "delete" {
+		t.Errorf("two argv from one line share their storage: %q and %q", apply, del)
+	}
+}
+
 func TestKubernetesDeployApplyOnStdin(t *testing.T) {
 	f := &fakeRunner{}
 	manifest := "apiVersion: v1\nkind: Namespace\n"
-	if _, err := Kubernetes(bg(), f, "kubectl --context prod", ActionDeploy, manifest, noApprovals); err != nil {
+	if _, err := Kubernetes(bg(), f, line("kubectl --context prod"), ActionDeploy, manifest, noApprovals); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.calls) != 1 {
@@ -194,7 +232,7 @@ func TestKubernetesDeployApplyOnStdin(t *testing.T) {
 
 func TestKubernetesRemoveUsesDeleteVerb(t *testing.T) {
 	f := &fakeRunner{}
-	if _, err := Kubernetes(bg(), f, "oc", ActionRemove, "x", noApprovals); err != nil {
+	if _, err := Kubernetes(bg(), f, line("oc"), ActionRemove, "x", noApprovals); err != nil {
 		t.Fatal(err)
 	}
 	wantArgv := []string{"oc", "delete", "-f", "-", "--ignore-not-found"}
@@ -205,7 +243,7 @@ func TestKubernetesRemoveUsesDeleteVerb(t *testing.T) {
 
 func TestKubernetesRejectsUnsafeCommand(t *testing.T) {
 	f := &fakeRunner{}
-	if _, err := Kubernetes(bg(), f, "kubectl; rm -rf /", ActionDeploy, "x", noApprovals); err == nil {
+	if _, err := Kubernetes(bg(), f, line("kubectl; rm -rf /"), ActionDeploy, "x", noApprovals); err == nil {
 		t.Fatal("unsafe command must be rejected")
 	}
 	if len(f.calls) != 0 {
@@ -217,7 +255,7 @@ func TestKubernetesRejectsUnsafeCommand(t *testing.T) {
 // same guard as the apply it follows, so a refused command waits on nothing.
 func TestKubernetesRolloutStatusRejectsUnsafeCommand(t *testing.T) {
 	f := &fakeRunner{}
-	if _, err := KubernetesRolloutStatus(bg(), f, "kubectl; rm -rf /", "ns", "c", noApprovals); err == nil {
+	if _, err := KubernetesRolloutStatus(bg(), f, line("kubectl; rm -rf /"), "ns", "c", noApprovals); err == nil {
 		t.Fatal("unsafe command must be rejected")
 	}
 	if len(f.calls) != 0 {
@@ -227,7 +265,7 @@ func TestKubernetesRolloutStatusRejectsUnsafeCommand(t *testing.T) {
 
 func TestKubernetesUnknownAction(t *testing.T) {
 	f := &fakeRunner{}
-	if _, err := Kubernetes(bg(), f, "kubectl", "restart", "x", noApprovals); err == nil {
+	if _, err := Kubernetes(bg(), f, line("kubectl"), "restart", "x", noApprovals); err == nil {
 		t.Fatal("unknown action must be rejected")
 	}
 	if len(f.calls) != 0 {
@@ -239,7 +277,7 @@ func TestDockerUpAndDown(t *testing.T) {
 	f := &fakeRunner{}
 	env := []string{"MQ_CONN_1_USER=admin", "MQ_CONN_1_PASSWORD=s3cr3t"}
 	const compose = "name: proj\nservices: {}\n"
-	if _, err := Docker(bg(), f, "docker", ActionDeploy, compose, "/srv/spec", env, noApprovals); err != nil {
+	if _, err := Docker(bg(), f, line("docker"), ActionDeploy, compose, "/srv/spec", env, noApprovals); err != nil {
 		t.Fatal(err)
 	}
 	wantUp := []string{"docker", "compose", "-f", "-", "--project-directory", "/srv/spec", "up", "-d"}
@@ -252,7 +290,7 @@ func TestDockerUpAndDown(t *testing.T) {
 	if !reflect.DeepEqual(f.calls[0].env, env) {
 		t.Errorf("up env = %v, want %v (credential values must cross via Cmd.Env, never argv)", f.calls[0].env, env)
 	}
-	if _, err := Docker(bg(), f, "docker", ActionRemove, compose, "/srv/spec", env, noApprovals); err != nil {
+	if _, err := Docker(bg(), f, line("docker"), ActionRemove, compose, "/srv/spec", env, noApprovals); err != nil {
 		t.Fatal(err)
 	}
 	wantDown := []string{"docker", "compose", "-f", "-", "--project-directory", "/srv/spec", "down"}
@@ -269,7 +307,7 @@ func TestDockerUpAndDown(t *testing.T) {
 
 func TestDockerRejectsUnsafeCommand(t *testing.T) {
 	f := &fakeRunner{}
-	if _, err := Docker(bg(), f, "docker `id`", ActionDeploy, "x", "/srv/spec", nil, noApprovals); err == nil {
+	if _, err := Docker(bg(), f, line("docker `id`"), ActionDeploy, "x", "/srv/spec", nil, noApprovals); err == nil {
 		t.Fatal("unsafe command must be rejected")
 	}
 	if len(f.calls) != 0 {
@@ -515,7 +553,7 @@ func TestPodmanIDMap(t *testing.T) {
 		want string
 	}{{false, "UIDMap"}, {true, "GIDMap"}} {
 		r := &splitRunner{stdout: "0:1 1:65536 \n", stderr: "WARN[0000] a warning\n"}
-		out, err := PodmanIDMap(bg(), r, "podman", c.gid, noApprovals)
+		out, err := PodmanIDMap(bg(), r, line("podman"), c.gid, noApprovals)
 		if err != nil || out != "0:1 1:65536 \n" {
 			t.Fatalf("out=%q err=%v", out, err)
 		}
@@ -523,12 +561,12 @@ func TestPodmanIDMap(t *testing.T) {
 			t.Errorf("argv = %v, want the %s query %v", r.calls[0].argv, c.want, want)
 		}
 	}
-	if _, err := PodmanIDMap(bg(), &splitRunner{err: errors.New("boom")}, "podman", false, noApprovals); err == nil ||
+	if _, err := PodmanIDMap(bg(), &splitRunner{err: errors.New("boom")}, line("podman"), false, noApprovals); err == nil ||
 		!strings.Contains(err.Error(), "boom") {
 		t.Errorf("a failed query is an error carrying the cause, got %v", err)
 	}
 	f := &fakeRunner{}
-	if _, err := PodmanIDMap(bg(), f, "podman; rm -rf /", false, noApprovals); err == nil || len(f.calls) != 0 {
+	if _, err := PodmanIDMap(bg(), f, line("podman; rm -rf /"), false, noApprovals); err == nil || len(f.calls) != 0 {
 		t.Errorf("an unsafe command is refused before anything runs: err=%v calls=%d", err, len(f.calls))
 	}
 }
@@ -767,7 +805,7 @@ func TestPodmanDeployStartFailureIsReported(t *testing.T) {
 
 func TestDockerUnknownAction(t *testing.T) {
 	f := &fakeRunner{}
-	if _, err := Docker(bg(), f, "docker", "restart", "x", "/srv/spec", nil, noApprovals); err == nil {
+	if _, err := Docker(bg(), f, line("docker"), "restart", "x", "/srv/spec", nil, noApprovals); err == nil {
 		t.Fatal("unknown action must be rejected")
 	}
 	if len(f.calls) != 0 {
@@ -795,7 +833,7 @@ func TestPodmanSecretCreateRemovesThenCreatesValueOnStdin(t *testing.T) {
 	f := &fakeRunner{}
 	const name = "mq-conn-1-password"
 	const value = "s3cr3t"
-	if _, err := PodmanSecretCreate(bg(), f, "podman", name, value, false, noApprovals); err != nil {
+	if _, err := PodmanSecretCreate(bg(), f, line("podman"), name, value, false, noApprovals); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.calls) != 2 {
@@ -828,14 +866,14 @@ func TestPodmanSecretCreateRemovesThenCreatesValueOnStdin(t *testing.T) {
 // the value on stdin, so a failed create leaves the previous one in place.
 func TestPodmanSecretCreateReplacesInOneCall(t *testing.T) {
 	f := &fakeRunner{}
-	if _, err := PodmanSecretCreate(bg(), f, "podman", "c-tls-ts", "bytes", true, noApprovals); err != nil {
+	if _, err := PodmanSecretCreate(bg(), f, line("podman"), "c-tls-ts", "bytes", true, noApprovals); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"podman", "secret", "create", "--replace", "c-tls-ts", "-"}; len(f.calls) != 1 || !reflect.DeepEqual(f.calls[0].argv, want) || f.calls[0].stdin != "bytes" {
 		t.Errorf("calls = %+v, want one %v with the value on stdin", f.calls, want)
 	}
 	failing := &fakeRunner{err: fmt.Errorf("boom")}
-	if _, err := PodmanSecretCreate(bg(), failing, "podman", "c-tls-ts", "bytes", true, noApprovals); err == nil || !strings.Contains(err.Error(), "podman secret create --replace c-tls-ts") {
+	if _, err := PodmanSecretCreate(bg(), failing, line("podman"), "c-tls-ts", "bytes", true, noApprovals); err == nil || !strings.Contains(err.Error(), "podman secret create --replace c-tls-ts") {
 		t.Errorf("err = %v", err)
 	}
 }
@@ -844,7 +882,7 @@ func TestPodmanSecretCreateReplacesInOneCall(t *testing.T) {
 // podman.SupportsReplace holds it to 4.7, whatever space surrounds it.
 func TestPodmanVersion(t *testing.T) {
 	r := &splitRunner{stdout: "5.8.2\n", stderr: "WARN[0000] a warning\n"}
-	v, err := PodmanVersion(bg(), r, "podman", noApprovals)
+	v, err := PodmanVersion(bg(), r, line("podman"), noApprovals)
 	if err != nil || v != "5.8.2" {
 		t.Fatalf("v=%q err=%v", v, err)
 	}
@@ -857,13 +895,13 @@ func TestPodmanVersion(t *testing.T) {
 		}
 	}
 	padded := &splitRunner{stdout: "  4.7.0 \n"}
-	if v, err := PodmanVersion(bg(), padded, "podman", noApprovals); err != nil || !podman.SupportsReplace(v) {
+	if v, err := PodmanVersion(bg(), padded, line("podman"), noApprovals); err != nil || !podman.SupportsReplace(v) {
 		t.Errorf("a version with surrounding space must parse: v=%q err=%v", v, err)
 	}
-	if _, err := PodmanVersion(bg(), &splitRunner{err: errors.New("boom")}, "podman", noApprovals); err == nil {
+	if _, err := PodmanVersion(bg(), &splitRunner{err: errors.New("boom")}, line("podman"), noApprovals); err == nil {
 		t.Error("a failed version call is an error")
 	}
-	if _, err := PodmanVersion(bg(), &splitRunner{}, "podman; id", noApprovals); err == nil {
+	if _, err := PodmanVersion(bg(), &splitRunner{}, line("podman; id"), noApprovals); err == nil {
 		t.Error("an unsafe command is refused")
 	}
 }
@@ -883,7 +921,7 @@ func TestPodmanSupportsHostGateway(t *testing.T) {
 // section.
 func TestPodmanHost(t *testing.T) {
 	r := &splitRunner{stdout: `{"arch":"amd64","cgroupControllers":["cpu","memory","pids"],"cpus":8,"hostname":"h"}` + "\n", stderr: "WARN[0000] a warning\n"}
-	h, err := PodmanHost(bg(), r, "podman", noApprovals)
+	h, err := PodmanHost(bg(), r, line("podman"), noApprovals)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -896,13 +934,13 @@ func TestPodmanHost(t *testing.T) {
 
 	// A cgroup v1 host reports an empty list, which decodes to none.
 	v1 := &splitRunner{stdout: `{"cgroupControllers":[],"cpus":2}`}
-	if h, err := PodmanHost(bg(), v1, "podman", noApprovals); err != nil || len(h.CgroupControllers) != 0 || h.CPUs != 2 {
+	if h, err := PodmanHost(bg(), v1, line("podman"), noApprovals); err != nil || len(h.CgroupControllers) != 0 || h.CPUs != 2 {
 		t.Errorf("cgroup v1 host = %+v, err = %v", h, err)
 	}
 
 	// A command with flags keeps them ahead of the fixed arguments.
 	f := &splitRunner{stdout: `{}`}
-	if _, err := PodmanHost(bg(), f, "podman --remote", noApprovals); err != nil {
+	if _, err := PodmanHost(bg(), f, line("podman --remote"), noApprovals); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"podman", "--remote", "info", "--format", "{{json .Host}}"}; !reflect.DeepEqual(f.calls[0].argv, want) {
@@ -915,15 +953,15 @@ func TestPodmanHost(t *testing.T) {
 // ParseCommand is refused before anything runs.
 func TestPodmanHostErrors(t *testing.T) {
 	failing := &splitRunner{stderr: "Error: cannot connect to the socket", err: fmt.Errorf("exit status 125")}
-	if _, err := PodmanHost(bg(), failing, "podman", noApprovals); err == nil || !strings.Contains(err.Error(), "podman info: ") || !strings.Contains(err.Error(), "cannot connect to the socket") {
+	if _, err := PodmanHost(bg(), failing, line("podman"), noApprovals); err == nil || !strings.Contains(err.Error(), "podman info: ") || !strings.Contains(err.Error(), "cannot connect to the socket") {
 		t.Errorf("runner failure: err = %v", err)
 	}
 	notJSON := &splitRunner{stdout: "host: amd64\n"}
-	if h, err := PodmanHost(bg(), notJSON, "podman", noApprovals); err == nil || !strings.Contains(err.Error(), "podman info: its host section is not the JSON") || h.CPUs != 0 || h.CgroupControllers != nil {
+	if h, err := PodmanHost(bg(), notJSON, line("podman"), noApprovals); err == nil || !strings.Contains(err.Error(), "podman info: its host section is not the JSON") || h.CPUs != 0 || h.CgroupControllers != nil {
 		t.Errorf("bad JSON: h = %+v, err = %v", h, err)
 	}
 	unsafe := &splitRunner{stdout: `{}`}
-	if _, err := PodmanHost(bg(), unsafe, "podman; rm -rf /", noApprovals); err == nil {
+	if _, err := PodmanHost(bg(), unsafe, line("podman; rm -rf /"), noApprovals); err == nil {
 		t.Error("an unsafe command must be refused")
 	}
 	if len(unsafe.calls) != 0 {
@@ -933,7 +971,7 @@ func TestPodmanHostErrors(t *testing.T) {
 
 func TestPodmanSecretCreateSkipsCreateWhenRmFails(t *testing.T) {
 	f := &fakeRunner{err: fmt.Errorf("boom")}
-	_, err := PodmanSecretCreate(bg(), f, "podman", "mq-conn-1-password", "s3cr3t", false, noApprovals)
+	_, err := PodmanSecretCreate(bg(), f, line("podman"), "mq-conn-1-password", "s3cr3t", false, noApprovals)
 	if err == nil {
 		t.Fatal("a failed rm must surface as an error")
 	}
@@ -947,7 +985,7 @@ func TestPodmanSecretCreateSkipsCreateWhenRmFails(t *testing.T) {
 
 func TestPodmanSecretCreateReportsCreateFailure(t *testing.T) {
 	f := &fakeRunner{errByCall: map[int]error{1: fmt.Errorf("boom")}}
-	_, err := PodmanSecretCreate(bg(), f, "podman", "mq-conn-1-password", "s3cr3t", false, noApprovals)
+	_, err := PodmanSecretCreate(bg(), f, line("podman"), "mq-conn-1-password", "s3cr3t", false, noApprovals)
 	if err == nil {
 		t.Fatal("a failed create must surface as an error")
 	}
@@ -961,7 +999,7 @@ func TestPodmanSecretCreateReportsCreateFailure(t *testing.T) {
 
 func TestPodmanSecretCreateRejectsUnsafeCommand(t *testing.T) {
 	f := &fakeRunner{}
-	if _, err := PodmanSecretCreate(bg(), f, "podman; rm -rf /", "name", "value", false, noApprovals); err == nil {
+	if _, err := PodmanSecretCreate(bg(), f, line("podman; rm -rf /"), "name", "value", false, noApprovals); err == nil {
 		t.Fatal("unsafe command must be rejected")
 	}
 	if len(f.calls) != 0 {
@@ -972,7 +1010,7 @@ func TestPodmanSecretCreateRejectsUnsafeCommand(t *testing.T) {
 func TestPodmanSecretRemoveBatchesNames(t *testing.T) {
 	f := &fakeRunner{}
 	names := []string{"mq-conn-1-user", "mq-conn-1-password", "truststore-password"}
-	if _, err := PodmanSecretRemove(bg(), f, "podman", names, noApprovals); err != nil {
+	if _, err := PodmanSecretRemove(bg(), f, line("podman"), names, noApprovals); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.calls) != 1 {
@@ -986,7 +1024,7 @@ func TestPodmanSecretRemoveBatchesNames(t *testing.T) {
 
 func TestPodmanSecretRemoveNoNamesIsNoop(t *testing.T) {
 	f := &fakeRunner{}
-	out, err := PodmanSecretRemove(bg(), f, "podman", nil, noApprovals)
+	out, err := PodmanSecretRemove(bg(), f, line("podman"), nil, noApprovals)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1000,7 +1038,7 @@ func TestPodmanSecretRemoveNoNamesIsNoop(t *testing.T) {
 
 func TestPodmanSecretRemoveRejectsUnsafeCommand(t *testing.T) {
 	f := &fakeRunner{}
-	if _, err := PodmanSecretRemove(bg(), f, "podman; rm -rf /", []string{"name"}, noApprovals); err == nil {
+	if _, err := PodmanSecretRemove(bg(), f, line("podman; rm -rf /"), []string{"name"}, noApprovals); err == nil {
 		t.Fatal("unsafe command must be rejected")
 	}
 	if len(f.calls) != 0 {
@@ -1010,7 +1048,7 @@ func TestPodmanSecretRemoveRejectsUnsafeCommand(t *testing.T) {
 
 func TestPodmanSecretRemoveReportsFailure(t *testing.T) {
 	f := &fakeRunner{err: fmt.Errorf("boom")}
-	_, err := PodmanSecretRemove(bg(), f, "podman", []string{"name"}, noApprovals)
+	_, err := PodmanSecretRemove(bg(), f, line("podman"), []string{"name"}, noApprovals)
 	if err == nil {
 		t.Fatal("a failed rm must surface as an error")
 	}
@@ -1120,7 +1158,7 @@ var deployProbe = []rbac.Probe{{Verb: "create", Resource: "deployments"}}
 
 func TestPreflightKubernetesArgvDeployNoNamespace(t *testing.T) {
 	f := &fakeRunner{}
-	if _, err := Preflight(bg(), f, validate.PlatformKubernetes, "kubectl --context prod", false, deployProbe, noApprovals); err != nil {
+	if _, err := Preflight(bg(), f, validate.PlatformKubernetes, line("kubectl --context prod"), false, deployProbe, noApprovals); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"kubectl", "--context", "prod", "auth", "can-i", "create", "deployments"}
@@ -1132,7 +1170,7 @@ func TestPreflightKubernetesArgvDeployNoNamespace(t *testing.T) {
 func TestPreflightKubernetesArgvRemoveWithNamespace(t *testing.T) {
 	f := &fakeRunner{}
 	probes := []rbac.Probe{{Verb: "delete", Resource: "deployments", Namespace: "solace"}}
-	if _, err := Preflight(bg(), f, validate.PlatformKubernetes, "oc", false, probes, noApprovals); err != nil {
+	if _, err := Preflight(bg(), f, validate.PlatformKubernetes, line("oc"), false, probes, noApprovals); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"oc", "auth", "can-i", "delete", "deployments", "-n", "solace"}
@@ -1143,7 +1181,7 @@ func TestPreflightKubernetesArgvRemoveWithNamespace(t *testing.T) {
 
 func TestPreflightDockerArgvIsInfo(t *testing.T) {
 	f := &fakeRunner{}
-	if _, err := Preflight(bg(), f, validate.PlatformDocker, "docker --context foo", false, nil, noApprovals); err != nil {
+	if _, err := Preflight(bg(), f, validate.PlatformDocker, line("docker --context foo"), false, nil, noApprovals); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"docker", "--context", "foo", "info"}
@@ -1154,7 +1192,7 @@ func TestPreflightDockerArgvIsInfo(t *testing.T) {
 
 func TestPreflightPodmanArgvIsInfo(t *testing.T) {
 	f := &fakeRunner{}
-	if _, err := Preflight(bg(), f, validate.PlatformPodman, "podman", false, nil, noApprovals); err != nil {
+	if _, err := Preflight(bg(), f, validate.PlatformPodman, line("podman"), false, nil, noApprovals); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"podman", "info"}
@@ -1181,7 +1219,7 @@ func TestPreflightFailureWrapsPlatformHint(t *testing.T) {
 		if c.platform == validate.PlatformKubernetes {
 			probes = deployProbe
 		}
-		out, err := Preflight(bg(), f, c.platform, c.command, c.rootless, probes, noApprovals)
+		out, err := Preflight(bg(), f, c.platform, line(c.command), c.rootless, probes, noApprovals)
 		if err == nil {
 			t.Fatalf("%s: preflight failure must surface as an error", c.platform)
 		}
@@ -1210,7 +1248,7 @@ func TestPreflightFailureWrapsPlatformHint(t *testing.T) {
 // dropped there: a terminal escape from the engine is never acted on.
 func TestPreflightFailureDropsControlCharactersFromEngineOutput(t *testing.T) {
 	f := &fakeRunner{err: fmt.Errorf("refused"), out: "bad\x1b[2Jnews\nsecond line"}
-	_, err := Preflight(bg(), f, validate.PlatformDocker, "docker", false, nil, noApprovals)
+	_, err := Preflight(bg(), f, validate.PlatformDocker, line("docker"), false, nil, noApprovals)
 	if err == nil || strings.Contains(err.Error(), "\x1b") {
 		t.Fatalf("want an error without the escape, got %q", err)
 	}
@@ -1230,11 +1268,11 @@ func TestKubernetesReadVerbsAskNothing(t *testing.T) {
 			t.Errorf("%s: probes = %+v, err = %v, want none", action, probes, err)
 		}
 		f := &fakeRunner{}
-		if _, err := Preflight(bg(), f, validate.PlatformKubernetes, "kubectl", false, probes, noApprovals); err != nil || len(f.calls) != 0 {
+		if _, err := Preflight(bg(), f, validate.PlatformKubernetes, line("kubectl"), false, probes, noApprovals); err != nil || len(f.calls) != 0 {
 			t.Errorf("%s: err = %v, calls = %+v, want nothing run", action, err, f.calls)
 		}
 		f = &fakeRunner{}
-		if _, err := Preflight(bg(), f, validate.PlatformDocker, "docker", false, nil, noApprovals); err != nil || !reflect.DeepEqual(f.calls[0].argv, []string{"docker", "info"}) {
+		if _, err := Preflight(bg(), f, validate.PlatformDocker, line("docker"), false, nil, noApprovals); err != nil || !reflect.DeepEqual(f.calls[0].argv, []string{"docker", "info"}) {
 			t.Errorf("%s on docker: argv = %v, err = %v, want docker info", action, f.calls[0].argv, err)
 		}
 	}
@@ -1253,7 +1291,7 @@ func TestPreflightRefusalNamesThePermission(t *testing.T) {
 	} {
 		f := &fakeRunner{out: c.out, err: fmt.Errorf("exit status 1")}
 		probes := []rbac.Probe{{Verb: "create", Resource: "deployments", Namespace: c.ns}}
-		out, err := Preflight(bg(), f, validate.PlatformKubernetes, "kubectl", false, probes, noApprovals)
+		out, err := Preflight(bg(), f, validate.PlatformKubernetes, line("kubectl"), false, probes, noApprovals)
 		var refused *rbac.RefusedError
 		if err == nil || !strings.Contains(err.Error(), c.want) || !errors.As(err, &refused) {
 			t.Errorf("out %q: error = %v, want a *RefusedError containing %s", c.out, err, c.want)
@@ -1267,7 +1305,7 @@ func TestPreflightRefusalNamesThePermission(t *testing.T) {
 	}
 	// An unreachable cluster still gets the login hint.
 	f := &fakeRunner{out: "error: You must be logged in to the server (Unauthorized)\n", err: fmt.Errorf("exit status 1")}
-	if _, err := Preflight(bg(), f, validate.PlatformKubernetes, "kubectl", false, deployProbe, noApprovals); err == nil || !strings.Contains(err.Error(), "oc login") {
+	if _, err := Preflight(bg(), f, validate.PlatformKubernetes, line("kubectl"), false, deployProbe, noApprovals); err == nil || !strings.Contains(err.Error(), "oc login") {
 		t.Errorf("an unreachable cluster keeps the login hint, got %v", err)
 	}
 }
@@ -1282,7 +1320,7 @@ func TestPreflightStopsAtTheFirstRefusal(t *testing.T) {
 		{Verb: "create", Resource: "services", Namespace: "ns"},
 	}
 	f := &fakeRunner{outByCall: map[int]string{1: "no\n"}, errByCall: map[int]error{1: fmt.Errorf("exit status 1")}}
-	_, err := Preflight(bg(), f, validate.PlatformKubernetes, "kubectl", false, probes, noApprovals)
+	_, err := Preflight(bg(), f, validate.PlatformKubernetes, line("kubectl"), false, probes, noApprovals)
 	var refused *rbac.RefusedError
 	if !errors.As(err, &refused) || refused.Probe.Resource != "secrets" {
 		t.Fatalf("want a refusal of secrets, got %v", err)
@@ -1291,7 +1329,7 @@ func TestPreflightStopsAtTheFirstRefusal(t *testing.T) {
 		t.Errorf("want 2 probes asked (deployments, secrets), got %+v", f.calls)
 	}
 	f = &fakeRunner{}
-	if _, err := Preflight(bg(), f, validate.PlatformKubernetes, "kubectl", false, probes, noApprovals); err != nil || len(f.calls) != 3 {
+	if _, err := Preflight(bg(), f, validate.PlatformKubernetes, line("kubectl"), false, probes, noApprovals); err != nil || len(f.calls) != 3 {
 		t.Errorf("all allowed: err = %v, want 3 probes asked, got %+v", err, f.calls)
 	}
 }
@@ -1300,7 +1338,7 @@ func TestPreflightStopsAtTheFirstRefusal(t *testing.T) {
 // can-i's output exits 0 without a verdict.
 func TestPreflightRefusesAnAnswerThatIsNotYes(t *testing.T) {
 	f := &fakeRunner{out: "ok\n"}
-	if _, err := Preflight(bg(), f, validate.PlatformKubernetes, "kubectl", false, deployProbe, noApprovals); err == nil ||
+	if _, err := Preflight(bg(), f, validate.PlatformKubernetes, line("kubectl"), false, deployProbe, noApprovals); err == nil ||
 		!strings.Contains(err.Error(), "could not read the answer") {
 		t.Errorf("an exit 0 without yes must be refused, got %v", err)
 	}
@@ -1308,7 +1346,7 @@ func TestPreflightRefusesAnAnswerThatIsNotYes(t *testing.T) {
 
 func TestPreflightRejectsDisallowedBinaryBeforeRunning(t *testing.T) {
 	f := &fakeRunner{}
-	if _, err := Preflight(bg(), f, validate.PlatformKubernetes, "curl", false, nil, noApprovals); err == nil {
+	if _, err := Preflight(bg(), f, validate.PlatformKubernetes, line("curl"), false, nil, noApprovals); err == nil {
 		t.Fatal("a binary outside the platform allowlist must be rejected")
 	}
 	if len(f.calls) != 0 {
@@ -1318,11 +1356,11 @@ func TestPreflightRejectsDisallowedBinaryBeforeRunning(t *testing.T) {
 
 func TestPreflightExtraAllowedThreadsThrough(t *testing.T) {
 	f := &fakeRunner{}
-	if _, err := Preflight(bg(), f, validate.PlatformPodman, "lima podman", false, nil, noApprovals); err == nil {
+	if _, err := Preflight(bg(), f, validate.PlatformPodman, line("lima podman"), false, nil, noApprovals); err == nil {
 		t.Fatal("lima podman must be rejected without an approval")
 	}
 	f = &fakeRunner{}
-	if _, err := Preflight(bg(), f, validate.PlatformPodman, "lima podman", false, nil, approve(t, "lima")); err != nil {
+	if _, err := Preflight(bg(), f, validate.PlatformPodman, line("lima podman"), false, nil, approve(t, "lima")); err != nil {
 		t.Fatalf("lima podman with lima approved unexpected error: %v", err)
 	}
 	want := []string{"lima", "podman", "info"}
@@ -1332,7 +1370,7 @@ func TestPreflightExtraAllowedThreadsThrough(t *testing.T) {
 
 	// sudo is refused before the probe runs, approvals or not.
 	f = &fakeRunner{}
-	if _, err := Preflight(bg(), f, validate.PlatformPodman, "sudo podman", false, nil, approve(t, "lima")); err == nil ||
+	if _, err := Preflight(bg(), f, validate.PlatformPodman, line("sudo podman"), false, nil, approve(t, "lima")); err == nil ||
 		!strings.Contains(err.Error(), "privilege-escalation wrapper") {
 		t.Fatalf("sudo podman must be refused as an escalation wrapper, got %v", err)
 	}
@@ -2212,7 +2250,7 @@ func TestParsingHelpersIgnoreAWarningOnStderr(t *testing.T) {
 	// line count wrong and the image check pass without comparing anything.
 	t.Run("DockerImageCommand", func(t *testing.T) {
 		r := &splitRunner{stdout: "[\"java\"]\n[\"--x\"]\n", stderr: warning}
-		ep, cmd, found, err := DockerImageCommand(bg(), r, "docker", "img:1", noApprovals)
+		ep, cmd, found, err := DockerImageCommand(bg(), r, line("docker"), "img:1", noApprovals)
 		if err != nil || !found || !reflect.DeepEqual(ep, []string{"java"}) || !reflect.DeepEqual(cmd, []string{"--x"}) {
 			t.Errorf("ep=%q cmd=%q found=%v err=%v, want the stdout answer despite the warning", ep, cmd, found, err)
 		}
@@ -2267,7 +2305,7 @@ func TestHelpersPassTheCallersContextToTheRunner(t *testing.T) {
 		call func(r gdurunner.Runner) error
 	}{
 		{"Kubernetes (combined)", func(r gdurunner.Runner) error {
-			_, err := Kubernetes(done, r, "kubectl", ActionDeploy, "x", noApprovals)
+			_, err := Kubernetes(done, r, line("kubectl"), ActionDeploy, "x", noApprovals)
 			return err
 		}},
 		{"KubernetesGetJSON (split)", func(r gdurunner.Runner) error {
@@ -2283,7 +2321,7 @@ func TestHelpersPassTheCallersContextToTheRunner(t *testing.T) {
 			return err
 		}},
 		{"Preflight", func(r gdurunner.Runner) error {
-			_, err := Preflight(done, r, validate.PlatformDocker, "docker", false, nil, noApprovals)
+			_, err := Preflight(done, r, validate.PlatformDocker, line("docker"), false, nil, noApprovals)
 			return err
 		}},
 	} {
@@ -2306,7 +2344,7 @@ func TestHelpersPassTheCallersContextToTheRunner(t *testing.T) {
 // and an unsafe command never runs.
 func TestDockerImageCommand(t *testing.T) {
 	f := &fakeRunner{out: "[\"java\",\"-cp\",\"@/app/jib-classpath-file\"]\n[\"--x=1\"]\n"}
-	ep, cmd, found, err := DockerImageCommand(bg(), f, "docker", "img:1", noApprovals)
+	ep, cmd, found, err := DockerImageCommand(bg(), f, line("docker"), "img:1", noApprovals)
 	if err != nil || !found || !reflect.DeepEqual(ep, []string{"java", "-cp", "@/app/jib-classpath-file"}) || !reflect.DeepEqual(cmd, []string{"--x=1"}) {
 		t.Fatalf("ep=%q cmd=%q found=%v err=%v", ep, cmd, found, err)
 	}
@@ -2322,12 +2360,12 @@ func TestDockerImageCommand(t *testing.T) {
 		{"one line", &fakeRunner{out: "[\"java\"]"}},
 		{"not json", &fakeRunner{out: "out\nout"}},
 	} {
-		if _, _, found, err := DockerImageCommand(bg(), c.f, "docker", "img:1", noApprovals); found || err != nil {
+		if _, _, found, err := DockerImageCommand(bg(), c.f, line("docker"), "img:1", noApprovals); found || err != nil {
 			t.Errorf("%s: found=%v err=%v, want nothing to compare", c.name, found, err)
 		}
 	}
 	unsafe := &fakeRunner{}
-	if _, _, _, err := DockerImageCommand(bg(), unsafe, "docker; rm -rf /", "img:1", noApprovals); err == nil || len(unsafe.calls) != 0 {
+	if _, _, _, err := DockerImageCommand(bg(), unsafe, line("docker; rm -rf /"), "img:1", noApprovals); err == nil || len(unsafe.calls) != 0 {
 		t.Errorf("an unsafe command must be rejected before running: err=%v calls=%d", err, len(unsafe.calls))
 	}
 }
@@ -2336,14 +2374,14 @@ func TestDockerImageCommand(t *testing.T) {
 // unsafe one before running anything.
 func TestDockerImagePull(t *testing.T) {
 	f := &fakeRunner{out: "pulled"}
-	if out, err := DockerImagePull(bg(), f, "docker --context remote", "img:1", noApprovals); err != nil || out != "pulled" {
+	if out, err := DockerImagePull(bg(), f, line("docker --context remote"), "img:1", noApprovals); err != nil || out != "pulled" {
 		t.Fatalf("out=%q err=%v", out, err)
 	}
 	if want := []string{"docker", "--context", "remote", "image", "pull", "img:1"}; len(f.calls) != 1 || !reflect.DeepEqual(f.calls[0].argv, want) {
 		t.Errorf("argv = %v, want %v", f.calls, want)
 	}
 	unsafe := &fakeRunner{}
-	if _, err := DockerImagePull(bg(), unsafe, "docker; rm -rf /", "img:1", noApprovals); err == nil || len(unsafe.calls) != 0 {
+	if _, err := DockerImagePull(bg(), unsafe, line("docker; rm -rf /"), "img:1", noApprovals); err == nil || len(unsafe.calls) != 0 {
 		t.Errorf("an unsafe command must be rejected before running: err=%v calls=%d", err, len(unsafe.calls))
 	}
 }
@@ -2359,28 +2397,28 @@ func TestLifecycleArgv(t *testing.T) {
 		want []string
 	}{
 		{"kubernetes stop", func(r gdurunner.Runner) (string, error) {
-			return KubernetesLifecycle(bg(), r, "kubectl", ActionStop, "ns", "c", 3, noApprovals)
+			return KubernetesLifecycle(bg(), r, line("kubectl"), ActionStop, "ns", "c", 3, noApprovals)
 		}, []string{"kubectl", "scale", "deployment/c", "-n", "ns", "--replicas=0"}},
 		{"kubernetes start", func(r gdurunner.Runner) (string, error) {
-			return KubernetesLifecycle(bg(), r, "oc", ActionStart, "ns", "c", 3, noApprovals)
+			return KubernetesLifecycle(bg(), r, line("oc"), ActionStart, "ns", "c", 3, noApprovals)
 		}, []string{"oc", "scale", "deployment/c", "-n", "ns", "--replicas=3"}},
 		{"kubernetes restart, current namespace", func(r gdurunner.Runner) (string, error) {
-			return KubernetesLifecycle(bg(), r, "kubectl", ActionRestart, "", "c", 1, noApprovals)
+			return KubernetesLifecycle(bg(), r, line("kubectl"), ActionRestart, "", "c", 1, noApprovals)
 		}, []string{"kubectl", "rollout", "restart", "deployment/c"}},
 		{"kubernetes restart, in a namespace", func(r gdurunner.Runner) (string, error) {
-			return KubernetesLifecycle(bg(), r, "kubectl", ActionRestart, "ns", "c", 1, noApprovals)
+			return KubernetesLifecycle(bg(), r, line("kubectl"), ActionRestart, "ns", "c", 1, noApprovals)
 		}, []string{"kubectl", "rollout", "restart", "deployment/c", "-n", "ns"}},
 		{"kubernetes rollout status", func(r gdurunner.Runner) (string, error) {
-			return KubernetesRolloutStatus(bg(), r, "kubectl", "ns", "c", noApprovals)
+			return KubernetesRolloutStatus(bg(), r, line("kubectl"), "ns", "c", noApprovals)
 		}, []string{"kubectl", "rollout", "status", "deployment/c", "-n", "ns", "--timeout=300s"}},
 		{"docker stop", func(r gdurunner.Runner) (string, error) {
-			return DockerLifecycle(bg(), r, "docker --context prod", ActionStop, "connector", noApprovals)
+			return DockerLifecycle(bg(), r, line("docker --context prod"), ActionStop, "connector", noApprovals)
 		}, []string{"docker", "--context", "prod", "stop", "connector"}},
 		{"docker start", func(r gdurunner.Runner) (string, error) {
-			return DockerLifecycle(bg(), r, "docker", ActionStart, "connector", noApprovals)
+			return DockerLifecycle(bg(), r, line("docker"), ActionStart, "connector", noApprovals)
 		}, []string{"docker", "start", "connector"}},
 		{"docker restart", func(r gdurunner.Runner) (string, error) {
-			return DockerLifecycle(bg(), r, "docker", ActionRestart, "connector", noApprovals)
+			return DockerLifecycle(bg(), r, line("docker"), ActionRestart, "connector", noApprovals)
 		}, []string{"docker", "restart", "connector"}},
 		{"podman start, user unit", func(r gdurunner.Runner) (string, error) {
 			return PodmanLifecycle(bg(), r, QuadletScope{UserMode: true}, ActionStart, "connector.service")
@@ -2400,16 +2438,16 @@ func TestLifecycleArgv(t *testing.T) {
 	}
 	for _, bad := range []func(r gdurunner.Runner) (string, error){
 		func(r gdurunner.Runner) (string, error) {
-			return KubernetesLifecycle(bg(), r, "kubectl", ActionDeploy, "ns", "c", 1, noApprovals)
+			return KubernetesLifecycle(bg(), r, line("kubectl"), ActionDeploy, "ns", "c", 1, noApprovals)
 		},
 		func(r gdurunner.Runner) (string, error) {
-			return DockerLifecycle(bg(), r, "docker", "kill", "c", noApprovals)
+			return DockerLifecycle(bg(), r, line("docker"), "kill", "c", noApprovals)
 		},
 		func(r gdurunner.Runner) (string, error) {
 			return PodmanLifecycle(bg(), r, QuadletScope{}, ActionRemove, "c.service")
 		},
 		func(r gdurunner.Runner) (string, error) {
-			return DockerLifecycle(bg(), r, "docker; rm -rf /", ActionStop, "c", noApprovals)
+			return DockerLifecycle(bg(), r, line("docker; rm -rf /"), ActionStop, "c", noApprovals)
 		},
 	} {
 		f := &fakeRunner{}
@@ -2428,7 +2466,7 @@ func TestPreflightKubernetesLifecycleAsksToPatch(t *testing.T) {
 			t.Fatalf("%s: %v", action, err)
 		}
 		f := &fakeRunner{}
-		if _, err := Preflight(bg(), f, validate.PlatformKubernetes, "kubectl", false, probes, noApprovals); err != nil {
+		if _, err := Preflight(bg(), f, validate.PlatformKubernetes, line("kubectl"), false, probes, noApprovals); err != nil {
 			t.Fatalf("%s: %v", action, err)
 		}
 		if want := []string{"kubectl", "auth", "can-i", "patch", "deployments", "-n", "ns"}; len(f.calls) != 1 || !reflect.DeepEqual(f.calls[0].argv, want) {
@@ -2547,7 +2585,7 @@ func TestDockerDeployDigest(t *testing.T) {
 				}
 				return c.inspect, c.inspectErr
 			}}
-			running, digest, err := DockerDeployDigest(bg(), r, "docker", "solmq-connector", deployKey, noApprovals)
+			running, digest, err := DockerDeployDigest(bg(), r, line("docker"), "solmq-connector", deployKey, noApprovals)
 			if (err != nil) != c.wantErr {
 				t.Fatalf("err = %v, want error = %v", err, c.wantErr)
 			}
@@ -2572,7 +2610,7 @@ func TestDockerDeployDigest(t *testing.T) {
 			}
 		})
 	}
-	if _, _, err := DockerDeployDigest(bg(), &routeRunner{reply: nil}, "docker; id", "c", deployKey, noApprovals); err == nil {
+	if _, _, err := DockerDeployDigest(bg(), &routeRunner{reply: nil}, line("docker; id"), "c", deployKey, noApprovals); err == nil {
 		t.Error("an unsafe command is refused before anything runs")
 	}
 }
@@ -2583,7 +2621,7 @@ func TestDockerDeployDigest(t *testing.T) {
 func TestPodmanSecretMatches(t *testing.T) {
 	const value = "s3cr3t"
 	r := &splitRunner{stdout: value + "\n", stderr: "WARN[0000] a warning\n"}
-	if !PodmanSecretMatches(bg(), r, "podman", "solmq-conn-app", value, noApprovals) {
+	if !PodmanSecretMatches(bg(), r, line("podman"), "solmq-conn-app", value, noApprovals) {
 		t.Error("the stored value equal to the new one matches, despite a warning on stderr")
 	}
 	want := []string{"podman", "secret", "inspect", "--showsecret", "--format", "{{.SecretData}}", "solmq-conn-app"}
@@ -2602,15 +2640,15 @@ func TestPodmanSecretMatches(t *testing.T) {
 		"a failed probe":      {stdout: value + "\n", err: fmt.Errorf("no such secret")},
 		"nothing printed":     {},
 	} {
-		if PodmanSecretMatches(bg(), rr, "podman", "n", value, noApprovals) {
+		if PodmanSecretMatches(bg(), rr, line("podman"), "n", value, noApprovals) {
 			t.Errorf("%s must read as a change", name)
 		}
 	}
 	unsafe := &splitRunner{stdout: value + "\n"}
-	if PodmanSecretMatches(bg(), unsafe, "podman; id", "n", value, noApprovals) || len(unsafe.calls) != 0 {
+	if PodmanSecretMatches(bg(), unsafe, line("podman; id"), "n", value, noApprovals) || len(unsafe.calls) != 0 {
 		t.Errorf("an unsafe command runs nothing: calls=%d", len(unsafe.calls))
 	}
-	if PodmanSecretMatches(bg(), unsafe, "podman", "", value, noApprovals) || len(unsafe.calls) != 0 {
+	if PodmanSecretMatches(bg(), unsafe, line("podman"), "", value, noApprovals) || len(unsafe.calls) != 0 {
 		t.Errorf("an empty name runs nothing: calls=%d", len(unsafe.calls))
 	}
 }

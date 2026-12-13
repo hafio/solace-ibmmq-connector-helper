@@ -93,6 +93,22 @@ func TestShippedExamplesGenerateConfig(t *testing.T) {
 	}
 }
 
+// TestShippedExamplesValidate holds the example env.yaml to the full lint the
+// `validate` verb runs: written as shipped, with real stores where it names
+// them, it loads through spec.LoadEnv -- every key one this tool reads -- and
+// validates its kubernetes, docker and podman sections with no error.
+func TestShippedExamplesValidate(t *testing.T) {
+	dir := t.TempDir()
+	req := shippedExamplesRequest(t, dir)
+	writeExampleStores(t, dir)
+	if _, err := spec.LoadEnv(req.Env.Data, testResolver(dir).Home); err != nil {
+		t.Fatalf("the shipped env.yaml must load: %v", err)
+	}
+	if errs, _ := gen.Validate(req, testResolver(dir)); len(errs) != 0 {
+		t.Fatalf("the shipped examples must validate with no errors, got: %v", errs)
+	}
+}
+
 // TestWorkflow0TransformExampleValidWhenUncommented keeps the transform
 // example shipped in workflow-0.yaml honest: uncommented -- every line from
 // "# transform:" to the end of the file loses its "# " -- the set still
@@ -135,12 +151,12 @@ func TestWorkflow0TransformExampleValidWhenUncommented(t *testing.T) {
 
 // TestEnvExtraKeysExampleValidWhenUncommented keeps the other-key examples
 // shipped in env.yaml honest: uncommented -- the connection lines and the
-// mq-defaults block -- the set still generates, with no finding about them,
+// mqDefaults block -- the set still generates, with no finding about them,
 // and each key lands under its binder.
 func TestEnvExtraKeysExampleValidWhenUncommented(t *testing.T) {
 	dir := t.TempDir()
 	req := shippedExamplesRequest(t, dir)
-	marker := regexp.MustCompile(`^(\s*)# ((?:  )?(?:connect-retries-per-host|use-authentication-mqcsp|mq-defaults)\b)`)
+	marker := regexp.MustCompile(`^(\s*)# ((?:  )?(?:connect-retries-per-host|use-authentication-mqcsp|mqDefaults)\b)`)
 	lines := strings.Split(string(req.Env.Data), "\n")
 	uncommented := 0
 	for i, l := range lines {
@@ -170,15 +186,15 @@ func TestEnvExtraKeysExampleValidWhenUncommented(t *testing.T) {
 }
 
 // TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented keeps the
-// extra-hosts and docker/podman resources examples shipped in env.yaml honest:
-// uncommented, the file has no error and one warning, the one the comments
-// promise -- host-gateway is left out while the file's kubernetes: section is
-// present.
+// extraHosts and docker/podman resources examples shipped in env.yaml honest:
+// uncommented, the file has one error and only that one, the one the comments
+// promise -- validate refuses host-gateway while the file's kubernetes: section
+// is present, since a pod's hostAliases takes an address only.
 func TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented(t *testing.T) {
 	dir := t.TempDir()
 	req := shippedExamplesRequest(t, dir)
 	writeExampleStores(t, dir)
-	marker := regexp.MustCompile(`^(\s*)# ((?:  )*(?:extra-hosts:|- ip: |hostnames:|- (?:mq1(?:\.internal)?|host\.docker\.internal)\b|resources:|cpu: "1\.5"|cpuset: |memory: 1g))`)
+	marker := regexp.MustCompile(`^(\s*)# ((?:  )*(?:extraHosts:|- ip: |hostnames:|- (?:mq1(?:\.internal)?|host\.docker\.internal)\b|resources:|cpu: "1\.5"|cpuset: |memory: 1g))`)
 	lines := strings.Split(string(req.Env.Data), "\n")
 	uncommented := 0
 	for i, l := range lines {
@@ -187,22 +203,15 @@ func TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented(t *testing.T) {
 			uncommented++
 		}
 	}
-	// extra-hosts: 1 + 2 entries and their hostnames: 2 + 3 names, plus the
+	// extraHosts: 1 + 2 entries and their hostnames: 2 + 3 names, plus the
 	// four resources lines of each of docker and podman.
 	if uncommented != 16 {
-		t.Fatalf("env.yaml no longer carries the commented extra-hosts and resources examples, found %d lines", uncommented)
+		t.Fatalf("env.yaml no longer carries the commented extraHosts and resources examples, found %d lines", uncommented)
 	}
 	req.Env.Data = []byte(strings.Join(lines, "\n"))
-	errs, warns := gen.Validate(req, testResolver(dir))
-	if len(errs) != 0 {
-		t.Fatalf("want no errors, got: %v", errs)
-	}
-	var warned bool
-	for _, w := range warns {
-		warned = warned || (strings.Contains(w.Msg, "extra-hosts[1].ip") && strings.Contains(w.Msg, "is left out of the kubernetes Deployment"))
-	}
-	if !warned {
-		t.Fatalf("want the kubernetes host-gateway warning, got: %v", warns)
+	errs, _ := gen.Validate(req, testResolver(dir))
+	if len(errs) != 1 || !strings.Contains(errs[0].Msg, `extraHosts[1].ip "host-gateway": has no form on Kubernetes`) {
+		t.Fatalf("want the kubernetes host-gateway error alone, got: %v", errs)
 	}
 }
 
@@ -286,7 +295,7 @@ func shippedExamplesRequest(t *testing.T, dir string) gen.Request {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, err := spec.ParseEnv(envData)
+	e, err := spec.LoadEnv(envData, testResolver(dir).Home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +356,8 @@ func TestWorkflowExamplesMatchGoldenSpecs(t *testing.T) {
 
 // testResolver builds a gen.Resolver the same way cmd/solmq-conn-util/main.go's
 // resolver()/fileReader()/absResolver() do: real env lookups, and file/path
-// resolution relative to dir.
+// resolution relative to dir, with dir standing in for the home directory a
+// leading ~ expands to.
 func testResolver(dir string) gen.Resolver {
 	abs := func(p string) string {
 		if filepath.IsAbs(p) {
@@ -359,5 +369,6 @@ func testResolver(dir string) gen.Resolver {
 		Env:      os.LookupEnv,
 		ReadFile: func(p string) ([]byte, error) { return os.ReadFile(abs(p)) },
 		Abs:      abs,
+		Home:     func() (string, error) { return dir, nil },
 	}
 }

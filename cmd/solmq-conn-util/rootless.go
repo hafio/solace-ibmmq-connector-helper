@@ -60,15 +60,12 @@ func checkLinger(r gdurunner.Runner, sc runner.QuadletScope) error {
 // user itself and every other id into the ranges, so an id outside them cannot be
 // mapped and the unit would not start. podman is asked for the mapping rather
 // than the files read, since a range can also come from an NSS source such as
-// SSSD. run-as: image and id 0 need no range. Deploy and validate share it.
+// SSSD. runAs: default and id 0 need no range. Deploy and validate share it.
 func checkSubIDs(r gdurunner.Runner, p *spec.Podman, ra spec.RunAsID, h hostFacts, approvals execguard.Approvals) error {
 	if ra.Image {
 		return nil
 	}
-	asWritten := p.RunAs
-	if asWritten == "" {
-		asWritten = ra.String()
-	}
+	asWritten := spec.NormalizeRunAs(p.RunAs)
 	for _, c := range []struct {
 		file string
 		gid  bool
@@ -77,12 +74,12 @@ func checkSubIDs(r gdurunner.Runner, p *spec.Podman, ra spec.RunAsID, h hostFact
 		if c.id == 0 {
 			continue // id 0 is the invoking user or group itself
 		}
-		out, err := runner.PodmanIDMap(bg(), r, p.Command, c.gid, approvals)
+		out, err := runner.PodmanIDMap(bg(), r, p.CommandLine(), c.gid, approvals)
 		if err != nil {
-			return fmt.Errorf("cannot check podman.run-as %s against this user's %s ranges: %w; fix what stopped "+
-				"podman, or set podman.run-as: image", asWritten, c.file, err)
+			return fmt.Errorf("cannot check podman.runAs %s against this user's %s ranges: %w; fix what stopped "+
+				"podman, or set podman.runAs: default", asWritten, c.file, err)
 		}
-		if err := rootless.CheckIDMap(out, c.file, c.id, "podman.run-as", asWritten); err != nil {
+		if err := rootless.CheckIDMap(out, c.file, c.id, "podman.runAs", asWritten); err != nil {
 			return subIDRefusal(err, ra, h)
 		}
 	}
@@ -106,7 +103,7 @@ func subIDRefusal(cause error, ra spec.RunAsID, h hostFacts) error {
 		files.WriteByte('\n')
 	}
 	start, end := rootless.NextFreeRange(files.String(), max(ra.UID, ra.GID)+1)
-	return fmt.Errorf("%w.\n%s\n  Or set podman.run-as to an id inside the range, or to image, which keeps the "+
+	return fmt.Errorf("%w.\n%s\n  Or set podman.runAs to an id inside the range, or to default, which keeps the "+
 		"image's own user", cause, rootless.SubIDFix(h.userName(), start, end, computed))
 }
 

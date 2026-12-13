@@ -7,85 +7,38 @@ import (
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
 
-// kubeWithImage is a fully valid kubernetes section, so a test asserting on one
-// error is not also fighting the command/service ones -- checkKube requires a
-// command and an in-range service port regardless of what is under test.
-func kubeWithImage() *spec.Kubernetes {
-	return &spec.Kubernetes{
-		Deployment: baseKubeDeploy(),
-		Command:    spec.DefaultKubeCommand,
-		Service:    baseKubeService(),
-		Secrets:    credsCreated(),
-	}
-}
-
-// credsCreated is the secrets block wfOK's credentials need on kubernetes: the
-// tool builds the Secret, so no other check is disturbed by it.
-func credsCreated() spec.Secrets {
-	return spec.Secrets{Credentials: &spec.CredentialsSecret{Create: &spec.CredCreate{}}}
-}
-
-// TestRetiredPerPlatformImageRejected pins the loud failure for each of the
-// three keys the image hoist retired. yaml drops an unknown key silently, so
-// without these a stale env.yaml would deploy whatever the top-level block said
-// while the operator believed the per-platform value was in force -- the exact
-// drift that motivated the hoist (the shipped example carried two versions).
-//
-// Each message must name the replacement, not merely reject the key.
-func TestRetiredPerPlatformImageRejected(t *testing.T) {
-	t.Run("kubernetes.deployment.image", func(t *testing.T) {
-		k := kubeWithImage()
-		k.Deployment.Image = "old:1"
-		errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
-		if !hasErr(errs, "kubernetes.deployment.image is no longer configured here") {
-			t.Fatalf("want a retired-key error, got %v", errs)
-		}
-		if !hasErr(errs, "top-level image:") {
-			t.Errorf("the error must name the replacement, got %v", errs)
-		}
-	})
-	t.Run("docker.image", func(t *testing.T) {
-		d := dockerOK()
-		d.Image = "old:1"
-		errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d, CheckDocker: true})
-		if !hasErr(errs, "docker.image is no longer configured here") {
-			t.Fatalf("want a retired-key error, got %v", errs)
-		}
-	})
-	t.Run("podman.image", func(t *testing.T) {
-		p := podmanOK()
-		p.Image = "old:1"
-		errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: p, CheckPodman: true})
-		if !hasErr(errs, "podman.image is no longer configured here") {
-			t.Fatalf("want a retired-key error, got %v", errs)
-		}
-	})
-}
-
-// TestImageBlockRequired covers the top-level block itself. tag is required
-// rather than defaulted to latest: an unpinned image is the one dependency this
-// tool would otherwise leave floating.
+// TestImageBlockRequired covers the top-level block, now the module's to
+// check: the reference is required and pinned (a tag or a digest, never
+// defaulted to latest), each part held to its grammar, and each credential a
+// literal or a variable name, never both. Every problem is marked Shared and
+// shows no value. The run is docker's, which builds no image-pull Secret, so
+// the tool's own rule on the account (TestImagePullSecretChecks) stays out.
 func TestImageBlockRequired(t *testing.T) {
+	with := func(edit func(*spec.Image)) *spec.Image {
+		img := imageOf("c", "1")
+		edit(img)
+		return img
+	}
 	tests := []struct {
 		name string
 		img  *spec.Image
 		want string
 	}{
-		{"absent entirely", nil, "image: is required"},
-		{"no name", &spec.Image{Tag: "1"}, "image.name is required"},
-		{"no tag", &spec.Image{Name: "c"}, "image.tag is required"},
-		{"unsafe name", &spec.Image{Name: "c;rm -rf /", Tag: "1"}, "image.name"},
-		{"unsafe repo", &spec.Image{Repo: "reg $(evil)", Name: "c", Tag: "1"}, "image.repo"},
-		{"unsafe tag", &spec.Image{Name: "c", Tag: "1 2"}, "image.tag"},
-		{"bad pass-env name", &spec.Image{Name: "c", Tag: "1", PassEnv: "A B"}, "image.pass-env"},
-		{"pass set both ways", &spec.Image{Name: "c", Tag: "1", Pass: "pw", PassEnv: "V"}, "use one or the other"},
-		{"user set both ways", &spec.Image{Name: "c", Tag: "1", User: "u", UserEnv: "V"}, "use one or the other"},
+		{"absent entirely", nil, "image.name: the repository must be"},
+		{"no name", imageOf("", "1"), "image.name: the repository must be"},
+		{"no tag", imageOf("c", ""), "image.tag: needs a tag or a sha256 digest"},
+		{"unsafe name", imageOf("c;rm -rf /", "1"), "image.name: the repository must be"},
+		{"unsafe registry", with(func(i *spec.Image) { i.Registry = "reg $(evil)" }), "image.registry: the registry must be a host name"},
+		{"unsafe tag", imageOf("c", "1 2"), "image.tag: the tag must be"},
+		{"bad passEnv name", with(func(i *spec.Image) { i.PassEnv = "A B" }), "image.passEnv is not a valid environment variable name"},
+		{"pass set both ways", with(func(i *spec.Image) { i.Pass, i.PassEnv = "pw", "V" }), "image.pass and image.passEnv are both set: use one or the other"},
+		{"user set both ways", with(func(i *spec.Image) { i.User, i.UserEnv = "u", "V" }), "image.user and image.userEnv are both set: use one or the other"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: tt.img, Kube: kubeWithImage(), CheckKubernetes: true})
-			if !hasErr(errs, tt.want) {
-				t.Fatalf("want an error containing %q, got %v", tt.want, errs)
+			errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: tt.img, Docker: dockerOK(), CheckDocker: true})
+			if len(errs) != 1 || !errs[0].Shared || !hasErr(errs, "env.yaml: "+tt.want) {
+				t.Fatalf("want the module's one error containing %q, got %v", tt.want, errs)
 			}
 		})
 	}
@@ -101,42 +54,17 @@ func TestImageNotRequiredWithoutAPlatform(t *testing.T) {
 	}
 }
 
-// TestImagePullSecretChecks covers the three states of the block. The middle
-// one is the reason create exists: naming a Secret must not oblige the operator
-// to hand the tool registry credentials it does not need.
+// TestImagePullSecretChecks covers the image-pull Secret on kubernetes. Naming
+// a Secret the operator manages needs no registry account, and naming one beside
+// an account is the module's refusal; without one, the account in the image
+// block is what the tool builds the Secret from, so it takes both halves (the
+// tool's own rule), and a variable it names is checked for being exported.
 func TestImagePullSecretChecks(t *testing.T) {
-	run := func(ip *spec.ImagePullSecret, img *spec.Image, env func(string) (string, bool)) ([]Issue, []Issue) {
-		k := kubeWithImage()
-		k.Secrets.ImagePull = ip
+	run := func(existing string, img *spec.Image, env func(string) (string, bool)) ([]Issue, []Issue) {
+		k := kubeOK()
+		k.Secrets.ImagePull.Existing = existing
 		return Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: img, Kube: k, CheckKubernetes: true, Env: env})
 	}
-
-	t.Run("name alone needs no registry credentials", func(t *testing.T) {
-		errs, _ := run(&spec.ImagePullSecret{Name: "regcred"}, imageOK(), nil)
-		if len(errs) != 0 {
-			t.Fatalf("referencing a Secret should not require credentials: %v", errs)
-		}
-	})
-	t.Run("name is required", func(t *testing.T) {
-		errs, _ := run(&spec.ImagePullSecret{}, imageOK(), nil)
-		if !hasErr(errs, "kubernetes.secrets.image-pull.name is required") {
-			t.Fatalf("want a required-name error, got %v", errs)
-		}
-	})
-	t.Run("name must be DNS-1123", func(t *testing.T) {
-		errs, _ := run(&spec.ImagePullSecret{Name: "Bad_Name"}, imageOK(), nil)
-		if !hasErr(errs, "not a valid DNS-1123 label") {
-			t.Fatalf("want a DNS-1123 error, got %v", errs)
-		}
-	})
-	t.Run("create without registry credentials", func(t *testing.T) {
-		errs, _ := run(&spec.ImagePullSecret{Name: "regcred", Create: true}, imageOK(), nil)
-		if !hasErr(errs, "requires image.user and image.pass") {
-			t.Fatalf("want a missing-credentials error, got %v", errs)
-		}
-	})
-	// wfOK() uses TLS, so an unrelated "secrets.stores is omitted" warning is
-	// always present -- these look for their own warning rather than counting.
 	hasWarn := func(warns []Issue, sub string) bool {
 		for _, w := range warns {
 			if strings.Contains(w.Msg, sub) {
@@ -145,26 +73,46 @@ func TestImagePullSecretChecks(t *testing.T) {
 		}
 		return false
 	}
-	credsImage := func() *spec.Image {
+
+	t.Run("existing alone needs no registry account", func(t *testing.T) {
+		if errs, _ := run("regcred", imageOK(), nil); len(errs) != 0 {
+			t.Fatalf("referencing a Secret should not require an account: %v", errs)
+		}
+	})
+	t.Run("existing must be a Secret name", func(t *testing.T) {
+		errs, _ := run("Bad_Name", imageOK(), nil)
+		if len(errs) != 1 || !errs[0].Shared || !hasErr(errs, "kubernetes.secrets.imagePull.existing: must be at most 253 letters") {
+			t.Fatalf("want the module's secret-name error, got %v", errs)
+		}
+	})
+	t.Run("an account with one half", func(t *testing.T) {
 		img := imageOK()
 		img.User = "svc"
-		img.PassEnv = "REGISTRY_PASSWORD"
-		return img
-	}
-
-	t.Run("create with them, variable unset, warns", func(t *testing.T) {
-		errs, warns := run(&spec.ImagePullSecret{Name: "regcred", Create: true}, credsImage(),
-			func(string) (string, bool) { return "", false })
+		errs, _ := run("", img, nil)
+		if len(errs) != 1 || errs[0].Shared || !hasErr(errs, "the image-pull Secret is built from image.user and image.pass (or image.userEnv and image.passEnv), and only one of them is set") {
+			t.Fatalf("want the tool's one-half error, got %v", errs)
+		}
+	})
+	t.Run("existing beside an account is the module's refusal", func(t *testing.T) {
+		errs, _ := run("regcred", registryImage(), func(string) (string, bool) { return "pw", true })
+		if len(errs) == 0 || !errs[0].Shared || !hasErr(errs, "kubernetes.secrets.imagePull.existing") {
+			t.Fatalf("want the module's problem on kubernetes.secrets.imagePull.existing, got %v", errs)
+		}
+		if hasErr(errs, "and only one of them is set") {
+			t.Errorf("the tool's one-half rule stays quiet on a full account, got %v", errs)
+		}
+	})
+	t.Run("an account, variable unset, warns", func(t *testing.T) {
+		errs, warns := run("", registryImage(), func(string) (string, bool) { return "", false })
 		if len(errs) != 0 {
 			t.Fatalf("an unset variable is a warning, not an error: %v", errs)
 		}
-		if !hasWarn(warns, "REGISTRY_PASSWORD") {
+		if !hasWarn(warns, "image.passEnv names environment variable REGISTRY_PASSWORD, which is not set") {
 			t.Fatalf("want a warning naming the variable, got %v", warns)
 		}
 	})
-	t.Run("create with them, variable set, no warning of its own", func(t *testing.T) {
-		errs, warns := run(&spec.ImagePullSecret{Name: "regcred", Create: true}, credsImage(),
-			func(string) (string, bool) { return "pw", true })
+	t.Run("an account, variable set, no warning of its own", func(t *testing.T) {
+		errs, warns := run("", registryImage(), func(string) (string, bool) { return "pw", true })
 		if len(errs) != 0 {
 			t.Fatalf("errs = %v", errs)
 		}
@@ -174,55 +122,61 @@ func TestImagePullSecretChecks(t *testing.T) {
 	})
 }
 
-// TestRetiredPerPlatformTimezoneRejected mirrors the image retirement for the
-// other value that moved to the top level. Same reasoning: yaml would drop the
-// key silently, so the container would run in UTC while the operator believed
-// their per-platform setting was in force.
-func TestRetiredPerPlatformTimezoneRejected(t *testing.T) {
-	t.Run("kubernetes.deployment.timezone", func(t *testing.T) {
-		k := kubeWithImage()
-		k.Deployment.Timezone = "Asia/Singapore"
-		errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
-		if !hasErr(errs, "kubernetes.deployment.timezone is no longer configured here") {
-			t.Fatalf("want a retired-key error, got %v", errs)
+// TestImageCredsOwnRules pins the tool's own rules on the registry account,
+// which run after the module's check of the pair: the reserved _GEN_ prefix is
+// refused on either variable key, a literal that looks like a reference warns
+// naming the variable key to use, and a pair the module refused gets nothing
+// more.
+func TestImageCredsOwnRules(t *testing.T) {
+	run := func(edit func(*spec.Image)) ([]Issue, []Issue) {
+		img := imageOK()
+		edit(img)
+		return Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: img, Docker: dockerOK(), CheckDocker: true})
+	}
+	for _, key := range []string{"image.userEnv", "image.passEnv"} {
+		errs, _ := run(func(i *spec.Image) {
+			if key == "image.userEnv" {
+				i.UserEnv = spec.GeneratedNamePrefix + "REG_USER"
+			} else {
+				i.PassEnv = spec.GeneratedNamePrefix + "REG_PASS"
+			}
+		})
+		if len(errs) != 1 || errs[0].Shared || !hasErr(errs, key+` "`+spec.GeneratedNamePrefix) || !hasErr(errs, "is reserved for the mount names this tool derives for itself") {
+			t.Errorf("%s: want the tool's reserved-prefix error, got %v", key, errs)
 		}
-		if !hasErr(errs, "top-level timezone:") {
-			t.Errorf("the error must name the replacement, got %v", errs)
-		}
-	})
-	t.Run("docker.timezone", func(t *testing.T) {
-		d := dockerOK()
-		d.Timezone = "Asia/Singapore"
-		errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d, CheckDocker: true})
-		if !hasErr(errs, "docker.timezone is no longer configured here") {
-			t.Fatalf("want a retired-key error, got %v", errs)
-		}
-	})
-	t.Run("podman.timezone", func(t *testing.T) {
-		p := podmanOK()
-		p.Timezone = "Asia/Singapore"
-		errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: p, CheckPodman: true})
-		if !hasErr(errs, "podman.timezone is no longer configured here") {
-			t.Fatalf("want a retired-key error, got %v", errs)
-		}
-	})
+	}
+	errs, warns := run(func(i *spec.Image) { i.Pass = "${REG_PASS}" })
+	if len(errs) != 0 || !hasErr(warns, "image.pass looks like a variable reference; it is used as a literal value. Use image.passEnv: VAR") {
+		t.Errorf("a literal holding ${ warns only: errs %v, warns %v", errs, warns)
+	}
+	// Both forms set: the module's problem alone, no warning about the literal.
+	errs, warns = run(func(i *spec.Image) { i.Pass, i.PassEnv = "${REG_PASS}", "REG_PASS" })
+	if len(errs) != 1 || !errs[0].Shared || hasErr(warns, "image.pass looks like") {
+		t.Errorf("want the module's one error and no warning of the tool's own: errs %v, warns %v", errs, warns)
+	}
+	// Unchecked without a platform: generate config pulls nothing.
+	img := imageOK()
+	img.UserEnv = spec.GeneratedNamePrefix + "REG_USER"
+	if errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: img}); hasErr(errs, "image.") {
+		t.Errorf("no platform, no image check: %v", errs)
+	}
 }
 
-// TestTopLevelTimezoneUnsafe keeps the charset gate the per-platform key used to
-// carry: the value is concatenated unquoted into a compose file, a podman argv
-// and a manifest, so a metacharacter must be refused. It is optional, so an
-// empty value is not an error -- only an unsafe one.
+// TestTopLevelTimezoneUnsafe keeps the gate the per-platform key used to carry,
+// now the module's IANA grammar: the value lands in a compose file, a quadlet
+// unit and a manifest, so a metacharacter or a line break is refused. It is
+// optional, so an empty value is not an error.
 func TestTopLevelTimezoneUnsafe(t *testing.T) {
-	for _, tz := range []string{"Asia/Singapore`id`", "UTC\nprivileged: true", "A B"} {
+	for _, tz := range []string{"Asia/Singapore`id`", "UTC\nprivileged: true", "A B", "${TZ}"} {
 		errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Timezone: tz,
-			Kube: kubeWithImage(), CheckKubernetes: true})
-		if !hasErr(errs, "timezone") {
-			t.Errorf("timezone %q should be rejected, got %v", tz, errs)
+			Kube: kubeOK(), CheckKubernetes: true})
+		if len(errs) != 1 || !errs[0].Shared || !hasErr(errs, "env.yaml: timezone: must be an IANA time zone name") {
+			t.Errorf("timezone %q should be the module's one error, got %v", tz, errs)
 		}
 	}
 	for _, tz := range []string{"", "Asia/Singapore", "UTC"} {
 		errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Timezone: tz,
-			Kube: kubeWithImage(), CheckKubernetes: true})
+			Kube: kubeOK(), CheckKubernetes: true})
 		if len(errs) != 0 {
 			t.Errorf("timezone %q should pass, got %v", tz, errs)
 		}

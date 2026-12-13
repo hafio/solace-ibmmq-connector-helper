@@ -1,13 +1,12 @@
 // Package validate runs every schema and semantic check shared by all commands.
-// It only collects problems; the caller decides reporting (validate prints all,
-// config/deploy stop at the first). Errors are fatal; warnings are advisory.
+// It only collects problems; the caller decides reporting (validate prints all;
+// the other commands print every problem of the module's check, marked Shared,
+// and otherwise stop at the first). Errors are fatal; warnings are advisory.
 package validate
 
 import (
 	"errors"
 	"fmt"
-	"math"
-	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -22,7 +21,6 @@ import (
 	"github.com/hafio/go-deploy-utility/envref"
 	"github.com/hafio/go-deploy-utility/execguard"
 	"github.com/hafio/go-deploy-utility/kube"
-	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/logback"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
 
@@ -64,29 +62,66 @@ const (
 	PlatformPodman     = "podman"
 )
 
-// AllowedCommands is the argv[0] allowlist for each deploy platform's
-// `command:` field, the source of CommandRules' Allowed. The shared guard also
-// honors the operator's --allow-command approvals (execguard.Approvals), which is
-// how an operator approves a chained binary (e.g. `lima nerdctl`) that the yaml
-// author cannot grant on their own. A privilege-escalation wrapper such as sudo
-// is never approvable: run `sudo solmq-conn-util` instead.
+// AllowedCommands is the argv[0] allowlist for each deploy platform's command
+// line (the section's CommandLine: the cli key, or podman), the source of
+// CommandRules' Allowed. The module's check holds docker.cli and kubernetes.cli
+// to the same words first, so an env.yaml cannot name another binary. The
+// shared guard also honors the operator's --allow-command approvals
+// (execguard.Approvals), which is how an operator approves a chained binary
+// (e.g. `lima podman`) in a --command override. A privilege-escalation wrapper such as sudo is never approvable: run
+// `sudo solmq-conn-util` instead.
 var AllowedCommands = map[string][]string{
 	PlatformKubernetes: {"kubectl", "oc"},
 	PlatformDocker:     {"docker"},
 	PlatformPodman:     {"podman"},
 }
 
-// CommandRules builds the shared guard's rules for one platform's `command:`
-// field: the validator, runner.ParseCommand and the --command override all check
-// against this one value. There is no Subword, because the runner appends
-// `compose` itself. An unknown platform has no allowlist, which the guard reports
-// as a wiring error rather than accepting anything.
+// CommandRules builds the shared guard's rules for one platform's command line,
+// named after its cli key: the validator, runner.ParseCommand and the --command
+// override all check against this one value (GuardCommand). There is no Subword,
+// because the runner appends `compose` itself. An unknown platform has no
+// allowlist, which the guard reports as a wiring error rather than accepting
+// anything.
 func CommandRules(platform string) execguard.Rules {
 	return execguard.Rules{
-		Field:   platform + ".command",
+		Field:   platform + ".cli",
 		Scope:   platform,
 		Allowed: slices.Clone(AllowedCommands[platform]),
 	}
+}
+
+// GuardCommand holds a command line to the shared guard, with the platform's
+// rules and the operator's --allow-command approvals. A refusal names the key
+// the refused entry was written in (spec.Command.Keys: docker.context,
+// kubernetes.contextFile, --command, ...) where the guard names an argv index of
+// the rules' field, so the operator is pointed at what they wrote. An empty line
+// that names where it was given (a blank --command) is refused under that name,
+// not the platform's cli key, which podman does not have.
+func GuardCommand(platform string, c spec.Command, approvals execguard.Approvals) error {
+	r := CommandRules(platform)
+	if len(c.Argv) == 0 && len(c.Keys) > 0 {
+		r.Field = c.Keys[0]
+	}
+	err := execguard.Check(r, c.Argv, approvals)
+	if err == nil {
+		return nil
+	}
+	return keyedGuardError(r.Field, c.Keys, err)
+}
+
+// keyedGuardError rewrites the guard's leading "<field>[i]" into the key entry i
+// came from. A message with no index (an empty command, a wiring error), or an
+// index no key covers, is returned as the guard wrote it.
+func keyedGuardError(field string, keys []string, err error) error {
+	msg := err.Error()
+	m := regexp.MustCompile(`^` + regexp.QuoteMeta(field) + `\[(\d+)\]`).FindStringSubmatch(msg)
+	if m == nil {
+		return err
+	}
+	if i, _ := strconv.Atoi(m[1]); i < len(keys) {
+		return errors.New(keys[i] + msg[len(m[0]):])
+	}
+	return err
 }
 
 // fileEnv is the single config file label on every issue (everything now lives
@@ -94,9 +129,13 @@ func CommandRules(platform string) execguard.Rules {
 const fileEnv = "env.yaml"
 
 // Issue is one validation finding (File "" means a global/cross-file problem).
+// Shared marks a problem of the module's check (envblock): a command other
+// than validate prints every one of them before it stops, and the tool's own
+// findings after them stop it at the first.
 type Issue struct {
-	File string
-	Msg  string
+	File   string
+	Msg    string
+	Shared bool
 }
 
 func (i Issue) String() string {
@@ -116,12 +155,12 @@ type Context struct {
 	Docker    *spec.Docker     // nil when the docker section is absent/unused
 	Podman    *spec.Podman     // nil when the podman section is absent/unused
 
-	// JavaOptions is the top-level java-options: block, nil when absent. It is
+	// JavaOptions is the top-level javaOptions: block, nil when absent. It is
 	// the JVM options every platform sets, so like Image it is checked only
 	// when a platform is in play.
 	JavaOptions *spec.JavaOptions
 
-	// ExtraHosts is the top-level extra-hosts: list, nil when absent. Like
+	// ExtraHosts is the top-level extraHosts: list, nil when absent. Like
 	// JavaOptions it applies on every platform, so it is checked only when one
 	// is in play.
 	ExtraHosts []spec.ExtraHost
@@ -132,12 +171,6 @@ type Context struct {
 	CheckKubernetes bool // kubernetes checks
 	CheckDocker     bool // docker checks
 	CheckPodman     bool // podman checks
-
-	// Teardown is set when the run renders the kubernetes set for remove. A
-	// retired key whose new spelling the teardown does not depend on is then
-	// reported as a warning, so an old env.yaml can still be torn down before
-	// it is edited.
-	Teardown bool
 
 	// Env, when non-nil, looks up a host environment variable so a `-env`
 	// credential reference can be checked for presence at validate time (the CLI
@@ -168,8 +201,12 @@ var (
 
 // Run executes all checks, returning fatal errors and non-fatal warnings.
 func Run(ctx Context) (errs, warns []Issue) {
-	add := func(file, format string, a ...any) { errs = append(errs, Issue{file, fmt.Sprintf(format, a...)}) }
-	warn := func(file, format string, a ...any) { warns = append(warns, Issue{file, fmt.Sprintf(format, a...)}) }
+	add := func(file, format string, a ...any) {
+		errs = append(errs, Issue{File: file, Msg: fmt.Sprintf(format, a...)})
+	}
+	warn := func(file, format string, a ...any) {
+		warns = append(warns, Issue{File: file, Msg: fmt.Sprintf(format, a...)})
+	}
 
 	if ctx.Defaults == nil {
 		ctx.Defaults = &spec.Defaults{}
@@ -185,11 +222,13 @@ func Run(ctx Context) (errs, warns []Issue) {
 		resolved[i].Target = d.Resolve(wf.Target)
 	}
 
-	// Retired keys: still parsed (spec.Security.Enabled, spec.Management.Exposure,
-	// spec.LeaderElection.SolaceKey), always rejected, so an old env.yaml fails
-	// loudly instead of silently keeping a toggle that no longer has any effect, or
-	// a block under a name nothing reads (mirrors docker/podman .secrets).
-	checkRemovedDefaultsKeys(add, d)
+	// The module's check of the shared blocks comes first, every problem of it:
+	// the tool's own rules after it skip a key it refused (sharedRefused).
+	shared := sharedProblems(ctx)
+	for _, p := range shared {
+		errs = append(errs, Issue{File: fileEnv, Msg: p.Error(), Shared: true})
+	}
+	refused := sharedRefused(shared)
 
 	checkWorkflowCount(add, len(ctx.Workflows), ctx.Image)
 
@@ -225,14 +264,13 @@ func Run(ctx Context) (errs, warns []Issue) {
 	checkSecurityUserRoles(add, d)
 
 	// The image every platform deploys, and then the per-target deploy-grade checks.
-	checkImage(add, warn, ctx)
+	checkImageCreds(add, warn, ctx)
 	checkJavaOptions(add, ctx)
-	checkExtraHosts(add, ctx)
 	// Unconditional: syslog is a top-level key now, so a docker-only run or a
 	// bare `generate config` has to validate it too. Under kubernetes only, it
 	// would go unchecked everywhere else it now applies.
 	checkSyslog(add, warn, d.Syslog)
-	checkTargets(add, warn, ctx, resolved)
+	checkTargets(add, warn, ctx, resolved, refused)
 
 	return errs, warns
 }
@@ -247,28 +285,8 @@ func checkWorkflowCount(add func(string, string, ...any), n int, img *spec.Image
 	if !ok || n <= limit {
 		return
 	}
-	add(fileEnv, "%d workflows found, but connector %s runs at most %d (workflow ids 0..%d). Split them across separate folders, each with its own env.yaml and its own deployment.name/docker.name/podman.name, and deploy each as its own connector",
+	add(fileEnv, "%d workflows found, but connector %s runs at most %d (workflow ids 0..%d). Split them across separate folders, each with its own env.yaml and its own kubernetes.name/docker.name/podman.name, and deploy each as its own connector",
 		n, img.Tag, limit, limit-1)
-}
-
-// checkRemovedDefaultsKeys rejects the connector-defaults keys the tool retired:
-// security.enabled (management security can no longer be turned off) and
-// management.exposure (the actuator exposure list is no longer configurable),
-// now that management is unconditionally locked down, plus the old
-// leader-election.solace spelling of the management session. Every one of them
-// still parses a value through from env.yaml purely so a stale key is caught
-// here instead of silently doing nothing. This runs whatever the leader-election
-// mode is, so the rename is reported even under standalone.
-func checkRemovedDefaultsKeys(add func(string, string, ...any), d *spec.Defaults) {
-	if d.Security.Enabled != nil {
-		add(fileEnv, "security.enabled is no longer configurable: the tool always injects a read-only actuator account (%s) so a running instance can always be queried for its leader-election state, and disabling auth would also leave the write-capable /actuator/workflows endpoint open. Remove the key", spec.StatusUserName)
-	}
-	if d.Management.Exposure != nil {
-		add(fileEnv, "management.exposure is no longer configurable: the tool always exposes exactly health,info,metrics,leaderelection,workflows. Remove the key")
-	}
-	if d.LeaderElection.SolaceKey {
-		add(fileEnv, "leader-election.solace has been renamed to leader-election.session, which is what it renders to (solace.connector.management.session). Rename the key")
-	}
 }
 
 // checkWorkflowSides runs the per-workflow structural + semantic checks on the
@@ -287,100 +305,6 @@ func checkWorkflowSides(add, warn func(string, string, ...any), env func(string)
 		if wf.TargetSet {
 			checkSide(add, warn, env, wf.File, "target", wf.Target, false, stores, conns)
 		}
-	}
-}
-
-// checkTargets runs the checks for whichever deploy targets are enabled. Each
-// gate is independent so `config` skips them all, a per-target command lints
-// only its section, and `validate` enables every section present.
-func checkTargets(add, warn func(string, string, ...any), ctx Context, resolved []spec.Workflow) {
-	if ctx.CheckKubernetes && ctx.Kube != nil {
-		checkKube(add, warn, ctx)
-		checkKubeExtraHosts(warn, ctx.ExtraHosts)
-		checkRunAs(add, warn, PlatformKubernetes, ctx.Kube.RunAs)
-		// Credentials are referenced but the credentials Secret is not wired.
-		// Without the block there is no volume and no mount, so every ${...}
-		// the config carries stays unresolved -- and because the configtree
-		// import is optional, the connector starts anyway and fails later
-		// against whatever it could not authenticate to. So it is an error,
-		// except on a teardown, which needs no credential and must not be
-		// held up by one.
-		if usesCredentials(resolved, ctx.Defaults) && !credentialsWired(ctx.Kube) {
-			report := add
-			if ctx.Teardown {
-				report = warn
-			}
-			report(fileEnv, "credentials are referenced but kubernetes.secrets.credentials is omitted, so nothing would be mounted at %s and every ${...} in the generated config would stay unresolved at runtime: add kubernetes.secrets.credentials with create: true (the tool builds %s from the literals and -env variables the config names) or existing: <Secret> (a Secret you manage, keyed by those names)", secretsMountPath, ctx.Kube.Deployment.Name+spec.CredentialsSecretSuffix)
-		}
-	}
-	// No platform carries a "stores not wired" check: every store a connection
-	// selects is delivered with nothing to configure -- the tool's stores Secret
-	// or an operator's Secret on kubernetes, a bind mount or a decoded compose
-	// secret on docker, podman's secret store on podman. What docker and podman
-	// cannot deliver is a store kept only in a kubernetes Secret.
-	if ctx.CheckDocker && ctx.Docker != nil {
-		checkDocker(add, ctx)
-		checkRunAs(add, warn, PlatformDocker, ctx.Docker.RunAs)
-		checkClusterOnlyStores(add, PlatformDocker, resolved, ctx.Defaults)
-	}
-	if ctx.CheckPodman && ctx.Podman != nil {
-		checkPodman(add, warn, ctx)
-		checkRunAs(add, warn, PlatformPodman, ctx.Podman.RunAs)
-		checkClusterOnlyStores(add, PlatformPodman, resolved, ctx.Defaults)
-		if ctx.Lint {
-			checkRootlessRange(warn, ctx.Podman.RunAs)
-		}
-	}
-}
-
-// rootlessIDRange is how many subordinate ids /etc/subuid and /etc/subgid hand
-// a user by default (useradd's SUB_UID_COUNT). Rootless podman maps container
-// id 0 to the invoking user and ids 1..n to the user's n subordinate ids, so
-// the largest container id a stock range maps is the range itself.
-const rootlessIDRange = 65536
-
-// checkRunAs checks one platform section's run-as. A value outside the grammar
-// is an error: the ids are written into the compose file, the quadlet unit or
-// the manifest as-is. uid 0 is allowed but warned about: it runs the connector
-// as root.
-func checkRunAs(add, warn func(string, string, ...any), section, raw string) {
-	// Parsing env.yaml fills an unset run-as with the default before validate
-	// sees it; a section built in code may leave it empty, which means the same.
-	if raw == "" {
-		raw = spec.DefaultRunAs
-	}
-	id, err := spec.ParseRunAs(raw)
-	if err != nil {
-		add(fileEnv, "%s.run-as %q is not a uid[:gid] or %q: %v. Write a decimal uid with an optional :gid, such as %q (the default), or %q to keep the image's own user", section, raw, spec.RunAsImage, err, spec.DefaultRunAs, spec.RunAsImage)
-		return
-	}
-	if id.Image {
-		return
-	}
-	if id.UID == 0 {
-		host := map[string]string{
-			PlatformDocker: "; docker runs the container without a user namespace, so that is root on the host",
-			PlatformPodman: "; deployed as root, podman runs it without a user namespace, so that is root on the host",
-		}[section]
-		warn(fileEnv, "%s.run-as %q runs the connector as root%s. Leave run-as unset for the non-root default %q", section, raw, host, spec.DefaultRunAs)
-	}
-}
-
-// checkRootlessRange warns, for validate alone, when podman.run-as names an id
-// a stock subordinate range cannot map: deployed rootless, the unit would not
-// start. It is a guess about a host validate may not be running on, so deploy
-// skips it and, when it deploys rootless, checks the invoking user's actual
-// ranges instead. A value outside the grammar is checkRunAs's to report.
-func checkRootlessRange(warn func(string, string, ...any), raw string) {
-	if raw == "" {
-		raw = spec.DefaultRunAs
-	}
-	id, err := spec.ParseRunAs(raw)
-	if err != nil || id.Image {
-		return
-	}
-	if id.UID > rootlessIDRange || id.GID > rootlessIDRange {
-		warn(fileEnv, "podman.run-as %q names an id above %d: deployed rootless, podman maps container ids 1 and up into the invoking user's subordinate uid and gid ranges, which useradd makes %d ids wide, so a larger id is unmapped and the unit will not start. Widen the ranges (usermod --add-subuids / --add-subgids, then podman system migrate), deploy rootful (podman.rootful: true, as root), or pick a smaller id; deploy checks the actual ranges when it runs rootless", raw, rootlessIDRange, rootlessIDRange)
 	}
 }
 
@@ -536,7 +460,7 @@ func checkDefaultsCredentials(add, warn func(string, string, ...any), ctx Contex
 		checkCred(add, warn, ctx.Env, fileEnv, label, u.Secret())
 	}
 	if s := d.LeaderElection.Session; s != nil {
-		checkSideCredentials(add, warn, ctx.Env, fileEnv, "leader-election session", *s)
+		checkSideCredentials(add, warn, ctx.Env, fileEnv, "leaderElection session", *s)
 	}
 }
 
@@ -600,7 +524,7 @@ func checkTuple(add func(string, string, ...any), file, label string, s spec.Sid
 
 // checkMQCipher warns about each MQ connection that sets tls: true but names
 // no cipher suite: no cipher:, and no ssl-cipher-suite or ssl-cipher-spec key
-// of its own or from mq-defaults. IBM's JMS client negotiates TLS only when a
+// of its own or from mqDefaults. IBM's JMS client negotiates TLS only when a
 // cipher suite is set, so that connection would not use TLS at all, and a
 // channel that requires it refuses the connection. A warning rather than an
 // error: the connector still starts, and only the queue manager knows what its
@@ -702,41 +626,41 @@ func checkLeaderElection(add func(string, string, ...any), d *spec.Defaults, sto
 		return
 	}
 	if le.Mode != spec.LeaderActiveActive && le.Mode != spec.LeaderActiveStby {
-		add(fileEnv, "leader-election mode %q is invalid (want standalone, active_active, or active_standby)", le.Mode)
+		add(fileEnv, "leaderElection.mode %q is invalid (want standalone, active_active, or active_standby)", le.Mode)
 		return
 	}
 	if le.Queue == "" {
-		add(fileEnv, "leader-election mode %q requires a 'queue'", le.Mode)
+		add(fileEnv, "leaderElection.mode %q requires a 'queue'", le.Mode)
 	}
 	// conn-ref wins in consolidate, so an inline block alongside one is dead
 	// config -- and dead config that is still credential-checked, which produces
 	// errors about a session nothing renders.
 	if le.ConnRef != "" && le.Session != nil {
-		add(fileEnv, "leader-election sets both conn-ref %q and an inline session: block; keep one", le.ConnRef)
+		add(fileEnv, "leaderElection sets both conn-ref %q and an inline session: block; keep one", le.ConnRef)
 	}
 	switch {
 	case le.ConnRef != "":
 		if conn, ok := d.Connections[le.ConnRef]; !ok {
-			add(fileEnv, "leader-election conn-ref %q is not defined under connections", le.ConnRef)
+			add(fileEnv, "leaderElection.conn-ref %q is not defined under connections", le.ConnRef)
 		} else if conn.System != spec.SystemSolace {
-			add(fileEnv, "leader-election conn-ref %q must be a solace connection (got %q)", le.ConnRef, conn.System)
+			add(fileEnv, "leaderElection.conn-ref %q must be a solace connection (got %q)", le.ConnRef, conn.System)
 		}
 	case le.Session != nil:
 		if le.Session.System != spec.SystemSolace {
-			add(fileEnv, "leader-election session must be a solace connection")
+			add(fileEnv, "leaderElection.session must be a solace connection")
 		} else {
-			checkTuple(add, fileEnv, "leader-election session", *le.Session, stores)
+			checkTuple(add, fileEnv, "leaderElection session", *le.Session, stores)
 		}
 	default:
-		add(fileEnv, "leader-election mode %q requires a solace session (conn-ref or inline session:)", le.Mode)
+		add(fileEnv, "leaderElection.mode %q requires a solace session (conn-ref or inline session:)", le.Mode)
 	}
 	// A management session coordinates leadership; it has no binding, so a
 	// destination or consumer/producer tuning written here renders nothing. The
-	// management queue is leader-election.queue, one level up -- which is the
+	// management queue is leaderElection.queue, one level up -- which is the
 	// mistake this catches.
 	if le.Session != nil {
 		if got := le.Session.BindingFields(); len(got) > 0 {
-			add(fileEnv, "leader-election.session may not set queue/topic/consumer/producer: a management session is a connection, not a binding (it sets %s here), and the management queue is leader-election.queue, one level up", strings.Join(got, ", "))
+			add(fileEnv, "leaderElection.session may not set queue/topic/consumer/producer: a management session is a connection, not a binding (it sets %s here), and the management queue is leaderElection.queue, one level up", strings.Join(got, ", "))
 		}
 	}
 }
@@ -775,7 +699,7 @@ func checkLeaderSessionPassword(add func(string, string, ...any), d *spec.Defaul
 				continue
 			}
 			if b := s.Secret(); !b.Empty() && b.Key() != cred.Key() {
-				add(fileEnv, "the leader-election session uses %s, but %s reaches the same broker tuple with a different password: they collapse onto one binder and one mounted credential, so give them a single password or make the tuples distinct", cred.Describe(), wf.File)
+				add(fileEnv, "the leaderElection session uses %s, but %s reaches the same broker tuple with a different password: they collapse onto one binder and one mounted credential, so give them a single password or make the tuples distinct", cred.Describe(), wf.File)
 				return
 			}
 		}
@@ -922,110 +846,6 @@ func checkDuplicateSources(warn func(string, string, ...any), wfs []spec.Workflo
 	}
 }
 
-func checkKube(add, warn func(string, string, ...any), ctx Context) {
-	if err := execguard.Check(CommandRules(PlatformKubernetes), strings.Fields(ctx.Kube.Command), ctx.AllowCommands); err != nil {
-		add(fileEnv, "%s", err)
-	}
-
-	dep := ctx.Kube.Deployment
-	if dep.Name == "" {
-		add(fileEnv, "deployment.name is required")
-	} else if !kube.ValidLabel(dep.Name) {
-		add(fileEnv, "deployment.name %q is not a valid DNS-1123 label", dep.Name)
-	} else {
-		// Every object the tool creates is named after deployment.name, and each
-		// of those names must still be a valid DNS-1123 label -- caught here
-		// rather than by the API server mid-apply. Which ones exist depends on
-		// what the config asks the tool to build, so the list is the instance's
-		// own rather than a fixed longest suffix.
-		for _, o := range ctx.Kube.CreatedNames() {
-			if len(o.Name) > 63 {
-				add(fileEnv, "deployment.name %q is too long: it derives the name %q, which exceeds the 63-char DNS-1123 limit", dep.Name, o.Name)
-				break
-			}
-		}
-	}
-	if dep.Namespace == "" {
-		add(fileEnv, "deployment.namespace is required")
-	} else if !kube.ValidLabel(dep.Namespace) {
-		add(fileEnv, "deployment.namespace %q is not a valid DNS-1123 label", dep.Namespace)
-	}
-	if dep.Image != "" {
-		add(fileEnv, "kubernetes.deployment.image is no longer configured here: the image moved to the top-level image: block (repo/name/tag) so one declaration serves every platform. Remove kubernetes.deployment.image")
-	}
-	if dep.Timezone != "" {
-		add(fileEnv, "kubernetes.deployment.timezone is no longer configured here: the container timezone moved to the top-level timezone: key so one declaration serves every platform. Remove kubernetes.deployment.timezone")
-	}
-	// Both land unquoted in the Deployment piped to kubectl, so a newline would
-	// add keys the spec never declared.
-	checkQuantity(add, "kubernetes.deployment.resources.cpu", dep.Resources.CPU)
-	checkQuantity(add, "kubernetes.deployment.resources.memory", dep.Resources.Memory)
-	// The one key Resources shares with docker and podman that a pod spec has no
-	// field for: refused rather than ignored, so the pinning the operator asked
-	// for cannot silently go missing.
-	if dep.Resources.CPUSet != "" {
-		add(fileEnv, "kubernetes.deployment.resources.cpuset %q is not supported: Kubernetes has no field that pins a pod to specific cores. Remove kubernetes.deployment.resources.cpuset (docker.resources.cpuset and podman.resources.cpuset do pin)", dep.Resources.CPUSet)
-	}
-	checkNodeSelector(add, dep.NodeSelector)
-	checkTolerations(add, dep.Tolerations)
-	checkSpreadAndAffinity(add, dep.Spread, &dep.Affinity)
-
-	// service.port is the same scalar / "host:container" shape as docker/podman
-	// ports (Port.UnmarshalYAML enforces the shape itself at parse); range-check
-	// both sides regardless of service.enabled, since an unset port is already
-	// defaulted to management.port by the time validate sees it.
-	checkPortRange(add, "kubernetes.service.port", ctx.Kube.Service.Port)
-
-	// standalone requires a single replica.
-	mode := ctx.Defaults.LeaderElection.Mode
-	if (mode == "" || mode == spec.LeaderStandalone) && dep.Replicas > 1 {
-		add(fileEnv, "leader-election standalone requires replicas: 1 (got %d)", dep.Replicas)
-	}
-
-	// Secret wiring checks. Every existing: name here is emitted verbatim as a
-	// secretRef, so it is held to the same DNS-1123 rule the cluster would apply
-	// anyway -- caught at the gate with a readable message instead of by kubectl
-	// mid-apply. A created Secret's name is derived from deployment.name and
-	// checked with it above.
-	if c := ctx.Kube.Secrets.Credentials; c != nil {
-		// create and existing are mutually exclusive: Render takes the create
-		// branch when both are set, which would emit a Secret doc over the very
-		// object 'existing' names. An omitted block is checkTargets' concern
-		// (an error once anything references a credential); a present but
-		// undecided block is rejected here.
-		if (c.Create != nil) == (c.Existing != "") {
-			add(fileEnv, "kubernetes.secrets.credentials must set exactly one of 'create' or 'existing'")
-		}
-		if c.Create != nil {
-			if removed := c.Create.RemovedKeys(); len(removed) > 0 {
-				add(fileEnv, "kubernetes.secrets.credentials.create no longer takes %s: the Secret's keys are every credential the config references, and their values come from the literals and -env variables those fields name. Remove %s", strings.Join(removed, "/"), strings.Join(removed, ", "))
-			}
-		}
-		if c.Existing != "" {
-			checkSecretName(add, "kubernetes.secrets.credentials.existing", c.Existing)
-		}
-	}
-	if s := ctx.Kube.Secrets.Stores; s != nil && s.Existing != "" {
-		// The hard tier of the retired stores block: existing: NAME meant "the
-		// stores are already in Secret NAME", which is now said on each store.
-		// A teardown does not depend on it, so remove only warns.
-		report := add
-		if ctx.Teardown {
-			report = warn
-		}
-		report(fileEnv, "%s", retiredStoresExisting(s.Existing, resolveWorkflows(ctx.Workflows, ctx.Defaults), ctx.Defaults, ctx.Kube))
-	}
-	checkImagePull(add, warn, ctx)
-	if ctx.Lint {
-		checkRetiredCreateNames(add, ctx.Kube)
-	}
-
-	if ctx.Kube.Logging != nil {
-		add(fileEnv, "kubernetes.logging is no longer configured here: syslog moved to the top-level logging: block (beside logging.level) so one declaration serves every platform. Remove kubernetes.logging")
-	}
-	checkLibs(add, ctx.Kube)
-}
-
 // checkSyslog validates the optional top-level logging.syslog block.
 //
 // It takes the block rather than a section because it is no longer a kubernetes
@@ -1052,75 +872,6 @@ func checkSyslog(add, warn func(string, string, ...any), s *spec.Syslog) {
 	}
 }
 
-// checkLibs validates the optional libs block (exactly one provisioning mode).
-func checkLibs(add func(string, string, ...any), k *spec.Kubernetes) {
-	lb := k.Libs
-	if lb == nil {
-		return
-	}
-	modes := 0
-	for _, set := range []bool{lb.PVC != nil, lb.Download != nil} {
-		if set {
-			modes++
-		}
-	}
-	if modes != 1 {
-		add(fileEnv, "libs must set exactly one of 'pvc' or 'download' (got %d)", modes)
-		return
-	}
-	switch {
-	case lb.PVC != nil:
-		p := lb.PVC
-		if (p.Create != nil) == (p.Existing != "") {
-			add(fileEnv, "libs.pvc must set exactly one of 'create' or 'existing'")
-			return
-		}
-		if p.Existing != "" && !kube.ValidLabel(p.Existing) {
-			add(fileEnv, "libs.pvc.existing %q is not a valid DNS-1123 label", p.Existing)
-		}
-		if c := p.Create; c != nil {
-			// The PersistentVolume is cluster-scoped, so its name carries the
-			// namespace to stop two releases fighting over one object -- and the
-			// result is still a single DNS-1123 label. Caught here rather than by
-			// the API server mid-apply, the same way the claim itself is checked
-			// with deployment.name.
-			if pv := spec.LibsPVName(k.Deployment.Namespace, k.LibsPVCName()); len(pv) > 63 {
-				add(fileEnv, "libs.pvc.create derives the PersistentVolume name %q, which exceeds the 63-char DNS-1123 limit: shorten deployment.name or deployment.namespace", pv)
-			}
-			checkQuantity(add, "libs.pvc.create.storage", c.Storage)
-			if c.NFS.Server == "" || c.NFS.Path == "" {
-				add(fileEnv, "libs.pvc.create requires nfs.server and nfs.path")
-			} else {
-				// Both land unquoted in the PersistentVolume manifest piped to
-				// kubectl, so a newline would inject a sibling key.
-				if !hostRE.MatchString(c.NFS.Server) {
-					add(fileEnv, "libs.pvc.create nfs.server %q may only contain letters, digits, '.', ':', '_' and '-'", c.NFS.Server)
-				}
-				if !safeHostPath(c.NFS.Path) {
-					add(fileEnv, "libs.pvc.create nfs.path %q contains an unsafe character (no whitespace, quotes, control chars, or shell metacharacters)", c.NFS.Path)
-				}
-			}
-		}
-	case lb.Download != nil:
-		d := lb.Download
-		if len(d.URLs) == 0 {
-			add(fileEnv, "libs.download requires a non-empty 'urls' list")
-		}
-		for _, u := range d.URLs {
-			if !safeLibsURL(u) {
-				add(fileEnv, "libs.download url %q must be http(s) and contain no spaces, quotes, or control characters", u)
-			}
-		}
-		if d.PVC != "" && !kube.ValidLabel(d.PVC) {
-			add(fileEnv, "libs.download.pvc %q is not a valid DNS-1123 label", d.PVC)
-		}
-		// The initContainer's image: line is written unquoted.
-		if d.Image != "" && !SafeToken(d.Image) {
-			add(fileEnv, "libs.download.image %q contains an unsafe character (no spaces, quotes, backslash, control chars, or shell metacharacters)", d.Image)
-		}
-	}
-}
-
 // quantityRE is a Kubernetes resource quantity as the API server parses one:
 // a number (1, 0.5, .5, 1.) with an optional binary (Ki..Ei) or decimal
 // (n, u, m, k..E) suffix, or a decimal exponent (1e3). A sign is not accepted:
@@ -1136,158 +887,10 @@ func checkQuantity(add func(string, string, ...any), field, v string) {
 	}
 }
 
-var (
-	// containerCPURE is a docker/podman cpu quota: a plain number of CPUs. Both
-	// engines take a decimal, so the Kubernetes millicpu spelling (500m) is out.
-	containerCPURE = regexp.MustCompile(`^[0-9]{1,6}(\.[0-9]{1,6})?$`)
-	// containerMemoryRE is docker's and podman's memory size: a count of bytes
-	// with an optional b, k, m or g in either case. A Kubernetes quantity (1Gi)
-	// is not one: the engines read the 'i' as a malformed unit.
-	containerMemoryRE = regexp.MustCompile(`^([0-9]{1,18})([bkmgBKMG]?)$`)
-	// cpusetItemRE is one cpuset element, a core number or a low-high range.
-	cpusetItemRE = regexp.MustCompile(`^([0-9]{1,6})(-([0-9]{1,6}))?$`)
-)
-
-// minContainerMemory is the least memory docker and podman accept for a
-// container, 6 MiB; below it the engine refuses to create the container.
-const minContainerMemory = 6 << 20
-
-// checkContainerResources holds a docker or podman section's resources to the
-// grammar the engine reads. Each value lands as-is in a compose line or a
-// PodmanArgs= directive, so a newline would add content the spec never
-// declared, and one the engine rejects would fail the deploy at the very end.
-// Empty means unset. Kubernetes has its own quantity grammar (checkQuantity).
-func checkContainerResources(add func(string, string, ...any), section string, r spec.Resources) {
-	if r.CPU != "" && noLeftoverVar(add, section+".resources.cpu", r.CPU) {
-		if !containerCPURE.MatchString(r.CPU) {
-			add(fileEnv, "%s.resources.cpu %q is not a number of CPUs: write a plain number such as 1 or 1.5 (docker and podman take a quota, not a Kubernetes quantity such as 500m)", section, r.CPU)
-		} else if f, _ := strconv.ParseFloat(r.CPU, 64); f == 0 {
-			add(fileEnv, "%s.resources.cpu %q is zero: write a number above 0, or remove the key", section, r.CPU)
-		}
-	}
-	if r.CPUSet != "" && noLeftoverVar(add, section+".resources.cpuset", r.CPUSet) && !validCPUSet(r.CPUSet) {
-		add(fileEnv, "%s.resources.cpuset %q is not a CPU list: write core numbers and ranges separated by commas, such as 0-3,5, with each range running low to high", section, r.CPUSet)
-	}
-	if r.Memory != "" && noLeftoverVar(add, section+".resources.memory", r.Memory) {
-		m := containerMemoryRE.FindStringSubmatch(r.Memory)
-		if m == nil {
-			add(fileEnv, "%s.resources.memory %q is not a container memory size: write a number with an optional unit b, k, m or g, such as 512m or 1g (docker and podman take no Kubernetes quantity such as 1Gi)", section, r.Memory)
-			return
-		}
-		n, _ := strconv.ParseInt(m[1], 10, 64)
-		mult := int64(1)
-		switch strings.ToLower(m[2]) {
-		case "k":
-			mult = 1 << 10
-		case "m":
-			mult = 1 << 20
-		case "g":
-			mult = 1 << 30
-		}
-		// A count too large to multiply is far above the floor, so it passes.
-		if n <= math.MaxInt64/mult && n*mult < minContainerMemory {
-			add(fileEnv, "%s.resources.memory %q is below 6m, the least docker and podman accept for a container: write at least 6m, or remove the key", section, r.Memory)
-		}
-	}
-}
-
-// noLeftoverVar reports whether v is free of a "${" reference, adding the
-// error when it is not. ${VAR} and ${VAR:default} are expanded before
-// validation, so one still here is an unset variable with no default.
-func noLeftoverVar(add func(string, string, ...any), field, v string) bool {
-	if strings.Contains(v, "${") {
-		add(fileEnv, "%s %q still holds a ${...} reference: it is an unset variable with no default. Set the variable, give it a :default, or write the value", field, v)
-		return false
-	}
-	return true
-}
-
-// validCPUSet reports whether s is a cpuset list: comma-separated core numbers
-// and low-high ranges, at most six digits each. The same rule go-deploy-utility
-// applies, restated here because this module does not import it.
-func validCPUSet(s string) bool {
-	for _, item := range strings.Split(s, ",") {
-		m := cpusetItemRE.FindStringSubmatch(item)
-		if m == nil {
-			return false
-		}
-		if m[3] != "" {
-			lo, _ := strconv.Atoi(m[1])
-			hi, _ := strconv.Atoi(m[3])
-			if lo > hi {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// checkExtraHosts gates the top-level extra-hosts: list. It applies on every
-// platform, so like java-options it runs only when one is in play. Each address
-// and name is written into a compose item, a PodmanArgs= line or a pod spec, so
-// both are held to their grammar: an address must parse, with no zone because a
-// container cannot resolve the host's interface, and a name must be a DNS-1123
-// subdomain. A name listed twice is refused, since it resolves to one address.
-func checkExtraHosts(add func(string, string, ...any), ctx Context) {
-	if !ctx.CheckKubernetes && !ctx.CheckDocker && !ctx.CheckPodman {
-		return
-	}
-	seen := map[string]string{}
-	for i, h := range ctx.ExtraHosts {
-		at := fmt.Sprintf("extra-hosts[%d]", i)
-		switch {
-		case h.IP == "":
-			add(fileEnv, "%s.ip is required: write an IPv4 or IPv6 address such as 10.0.0.5, or host-gateway on docker and podman", at)
-		case h.IP == spec.HostGateway:
-		default:
-			if a, err := netip.ParseAddr(h.IP); err != nil {
-				add(fileEnv, "%s.ip %q is not an IP address: write an IPv4 or IPv6 address such as 10.0.0.5, or host-gateway on docker and podman", at, h.IP)
-			} else if a.Zone() != "" {
-				add(fileEnv, "%s.ip %q carries a zone: remove the %%%s suffix, since a container cannot resolve the host's interface names", at, h.IP, a.Zone())
-			}
-		}
-		if len(h.Hostnames) == 0 {
-			add(fileEnv, "%s.hostnames is required: list at least one name for %q", at, h.IP)
-		}
-		for j, name := range h.Hostnames {
-			field := fmt.Sprintf("%s.hostnames[%d]", at, j)
-			if !isDNSSubdomain(name) {
-				add(fileEnv, "%s %q is not a valid DNS-1123 hostname: use lowercase letters, digits and '-' in dot-separated labels of at most 63 characters, 253 in all", field, name)
-				continue
-			}
-			if prev, ok := seen[name]; ok {
-				add(fileEnv, "%s %q is already listed in %s: a name resolves to one address, so list it under one entry", field, name, prev)
-				continue
-			}
-			seen[name] = field
-		}
-	}
-}
-
-// checkKubeExtraHosts warns that kubernetes leaves host-gateway out. docker and
-// podman resolve it to the host, but a pod spec's hostAliases takes an address
-// only, so the Deployment renderer skips the entry rather than the file failing.
-func checkKubeExtraHosts(warn func(string, string, ...any), hosts []spec.ExtraHost) {
-	for i, h := range hosts {
-		if h.IP == spec.HostGateway {
-			warn(fileEnv, "extra-hosts[%d].ip %q is left out of the kubernetes Deployment: Kubernetes has no host-gateway, so pods do not get this entry. Give the node's IP instead if pods need it", i, h.IP)
-		}
-	}
-}
-
-// isDNSSubdomain reports whether s is a DNS-1123 subdomain: lowercase
-// dot-separated labels of at most 63 characters, 253 in all.
-func isDNSSubdomain(s string) bool {
-	if len(s) > 253 || !dnsSubdomainRE.MatchString(s) {
-		return false
-	}
-	for _, label := range strings.Split(s, ".") {
-		if len(label) > 63 {
-			return false
-		}
-	}
-	return true
-}
+// containerMemoryRE is docker's and podman's memory size: a count of bytes
+// with an optional b, k, m or g in either case, the grammar the module's check
+// holds the key to. It is read again here for the tool's own floor.
+var containerMemoryRE = regexp.MustCompile(`^([0-9]{1,18})([bkmgBKMG]?)$`)
 
 // safeLibsURL accepts only http(s) URLs that cannot escape the single-quoted
 // wget argument in the generated initContainer command (defense-in-depth, §3).
@@ -1353,18 +956,6 @@ func safeHostPath(s string) bool {
 	return utf8.ValidString(s) && !strings.ContainsFunc(s, unsafeRune) && !strings.ContainsAny(s, pathShellMeta)
 }
 
-// resolveWorkflows materialises every conn-ref side, as Run does once for the
-// cross-workflow checks.
-func resolveWorkflows(wfs []spec.Workflow, d *spec.Defaults) []spec.Workflow {
-	out := make([]spec.Workflow, len(wfs))
-	for i, wf := range wfs {
-		out[i] = wf
-		out[i].Source = d.Resolve(wf.Source)
-		out[i].Target = d.Resolve(wf.Target)
-	}
-	return out
-}
-
 // selectedStoreNames lists, without repeats and in order of first use, the
 // tls.stores entries anything consolidate renders selects: a TLS side (tcps://
 // Solace, tls: true MQ) of a resolved workflow, or the rendered
@@ -1412,39 +1003,6 @@ func checkClusterOnlyStores(add func(string, string, ...any), section string, re
 		}
 		add(fileEnv, "tls.stores.%s is held only in a kubernetes Secret (existing.secret), which the %s section cannot mount: add existing.pkcs12 or create: beside it for %s, or remove the %s section", name, section, section, section)
 	}
-}
-
-// retiredStoresExisting is the message for the retired
-// kubernetes.secrets.stores.existing: NAME, with the replacement for every
-// store a connection selects: name NAME on the store itself. A store with
-// create: was not built on kubernetes while NAME was set, so its message
-// offers both ways on.
-func retiredStoresExisting(secret string, resolved []spec.Workflow, d *spec.Defaults, k *spec.Kubernetes) string {
-	own, _ := k.StoresSecretName()
-	msg := "kubernetes.secrets.stores.existing is no longer read: a Secret you manage is named on each store it holds, with existing: {secret: {name: " + secret + "}} -- the key defaults to the store's name, the key " + secret + " already holds it under."
-	for _, name := range selectedStoreNames(resolved, d) {
-		st := d.TLS.Store(name)
-		switch {
-		case st == nil || st.SecretRef() != nil:
-			continue
-		case st.Created():
-			msg += " tls.stores." + name + " has create:, which was not built on kubernetes while existing: " + secret + " was set: add existing: {secret: {name: " + secret + "}} beside it to keep reading " + secret + " on kubernetes while docker and podman build it, or leave it as it is to have kubernetes build it into " + own + "."
-		default:
-			msg += " tls.stores." + name + ": add secret: {name: " + secret + "} under existing: (keep pkcs12 beside it when a docker: or podman: section reads the file)."
-		}
-	}
-	return msg + " Then remove kubernetes.secrets.stores."
-}
-
-// credentialsWired reports whether the kubernetes section actually asks for a
-// credentials Secret. An omitted block is legal -- a config with no credentials
-// at all needs none -- so this is only half the question; usesCredentials
-// answers the other half.
-func credentialsWired(k *spec.Kubernetes) bool {
-	if k == nil || k.Secrets.Credentials == nil {
-		return false
-	}
-	return k.Secrets.Credentials.Create != nil || k.Secrets.Credentials.Existing != ""
 }
 
 // usesCredentials reports whether anything in the config resolves to a mounted
@@ -1502,7 +1060,7 @@ var (
 	dnsSubdomainRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
 )
 
-// checkNodeSelector holds kubernetes.deployment.node-selector to the label
+// checkNodeSelector holds kubernetes.placement.nodeSelector to the label
 // syntax the API server enforces, so a bad key or value is reported here
 // rather than by kubectl apply partway through a deploy.
 func checkNodeSelector(add func(string, string, ...any), sel map[string]string) {
@@ -1513,19 +1071,25 @@ func checkNodeSelector(add func(string, string, ...any), sel map[string]string) 
 	sort.Strings(keys)
 	for _, k := range keys {
 		if !isLabelKey(k) {
-			add(fileEnv, "kubernetes.deployment.node-selector: %q is not a Kubernetes label key: a name of at most 63 letters, digits, '-', '_' or '.', beginning and ending with a letter or digit, optionally after a DNS subdomain prefix and '/' (as in kubernetes.io/os)", k)
+			add(fileEnv, "kubernetes.placement.nodeSelector: %q is not a Kubernetes label key: a name of at most 63 letters, digits, '-', '_' or '.', beginning and ending with a letter or digit, optionally after a DNS subdomain prefix and '/' (as in kubernetes.io/os)", k)
 		}
 		if v := sel[k]; v != "" && (len(v) > 63 || !labelNameRE.MatchString(v)) {
-			add(fileEnv, "kubernetes.deployment.node-selector.%s: %q is not a Kubernetes label value: at most 63 letters, digits, '-', '_' or '.', beginning and ending with a letter or digit", k, v)
+			add(fileEnv, "kubernetes.placement.nodeSelector.%s: %q is not a Kubernetes label value: at most 63 letters, digits, '-', '_' or '.', beginning and ending with a letter or digit", k, v)
 		}
 	}
 }
 
 // checkTolerations holds each toleration to the rules the API server applies,
-// so a bad one is reported here rather than by kubectl apply.
+// so a bad one is reported here rather than by kubectl apply. An entry that
+// states nothing is refused outright: Kubernetes reads it as "tolerate every
+// taint", which no one writes by accident on purpose.
 func checkTolerations(add func(string, string, ...any), tols []spec.Toleration) {
 	for i, t := range tols {
-		at := fmt.Sprintf("kubernetes.deployment.tolerations[%d]", i)
+		at := fmt.Sprintf("kubernetes.placement.tolerations[%d]", i)
+		if t.Empty() {
+			add(fileEnv, "%s is empty: Kubernetes reads a toleration with no fields as one that tolerates every taint. State the key and effect it tolerates, write operator: Exists alone to tolerate every taint on purpose, or remove the entry", at)
+			continue
+		}
 		switch t.Operator {
 		case "", "Equal":
 			if t.Key == "" {
@@ -1563,36 +1127,31 @@ var affinityKeys = []string{"nodeAffinity", "podAffinity", "podAntiAffinity"}
 // it stands, so one that YAML could read as anything else is refused.
 var affinityKeyRE = regexp.MustCompile(`^[A-Za-z0-9]([-A-Za-z0-9_./]*[A-Za-z0-9])?$`)
 
-// checkSpreadAndAffinity checks spread: and the outline of the verbatim
-// affinity: block -- a mapping of the three affinity kinds, plain keys, no
-// anchors -- and that the two do not both set podAntiAffinity. What a term
-// says is the API server's to check.
+// checkSpreadAndAffinity checks the outline of the verbatim affinity: block --
+// a mapping of the three affinity kinds, plain keys, no anchors -- and that it
+// and spread do not both set podAntiAffinity. The spread word is the module's
+// to check; what a term says is the API server's.
 func checkSpreadAndAffinity(add func(string, string, ...any), spread string, aff *yaml.Node) {
-	switch spread {
-	case "", spec.SpreadNone, spec.SpreadPreferred, spec.SpreadRequired:
-	default:
-		add(fileEnv, "kubernetes.deployment.spread: %q is not one of none, preferred or required", spread)
-	}
 	// Unset, or written with no value (affinity: alone): nothing to check.
 	if aff == nil || aff.Kind == 0 || (aff.Kind == yaml.ScalarNode && aff.ShortTag() == "!!null") {
 		return
 	}
 	if aff.Kind != yaml.MappingNode {
-		add(fileEnv, "kubernetes.deployment.affinity must be a mapping of nodeAffinity, podAffinity and podAntiAffinity, as in a pod spec")
+		add(fileEnv, "kubernetes.placement.affinity must be a mapping of nodeAffinity, podAffinity and podAntiAffinity, as in a pod spec")
 		return
 	}
 	for i := 0; i+1 < len(aff.Content); i += 2 {
 		k := aff.Content[i].Value
 		if !slices.Contains(affinityKeys, k) {
-			add(fileEnv, "kubernetes.deployment.affinity.%s is not an affinity kind: the block holds nodeAffinity, podAffinity and podAntiAffinity", k)
+			add(fileEnv, "kubernetes.placement.affinity.%s is not an affinity kind: the block holds nodeAffinity, podAffinity and podAntiAffinity", k)
 			continue
 		}
 		if k == "podAntiAffinity" && spread != "" && spread != spec.SpreadNone {
-			add(fileEnv, "kubernetes.deployment.affinity.podAntiAffinity and spread: %s both write the pod's anti-affinity; keep one -- set spread: none, or move the spread into your own podAntiAffinity", spread)
+			add(fileEnv, "kubernetes.placement.affinity.podAntiAffinity and placement.spread: %s both write the pod's anti-affinity; keep one -- set spread: none, or move the spread into your own podAntiAffinity", spread)
 		}
 	}
 	if bad := badAffinityNode(aff); bad != "" {
-		add(fileEnv, "kubernetes.deployment.affinity %s", bad)
+		add(fileEnv, "kubernetes.placement.affinity %s", bad)
 	}
 }
 
@@ -1633,10 +1192,7 @@ func isLabelKey(k string) bool {
 	return len(name) <= 63 && labelNameRE.MatchString(name)
 }
 
-// checkSecretName gates a Secret name that is emitted verbatim into the manifest
-// (metadata.name, secretRef.name, volumes[].secret.secretName). An empty name is
-// its own message: a create block without one renders a nameless object.
-// checkJavaOptions gates the top-level java-options: block. It cannot take
+// checkJavaOptions gates the top-level javaOptions: block. It cannot take
 // SafeToken like the other shared values: each variable is several options by
 // design, so spaces separate them, and shell metacharacters such as the '*' in
 // -Xlog:gc* or the ',' in -agentlib:jdwp=... are ordinary JVM syntax -- none of
@@ -1654,8 +1210,8 @@ func checkJavaOptions(add func(string, string, ...any), ctx Context) {
 		return
 	}
 	for _, o := range []struct{ key, envVar, value string }{
-		{"java-options.tool", "JAVA_TOOL_OPTIONS", j.Tool},
-		{"java-options.jdk", "JDK_JAVA_OPTIONS", j.JDK},
+		{"javaOptions.tool", "JAVA_TOOL_OPTIONS", j.Tool},
+		{"javaOptions.jdk", "JDK_JAVA_OPTIONS", j.JDK},
 	} {
 		if p := javaOptionsProblem(spec.NormalizeJavaOptions(o.value)); p != "" {
 			add(fileEnv, "%s (%s) %s", o.key, o.envVar, p)
@@ -1679,7 +1235,7 @@ func javaOptionsProblem(s string) string {
 	// alone.
 	if strings.HasPrefix(s, "#") || strings.Contains(s, " #") {
 		return "contains ' #', which reads as a comment but is not one: inside a >- or | block a '#' is part of the value. " +
-			"Move the comment above the java-options: key"
+			"Move the comment above the javaOptions: key"
 	}
 	if !utf8.ValidString(s) {
 		return fmt.Sprintf("is not valid UTF-8 (%q): the value would reach the compose file and the unit as different characters. "+
@@ -1688,9 +1244,8 @@ func javaOptionsProblem(s string) string {
 	for _, r := range s {
 		switch {
 		case r == '$':
-			return "contains '$': docker compose and kubernetes would each read it as a variable reference of their own. " +
-				"A ${VAR} or ${VAR:default} reference is expanded by solmq-conn-util before this check, so a '$' still here means " +
-				"an unset variable with no default -- set it, give it a :default, or remove the '$'"
+			return "contains '$': docker compose and kubernetes would each read it as a variable reference of their own, " +
+				"and solmq-conn-util passes a ${VAR} on as written, never expanding it. Write the value itself in place of the reference"
 		case r == '"' || r == '\\' || r == '\'' || r == '`':
 			return fmt.Sprintf("contains %q: quoting and escaping mean different things in a compose file, a kubernetes manifest and a systemd unit. "+
 				"Remove it -- options are split on spaces, so no quoting is needed, and an option value cannot contain a space", r)
@@ -1703,100 +1258,9 @@ func javaOptionsProblem(s string) string {
 	return ""
 }
 
-// checkImage validates the top-level image: block -- the one declaration every
-// platform deploys from. It runs only when a platform is in play: `generate
-// config` renders application.yml alone and never needs an image.
-func checkImage(add, warn func(string, string, ...any), ctx Context) {
-	if !ctx.CheckKubernetes && !ctx.CheckDocker && !ctx.CheckPodman {
-		return
-	}
-	// The timezone rides along here: it is the other value every platform now
-	// shares, it lands in a manifest, a compose file and a podman argv exactly as
-	// the image fields do, and it is optional -- so only the charset is checked.
-	if ctx.Timezone != "" && !SafeToken(ctx.Timezone) {
-		add(fileEnv, "timezone %q contains an unsafe character (%s)", ctx.Timezone, UnsafeTokenReason)
-	}
-	i := ctx.Image
-	if i == nil {
-		add(fileEnv, "image: is required: set image.name and image.tag, plus image.repo for a registry other than Docker Hub")
-		return
-	}
-	if i.Name == "" {
-		add(fileEnv, "image.name is required")
-	}
-	// An untagged reference resolves to :latest, which pins nothing -- the same
-	// reason every other dependency here carries an explicit version.
-	if i.Tag == "" {
-		add(fileEnv, "image.tag is required: an untagged image resolves to :latest, which pins nothing. Use a version tag, or a sha256: digest to pin exactly")
-	}
-	// Every field lands in a manifest, a compose file or a podman argv, so all of
-	// them are held to the safe charset rather than only the ones that reach a
-	// command line.
-	for _, f := range []struct{ key, val string }{
-		{"repo", i.Repo},
-		{"name", i.Name},
-		{"tag", i.Tag},
-	} {
-		if f.val != "" && !SafeToken(f.val) {
-			add(fileEnv, "image.%s %q contains an unsafe character (%s)", f.key, f.val, UnsafeTokenReason)
-		}
-	}
-	// The registry account is a credential pair like every other one, so it gets
-	// the shared check: literal xor -env, a valid variable name, and a warning
-	// when the variable is not exported.
-	checkCred(add, warn, ctx.Env, fileEnv, "image.user", i.UserCred())
-	checkCred(add, warn, ctx.Env, fileEnv, "image.pass", i.PassCred())
-}
-
-// checkImagePull validates kubernetes.secrets.image-pull. The name alone
-// references a Secret the operator manages; create additionally builds one from
-// the registry account in the image: block, which is the only case that needs
-// those credentials -- so they are required there and optional everywhere else.
-func checkImagePull(add, warn func(string, string, ...any), ctx Context) {
-	ip := ctx.Kube.Secrets.ImagePull
-	if ip == nil {
-		return
-	}
-	if !ip.Create {
-		checkSecretName(add, "kubernetes.secrets.image-pull.name", ip.Name)
-		return
-	}
-	if ctx.Image.UserCred().Empty() || ctx.Image.PassCred().Empty() {
-		add(fileEnv, "kubernetes.secrets.image-pull.create requires image.user and image.pass (or their -env forms): the Secret is built from them. Omit create to reference a Secret you manage yourself instead")
-	}
-}
-
-// checkRetiredCreateNames reports the name keys an env.yaml written before the
-// tool derived its object names may still carry. Only validate runs it:
-// generate and deploy ignore these keys quietly and use the derived name, so an
-// old file keeps deploying while the lint asks for it to be cleaned up. The
-// message names the object the key no longer controls, because a redeploy of an
-// existing instance creates that one and leaves the old object behind.
-func checkRetiredCreateNames(add func(string, string, ...any), k *spec.Kubernetes) {
-	why := "the tool names it %q after kubernetes.deployment.name, so two instances in one namespace can never share it -- " +
-		"and tear it down under each other. generate and deploy ignore %q"
-	if c := k.Secrets.Credentials; c != nil && c.Create != nil && c.Create.Name != "" {
-		n, _ := k.CredentialsSecretName()
-		add(fileEnv, "kubernetes.secrets.credentials.create.name is no longer accepted: "+why+". Replace the create: block with create: true", n, c.Create.Name)
-	}
-	if s := k.Secrets.Stores; s != nil && s.Existing == "" {
-		// The gentle tier of the retired stores block: create: (any spelling,
-		// its retired name: included), create: false and an empty block all
-		// mean what the tool now does unasked, so generate and deploy ignore
-		// them and only validate asks for the block to go. existing: NAME is
-		// the hard tier, in checkKube.
-		n, _ := k.StoresSecretName()
-		add(fileEnv, "kubernetes.secrets.stores is no longer read: %s is rendered whenever a connection selects a store the tool holds (existing.pkcs12 or create:), as docker and podman already deliver every selected store without a switch, and a store kept in a Secret you manage names it on the store (existing.secret). Remove the block; nothing else changes", n)
-	}
-	if ip := k.Secrets.ImagePull; ip != nil && ip.Create && ip.Name != "" {
-		n, _ := k.ImagePullSecretName()
-		add(fileEnv, "kubernetes.secrets.image-pull.name is no longer accepted with create: true: "+why+". Remove name -- or remove create instead, to reference a Secret you manage", n, ip.Name)
-	}
-	if lb := k.Libs; lb != nil && lb.PVC != nil && lb.PVC.Create != nil && lb.PVC.Create.Name != "" {
-		add(fileEnv, "libs.pvc.create.name is no longer accepted: "+why+". Remove the name key", k.LibsPVCName(), lb.PVC.Create.Name)
-	}
-}
-
+// checkSecretName gates a Secret name that is emitted verbatim into the manifest
+// (metadata.name, secretRef.name, volumes[].secret.secretName). An empty name is
+// its own message: a block without one renders a nameless reference.
 func checkSecretName(add func(string, string, ...any), field, name string) {
 	if name == "" {
 		add(fileEnv, "%s is required", field)
@@ -1807,150 +1271,9 @@ func checkSecretName(add func(string, string, ...any), field, name string) {
 	}
 }
 
-// checkPortRange flags a spec.Port whose host or container side falls outside
-// the valid 1-65535 range (the "host:container" shape itself is enforced at
-// parse in spec.Port). label is the field path prefixed onto "host port"/
-// "container port" in the message, e.g. "docker.ports" or
-// "kubernetes.service.port".
-func checkPortRange(add func(string, string, ...any), label string, p spec.Port) {
-	if p.Host < 1 || p.Host > 65535 {
-		add(fileEnv, "%s host port %d must be 1-65535", label, p.Host)
-	}
-	if p.Container < 1 || p.Container > 65535 {
-		add(fileEnv, "%s container port %d must be 1-65535", label, p.Container)
-	}
-}
-
-// checkPorts runs checkPortRange over a docker/podman ports list.
-func checkPorts(add func(string, string, ...any), section string, ports []spec.Port) {
-	for _, p := range ports {
-		checkPortRange(add, section+".ports", p)
-	}
-}
-
 // UnsafeTokenReason describes the safe-token charset, shared so the validator and
 // the runner reject a token with the same words.
 const UnsafeTokenReason = "no whitespace, quotes, backslash, '~', control or invisible characters, or shell metacharacters"
-
-// containerTarget is one docker/podman section flattened to the fields the shared
-// checks need. Grouping them keeps checkContainerTarget's call sites named rather
-// than positional, so a new shared attribute is one struct field instead of a
-// wider signature at three places.
-type containerTarget struct {
-	Section  string
-	Platform string
-	Name     string
-	Command  string
-	Image    string
-	Restart  string
-	Timezone string
-	Ports    []spec.Port
-	Secrets  *spec.Secrets     // removed from the schema; non-nil is rejected
-	Stores   *spec.StoresMount // removed from the schema; non-nil is rejected
-	Libs     *spec.LibsMount
-	// Resources is the section's cpu, cpuset and memory limits.
-	Resources spec.Resources
-}
-
-// secretsMountPath is where credentials are mounted on every platform, named
-// here for error messages; spec.SecretsMountPath is the definition.
-const secretsMountPath = spec.SecretsMountPath
-
-// composeRestartRE is a compose restart policy; systemdRestart lists the words
-// systemd's Restart= takes, which is where podman's restart lands.
-var (
-	composeRestartRE = regexp.MustCompile(`^(no|always|unless-stopped|on-failure(:[1-9][0-9]*)?)$`)
-	systemdRestart   = []string{"no", "always", "on-success", "on-failure", "on-abnormal", "on-abort", "on-watchdog"}
-)
-
-// checkRestart holds a section's restart to its engine's own words. Each is
-// written unquoted -- a compose YAML line, a quadlet directive -- and neither
-// engine shares the other's vocabulary: compose fails at up on a word it does
-// not know, and systemd ignores the line, leaving a connector it never restarts.
-func checkRestart(add func(string, string, ...any), section, platform, v string) {
-	if v == "" {
-		return
-	}
-	if platform != PlatformPodman {
-		if !composeRestartRE.MatchString(v) {
-			add(fileEnv, "%s.restart %q is not a compose restart policy: use no, always, on-failure, on-failure:<retries> or unless-stopped", section, v)
-		}
-		return
-	}
-	if slices.Contains(systemdRestart, v) {
-		return
-	}
-	switch {
-	case v == "unless-stopped":
-		add(fileEnv, "%s.restart %q is docker's word, which systemd does not know: it ignores the line and never restarts the connector. Write always -- systemd never restarts a unit you stopped, so always is what unless-stopped means here", section, v)
-	case composeRestartRE.MatchString(v):
-		add(fileEnv, "%s.restart %q is docker's spelling: systemd's Restart= takes no retry count. Write on-failure", section, v)
-	default:
-		add(fileEnv, "%s.restart %q is not a systemd restart policy: use %s", section, v, strings.Join(systemdRestart, ", "))
-	}
-}
-
-// checkContainerTarget runs the checks common to the docker and podman sections:
-// a DNS-1123 name (it flows into filesystem paths and a systemctl unit token), a
-// deploy command gated by the shared execguard.Check (bare, allowlisted binary
-// plus flag-shaped arguments), a required image, valid ports, credentials wiring, and
-// host-provided stores/libs paths.
-//
-// image/restart/timezone and the host paths are gated here because both renderers
-// concatenate them unquoted into artifacts that are later executed or parsed --
-// a quadlet directive, a compose YAML line -- so an embedded newline or
-// metacharacter would add content the spec never declared.
-func checkContainerTarget(add func(string, string, ...any), ctx Context, t containerTarget) {
-	section := t.Section
-	// The section is gone: credentials are derived from the config's own
-	// credential fields and delivered as platform secrets. yaml ignores unknown
-	// keys, so without this an old env.yaml would parse and silently drop them.
-	if t.Secrets != nil {
-		add(fileEnv, "%s.secrets is no longer configured: credentials come from the connection fields themselves (client-password / client-password-env, password / password-env, ...) and are mounted at %s. Remove the %s.secrets section", section, secretsMountPath, section)
-	}
-	// Gone for the same reason: its one field could only ever hold the fixed
-	// in-container path, and the host side always came from the store files, so
-	// the block decided nothing. The mount is now derived from those files: a bind
-	// mount on docker, a secret-store mount on podman.
-	if t.Stores != nil {
-		how := "bind-mounted"
-		if t.Platform == PlatformPodman {
-			how = "loaded into podman's secret store and mounted"
-		}
-		add(fileEnv, "%s.stores is no longer configured: the files of the tls.stores a connection selects are %s under %s. Remove the %s.stores section", section, how, spec.DefaultStoresMountPath, section)
-	}
-	if !kube.ValidLabel(t.Name) {
-		add(fileEnv, "%s.name %q is not a valid DNS-1123 label", section, t.Name)
-	}
-	if err := execguard.Check(CommandRules(t.Platform), strings.Fields(t.Command), ctx.AllowCommands); err != nil {
-		add(fileEnv, "%s", err)
-	}
-	if t.Image != "" {
-		add(fileEnv, "%s.image is no longer configured here: the image moved to the top-level image: block (repo/name/tag) so one declaration serves every platform. Remove %s.image", section, section)
-	}
-	checkRestart(add, section, t.Platform, t.Restart)
-	if t.Timezone != "" {
-		add(fileEnv, "%s.timezone is no longer configured here: the container timezone moved to the top-level timezone: key so one declaration serves every platform. Remove %s.timezone", section, section)
-	}
-	checkPorts(add, section, t.Ports)
-	checkContainerResources(add, section, t.Resources)
-	checkContainerStores(add, section, t.Platform, ctx.Defaults.TLS)
-	if t.Libs != nil {
-		// dir is the only key libs takes. The container side is fixed at
-		// DefaultLibsMountPath by the image, which launches with that directory
-		// literally on its classpath, so a custom mount-path put the jars where the
-		// JVM never looks -- and nothing caught it, unlike stores.mount-path, which
-		// at least failed loud.
-		if t.Libs.MountPath != "" {
-			add(fileEnv, "%s.libs.mount-path is no longer configured: the in-container libs path is fixed at %s, which is on the connector image's classpath. Remove %s.libs.mount-path", section, spec.DefaultLibsMountPath, section)
-		}
-		if t.Libs.Dir == "" {
-			add(fileEnv, "%s.libs.dir is required when libs is set", section)
-		} else if !safeHostPath(t.Libs.Dir) {
-			add(fileEnv, "%s.libs.dir %q contains an unsafe character (no whitespace, quotes, control chars, or shell metacharacters)", section, t.Libs.Dir)
-		}
-	}
-}
 
 // checkContainerStores gates the PKCS12 paths docker bind-mounts: the path
 // itself lands on a compose YAML line, so an unsafe character would add content
@@ -1972,84 +1295,6 @@ func checkContainerStores(add func(string, string, ...any), section, platform st
 		if !safeHostPath(path) {
 			add(fileEnv, "%s bind-mounts tls.stores.%s.existing.pkcs12 %q, which contains an unsafe character (no whitespace, quotes, control chars, or shell metacharacters)", section, name, path)
 		}
-	}
-}
-
-// checkDocker validates the docker (compose) section, including the compose
-// project name.
-//
-// project-name is checked here rather than in checkContainerTarget because
-// containerTarget is shared with podman, which has no project concept to hold
-// one -- the mirror of how checkPodman keeps mode/scope out of the shared
-// struct. It is held to the same DNS-1123 rule as name: docker compose's own
-// grammar additionally allows an underscore and a trailing hyphen, so this is
-// stricter than compose requires but can never accept a project name compose
-// would then reject (an explicit one it dislikes is a hard error, not a
-// sanitised value). Checked unconditionally, as name is: ParseEnv always
-// defaults it, so an empty value means the section was built without defaults.
-func checkDocker(add func(string, string, ...any), ctx Context) {
-	d := ctx.Docker
-	checkContainerTarget(add, ctx, containerTarget{
-		Section:   "docker",
-		Platform:  PlatformDocker,
-		Name:      d.Name,
-		Command:   d.Command,
-		Image:     d.Image,
-		Restart:   d.Restart,
-		Timezone:  d.Timezone,
-		Ports:     d.Ports,
-		Secrets:   d.Secrets,
-		Stores:    d.Stores,
-		Libs:      d.Libs,
-		Resources: d.Resources,
-	})
-	if !kube.ValidLabel(d.ProjectName) {
-		add(fileEnv, "docker.project-name %q is not a valid DNS-1123 label", d.ProjectName)
-	}
-}
-
-// checkPodman validates the podman section, including the quadlet scope.
-func checkPodman(add, warn func(string, string, ...any), ctx Context) {
-	p := ctx.Podman
-	checkContainerTarget(add, ctx, containerTarget{
-		Section:   "podman",
-		Platform:  PlatformPodman,
-		Name:      p.Name,
-		Command:   p.Command,
-		Image:     p.Image,
-		Restart:   p.Restart,
-		Timezone:  p.Timezone,
-		Ports:     p.Ports,
-		Secrets:   p.Secrets,
-		Stores:    p.Stores,
-		Libs:      p.Libs,
-		Resources: p.Resources,
-	})
-	// The mode used to choose between a `podman run` script and a quadlet unit,
-	// but only for generate -- deploy and remove always installed the unit. The
-	// script was an artifact the tool could emit and then never manage, so it is
-	// gone and the unit is the only output. Rejected rather than ignored: a
-	// section asking for a script should be told it will get a unit.
-	if p.Mode != "" {
-		add(fileEnv, "podman.mode is no longer configured: generate emits the .container quadlet unit that deploy and remove install. Remove podman.mode")
-	}
-	// base-dir held the documents deploy wrote to the host; they now go into
-	// podman's secret store, so the key decides nothing. Ignored rather than
-	// rejected -- an older env.yaml keeps working -- and noted only by validate,
-	// which names what earlier deploys left there: one of those files holds the
-	// status account's password in clear.
-	if ctx.Lint && p.BaseDir != "" {
-		warn(fileEnv, "podman.base-dir %q is no longer used: deploy loads application.yml, the status script, the logback config and the tls stores into podman's secret store and writes nothing there. Remove podman.base-dir and delete what earlier deploys left in it: %s, %s and %s (the first holds the %s password)",
-			p.BaseDir, p.Name+"-application.yml", p.Name+"-status", p.Name+"-"+logback.FileName, spec.StatusUserName)
-	}
-	// The whole block is gone, both keys. scope followed the invoking uid in every
-	// case that actually worked, and dir could only move the unit somewhere
-	// systemd does not scan -- each was a way to ask for a directory the operator
-	// could not write or systemd would not read. Rejected rather than ignored: an
-	// operator who wrote either was relying on something that only worked when it
-	// happened to agree with their uid.
-	if p.Quadlet != nil {
-		add(fileEnv, "podman.quadlet is no longer configured: the unit directory follows the user running solmq-conn-util -- root deploys system-wide to /etc/containers/systemd, anyone else to their own ~/.config/containers/systemd, which are the only directories systemd loads units from. Remove the podman.quadlet section")
 	}
 }
 

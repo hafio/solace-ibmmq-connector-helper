@@ -19,11 +19,12 @@ import (
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/tls"
 )
 
-// TestParseExpandsNonCredentialAndWarnsOnUnsetDefaultless pins the wiring:
-// parse() must call spec.Expand after ParseWorkflow/ParseEnv, expanding
-// non-credential fields, leaving credential fields verbatim, and surfacing
-// one warning per unset defaultless variable in the returned warns list.
-func TestParseExpandsNonCredentialAndWarnsOnUnsetDefaultless(t *testing.T) {
+// TestParsePassesVariableReferencesOn pins that parse() expands nothing: every
+// ${...} in a workflow reaches the model as written -- set, unset, with a
+// default or in a credential field alike -- and none is warned about. A field
+// with a grammar refuses one in validate; a free-text field passes it on, for
+// Spring to resolve in application.yml.
+func TestParsePassesVariableReferencesOn(t *testing.T) {
 	env := File{Name: "env.yaml", Data: nil}
 	wf := File{Name: "workflow-0.yaml", Data: []byte(`
 source:
@@ -51,20 +52,52 @@ target:
 		t.Fatalf("unexpected parse issues: %v", issues)
 	}
 	src := wfs[0].Source
-	if got, want := src.Host, "tcps://broker.internal:55443"; got != want {
-		t.Errorf("Host = %q, want %q", got, want)
+	for _, c := range []struct{ field, got, want string }{
+		{"a set variable", src.Host, "tcps://${HOST}:55443"},
+		{"a variable with a default", src.MsgVPN, "${VPN:fallback-vpn}"},
+		{"a credential field", src.ClientPassEnv, "${TYPO_CRED}"},
+		{"an unset variable", wfs[0].Target.ConnName, "${TYPO}(1414)"},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s must pass on as written: got %q, want %q", c.field, c.got, c.want)
+		}
 	}
-	if got, want := src.MsgVPN, "fallback-vpn"; got != want {
-		t.Errorf("MsgVPN = %q, want %q", got, want)
+	if len(warns) != 0 {
+		t.Errorf("nothing is expanded, so nothing is warned about, got %v", warns)
 	}
-	if got, want := src.ClientPassEnv, "${TYPO_CRED}"; got != want {
-		t.Errorf("credential field must never expand: got %q, want %q", got, want)
+}
+
+// TestConfigWritesVariableReferencesAsWritten pins the free-text half end to
+// end through gen.Config: a ${...} in a field with no grammar of its own -- a
+// connection's other key, a solaceDefaults value -- reaches application.yml as
+// written, never expanded from the tool's environment, which holds a value for
+// it here.
+func TestConfigWritesVariableReferencesAsWritten(t *testing.T) {
+	env := `connections:
+  prod-solace:
+    solace:
+      host: tcp://b:55555
+      msg-vpn: prod
+      client-username: u
+      client-password-env: SOL_PASSWORD
+      client-name: ${HOSTNAME}
+solaceDefaults:
+  reconnect-retries: ${RECONNECT_RETRIES}
+`
+	wf := File{Name: "wf-00.yaml", Data: []byte("source:\n  solace:\n    conn-ref: prod-solace\n    queue: IN\n" +
+		"target:\n  mq:\n    conn-name: h(1414)\n    queue-manager: QM\n    channel: C\n    user: u\n    password: p\n    queue: OUT\n")}
+	res := Resolver{Rand: fixedStatusRand, Env: func(name string) (string, bool) { return "expanded-" + name, true }}
+	out, errs, _ := Config(Request{Env: &File{Name: "env.yaml", Data: []byte(env)}, Workflows: []File{wf}}, res)
+	if len(errs) != 0 {
+		t.Fatalf("Config: %v", errs)
 	}
-	if got, want := wfs[0].Target.ConnName, "${TYPO}(1414)"; got != want {
-		t.Errorf("unset defaultless var must pass through verbatim: got %q, want %q", got, want)
+	for _, want := range []string{"client-name: ${HOSTNAME}\n", "reconnect-retries: ${RECONNECT_RETRIES}\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q, written as in env.yaml:\n%s", want, out)
+		}
 	}
-	if len(warns) != 1 || !strings.Contains(warns[0].Msg, "TYPO") {
-		t.Fatalf("warns = %v, want exactly 1 warning naming TYPO", warns)
+	if strings.Contains(out, "expanded-HOSTNAME") || strings.Contains(out, "expanded-RECONNECT_RETRIES") {
+		t.Errorf("a ${...} is never expanded from the tool's environment:\n%s", out)
 	}
 }
 
@@ -152,6 +185,27 @@ func TestPodmanUnitStoreSecrets(t *testing.T) {
 		t.Errorf("PodmanUnitStoreSecrets = %q, want %q", got, want)
 	}
 	if got := PodmanUnitStoreSecrets("", "c"); got != nil {
+		t.Errorf("no unit, no secrets: %q", got)
+	}
+}
+
+// TestPodmanUnitSecrets pins what remove reads from the instance's own unit
+// before deleting it: every Secret= line named after the container -- a
+// credential, a document, a store -- in the unit's order, and never another
+// instance's secret or the bare prefix.
+func TestPodmanUnitSecrets(t *testing.T) {
+	unit := "[Container]\n" +
+		"Secret=c-application.yml,type=mount,target=/app/external/application.yml\n" +
+		"Secret=c-SOL_PASSWORD,type=mount,target=/run/secrets/SOL_PASSWORD\n" +
+		"  Secret=c-tls-mq-ca,type=mount,target=" + spec.DefaultStoresMountPath + "/mq-ca\n" +
+		"Secret=c-,type=mount,target=/x\n" +
+		"Secret=other-SOL_PASSWORD,type=mount,target=/y\n" +
+		"Volume=/srv/c-libs:/app/libs:ro\n"
+	got := PodmanUnitSecrets(unit, "c")
+	if want := []string{"c-application.yml", "c-SOL_PASSWORD", "c-tls-mq-ca"}; !slices.Equal(got, want) {
+		t.Errorf("PodmanUnitSecrets = %q, want %q", got, want)
+	}
+	if got := PodmanUnitSecrets("", "c"); got != nil {
 		t.Errorf("no unit, no secrets: %q", got)
 	}
 }
@@ -484,7 +538,7 @@ func TestConfigNumbersWorkflowsInLsOrder(t *testing.T) {
 
 // extraKeysEnv is env.yaml for the extra-key end-to-end tests: a reusable
 // Solace connection carrying another key, the management session built from
-// it, and an mq-defaults block.
+// it, and an mqDefaults block.
 const extraKeysEnv = `connections:
   prod-solace:
     solace:
@@ -493,11 +547,11 @@ const extraKeysEnv = `connections:
       client-username: u
       client-password-env: SOL_PASSWORD
       client-name: ${HOSTNAME}
-leader-election:
+leaderElection:
   mode: active_standby
   queue: mgmt-q
   conn-ref: prod-solace
-mq-defaults:
+mqDefaults:
   application-name: fleet
 `
 
@@ -526,7 +580,7 @@ var extraKeysResolver = Resolver{Env: func(string) (string, bool) { return "v", 
 
 // TestConfigCarriesExtraKeysEndToEnd pins the whole path through gen.Config:
 // an inline side's other keys land under its own binder beside the tool's
-// keys, after the mq-defaults entry; a connection's other key reaches both
+// keys, after the mqDefaults entry; a connection's other key reaches both
 // the binder a conn-ref side builds from it and the management session; and a
 // ${...} inside one reaches application.yml as typed.
 func TestConfigCarriesExtraKeysEndToEnd(t *testing.T) {
@@ -591,7 +645,7 @@ func TestConfigWorkflowCap(t *testing.T) {
 	if out != "" {
 		t.Errorf("expected no output over the cap, got:\n%s", out)
 	}
-	want := "21 workflows found, but connector 3.1.0 runs at most 20 (workflow ids 0..19). Split them across separate folders, each with its own env.yaml and its own deployment.name/docker.name/podman.name, and deploy each as its own connector"
+	want := "21 workflows found, but connector 3.1.0 runs at most 20 (workflow ids 0..19). Split them across separate folders, each with its own env.yaml and its own kubernetes.name/docker.name/podman.name, and deploy each as its own connector"
 	if !issuesContain(errs, want) {
 		t.Fatalf("errs = %v, want one containing %q", errs, want)
 	}
@@ -612,7 +666,7 @@ func TestConfigWorkflowCap(t *testing.T) {
 // TestGenerateKubernetesWorkflowCap covers the same cap through the
 // kubernetes target: over the limit is fatal and produces no manifest.
 func TestGenerateKubernetesWorkflowCap(t *testing.T) {
-	envData := "image:\n  name: img\n  tag: 3.2.0\nkubernetes:\n  deployment:\n    name: solmq\n    namespace: ns\n  service:\n    enabled: true\n    port: 8090\n"
+	envData := "image:\n  name: img\n  tag: 3.2.0\nkubernetes:\n  name: solmq\n  namespace: ns\n  service:\n    ports:\n    - port: 8090\n"
 	req := Request{
 		Env:       &File{Name: "env.yaml", Data: []byte(envData)},
 		Workflows: synthWorkflowFiles(101),
@@ -631,8 +685,8 @@ func TestGenerateKubernetesWorkflowCap(t *testing.T) {
 // the manifest writes for its permission probes; the default render, which
 // `generate kubernetes` prints, keeps the Namespace first.
 func TestGenerateKubernetesOmitNamespaceAndWritten(t *testing.T) {
-	kube := &File{Name: "env.yaml", Data: []byte("image:\n  name: img\n  tag: v1\nkubernetes:\n  command: kubectl\n" +
-		"  deployment:\n    name: solmq\n    namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n")}
+	kube := &File{Name: "env.yaml", Data: []byte("image:\n  name: img\n  tag: v1\nkubernetes:\n  cli: kubectl\n" +
+		"  name: solmq\n  namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n")}
 	req := Request{Env: kube, Workflows: synthWorkflowFiles(1)}
 	res := Resolver{Rand: fixedStatusRand}
 
@@ -646,7 +700,7 @@ func TestGenerateKubernetesOmitNamespaceAndWritten(t *testing.T) {
 		t.Fatalf("a deploy render carries no Namespace, errs %v, got:\n%s", errs, out)
 	}
 	if want := []nsgate.Object{{Kind: "Deployment", Name: "solmq"}, {Kind: "ConfigMap", Name: "solmq-config"}}; !slices.Equal(written, want) {
-		t.Errorf("written = %v, want %v (no Service: it is not enabled; no stores Secret: no store is carried)", written, want)
+		t.Errorf("written = %v, want %v (no Service: no service.ports; no stores Secret: no store is carried)", written, want)
 	}
 }
 
@@ -756,10 +810,11 @@ tls:
         pkcs12: ./certs/truststore.jks
       password: ts
 docker:
-  command: docker
+  cli: docker
   name: solmq-connector
   restart: unless-stopped
-  ports:
+  network:
+    ports:
     - 8090
 `
 	req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthWorkflowFiles(1)}
@@ -776,7 +831,7 @@ docker:
 
 	// The compose project comes from the spec, so it is the document's first
 	// line -- and it is the defaulted value here, since the docker: section
-	// above sets no project-name.
+	// above sets no projectName.
 	wantName := "name: \"" + spec.DefaultComposeProject + "\"\n"
 	if !strings.HasPrefix(plan.Compose, wantName) {
 		t.Errorf("compose must open with %q:\n%s", wantName, plan.Compose)
@@ -822,20 +877,22 @@ docker:
 
 // TestPlansCarryTheExpandedHostPathsTheyMount pins what deploy's mount checks
 // read: each plan lists the host paths its artifact bind-mounts, named by their
-// env.yaml key, after ${VAR} expansion and resolution against env.yaml -- the
-// path the container will read, not the spelling in the file. Docker mounts
-// the stores and libs.dir; podman, whose stores come from its secret store,
-// mounts libs.dir alone; neither lists anything it does not mount.
+// env.yaml key, after the leading ~ is expanded with the home directory
+// Resolver.Home returns and the rest resolved against env.yaml -- the path the
+// container will read, not the spelling in the file. Docker mounts the stores
+// and libs.dir; podman, whose stores come from its secret store, mounts
+// libs.dir alone; neither lists anything it does not mount. With no way to find
+// the home directory, a ~ path fails the render, naming its key.
 func TestPlansCarryTheExpandedHostPathsTheyMount(t *testing.T) {
 	const tlsBlock = `tls:
   stores:
     ts:
       existing:
-        pkcs12: ${CERTS}/truststore.jks
+        pkcs12: ~/certs/truststore.jks
       password: ts
     ks:
       existing:
-        pkcs12: ${CERTS}/keystore.jks
+        pkcs12: certs/keystore.jks
       password: ks
 `
 	const image = `image:
@@ -843,58 +900,62 @@ func TestPlansCarryTheExpandedHostPathsTheyMount(t *testing.T) {
   tag: "9.9"
 `
 	res := Resolver{
-		Env: func(k string) (string, bool) {
-			switch k {
-			case "CERTS":
-				return "certs", true
-			case "LIBS":
-				return "jars", true
+		Env:  func(string) (string, bool) { return "v", true },
+		Home: func() (string, error) { return "/home/op", nil },
+		Abs: func(p string) string {
+			if strings.HasPrefix(p, "/") {
+				return p
 			}
-			return "v", true
+			return "/env/" + p
 		},
-		Abs: func(p string) string { return "/env/" + p },
 	}
 	req := func(env string) Request {
 		return Request{Env: &File{Name: "env.yaml", Data: []byte(env)}, Workflows: synthTLSWorkflowFiles(1, "ts", "ks")}
 	}
 
 	dp, errs, _ := GenerateDocker(req(image+tlsBlock+`docker:
-  command: docker
+  cli: docker
   name: solmq-connector
   libs:
-    dir: ${LIBS}
+    dir: ~/jars
 `), res)
 	if len(errs) > 0 {
 		t.Fatalf("docker: unexpected errors: %v", errs)
 	}
 	want := []HostMount{
-		{Field: "tls.stores.ts.existing.pkcs12", Path: "/env/certs/truststore.jks"},
+		{Field: "tls.stores.ts.existing.pkcs12", Path: "/home/op/certs/truststore.jks"},
 		{Field: "tls.stores.ks.existing.pkcs12", Path: "/env/certs/keystore.jks", Private: true},
-		{Field: MountLibs, Path: "/env/jars"},
+		{Field: MountLibs, Path: "/home/op/jars"},
 	}
 	if !slices.Equal(dp.Mounts, want) {
 		t.Errorf("docker mounts = %+v, want %+v", dp.Mounts, want)
 	}
 
-	pp, errs, _ := GeneratePodman(req(image+tlsBlock+`podman:
-  command: podman
+	podman := image + tlsBlock + `podman:
   name: solmq-connector
   libs:
-    dir: ${LIBS}
-`), res)
+    dir: ~/jars
+`
+	pp, errs, _ := GeneratePodman(req(podman), res)
 	if len(errs) > 0 {
 		t.Fatalf("podman: unexpected errors: %v", errs)
 	}
-	if want := []HostMount{{Field: MountLibs, Path: "/env/jars"}}; !slices.Equal(pp.Mounts, want) {
+	if want := []HostMount{{Field: MountLibs, Path: "/home/op/jars"}}; !slices.Equal(pp.Mounts, want) {
 		t.Errorf("podman mounts = %+v, want %+v", pp.Mounts, want)
 	}
 
 	dn, errs, _ := GenerateDocker(Request{Env: &File{Name: "env.yaml", Data: []byte(image + `docker:
-  command: docker
+  cli: docker
   name: solmq-connector
 `)}, Workflows: synthWorkflowFiles(1)}, res)
 	if len(errs) > 0 || dn.Mounts != nil {
 		t.Errorf("docker with no stores and no libs should mount nothing: %+v %v", dn.Mounts, errs)
+	}
+
+	noHome := res
+	noHome.Home = nil
+	if pp, errs, _ := GeneratePodman(req(podman), noHome); pp.Mounts != nil || !issuesContain(errs, "podman.libs.dir starts with '~'") {
+		t.Errorf("a ~ path with no home lookup must fail the render naming its key, got %v", errs)
 	}
 }
 
@@ -904,10 +965,10 @@ image:
   name: solace/connector
   tag: "9.9"
 podman:
-  command: podman
   name: solmq-connector
   restart: always
-  ports:
+  network:
+    ports:
     - 8090
 `
 	req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthWorkflowFiles(1)}
@@ -1068,25 +1129,20 @@ func TestTransformHeadersDeprecationIsLintOnly(t *testing.T) {
 	}
 }
 
-// TestRetiredCreateNamesDeployButDoNotValidate is the end-to-end pin for the
-// upgrade contract of the name keys the tool no longer honours. An env.yaml
-// written before names were derived must keep generating -- every object
-// under its derived name, the old keys ignored without a word -- while
-// validate reports each old key and asks for it to be removed.
-func TestRetiredCreateNamesDeployButDoNotValidate(t *testing.T) {
+// TestRetiredKeysAreRefusedAtLoad is the end-to-end pin for the upgrade
+// contract of the keys the tool no longer reads: the strict decode refuses
+// each one at load, so generate renders nothing and validate reports them all
+// at once -- each by its key and line, with the remedy naming docs/migration.md
+// -- rather than an old file deploying with the key ignored in silence. Here
+// the retired name keys of the Secrets and the libs claim the tool names after
+// kubernetes.name.
+func TestRetiredKeysAreRefusedAtLoad(t *testing.T) {
 	envData := `image:
   name: img
   tag: v1
-tls:
-  stores:
-    ts:
-      existing:
-        pkcs12: ./certs/truststore.jks
-      password: ts
 kubernetes:
-  deployment:
-    name: solmq
-    namespace: ns
+  name: solmq
+  namespace: ns
   secrets:
     credentials:
       create:
@@ -1102,64 +1158,88 @@ kubernetes:
           server: nfs1
           path: /libs
 `
-	req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthTLSWorkflowFiles(1, "ts", "")}
-	res := Resolver{Rand: fixedStatusRand, ReadFile: func(string) ([]byte, error) { return pfxShellOf(t, []byte("JKS")), nil }}
+	req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthWorkflowFiles(1)}
+	res := Resolver{Rand: fixedStatusRand}
+	refused := []string{
+		"line 9: the key create is not one this tool reads here",
+		"line 11: the key stores is not one this tool reads here",
+		"line 17: the key name is not one this tool reads here",
+		"docs/migration.md",
+	}
 
 	out, errs, _ := GenerateKubernetes(req, res, KubeOpts{})
-	if len(errs) > 0 {
-		t.Fatalf("generate must ignore the retired names quietly, got %v", errs)
+	if out != "" {
+		t.Errorf("a retired key must stop the render, got:\n%s", out)
 	}
-	for _, want := range []string{
-		"  name: solmq-credentials\n", "  name: solmq-stores\n", "  name: solmq-libs\n",
-		"claimName: solmq-libs\n", "  name: ns-solmq-libs-pv\n",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("manifest missing the derived name %q:\n%s", want, out)
-		}
-	}
-	for _, retired := range []string{"shared-creds", "shared-tls", "shared-libs"} {
-		if strings.Contains(out, retired) {
-			t.Errorf("the retired name %q reached the manifest:\n%s", retired, out)
-		}
-	}
-
 	verrs, _ := Validate(req, res)
-	for _, field := range []string{
-		"kubernetes.secrets.credentials.create.name is no longer accepted",
-		"kubernetes.secrets.stores is no longer read",
-		"libs.pvc.create.name is no longer accepted",
-	} {
-		found := false
-		for _, e := range verrs {
-			if strings.Contains(e.Msg, field) {
-				found = true
-			}
+	for _, want := range refused {
+		if !issuesContain(errs, want) {
+			t.Errorf("generate must refuse with %q, got %v", want, errs)
 		}
-		if !found {
-			t.Errorf("validate must report %q, got %v", field, verrs)
+		if !issuesContain(verrs, want) {
+			t.Errorf("validate must report %q, got %v", want, verrs)
 		}
 	}
 }
 
+// TestParseRefusesAnUnknownKey pins the strict decode on the path every
+// generator takes: a top-level key renamed in this release and a key a
+// platform section does not read each fail the load, naming the key, so a
+// misspelled or moved key is never dropped without a word.
+func TestParseRefusesAnUnknownKey(t *testing.T) {
+	const tail = " is not one this tool reads here"
+	for _, c := range []struct {
+		name, env, key string
+		gen            func(Request) (string, []Issue)
+	}{
+		{"a renamed top-level key", "leader-election:\n  mode: standalone\n", "leader-election", func(r Request) (string, []Issue) {
+			out, errs, _ := Config(r, Resolver{Rand: fixedStatusRand})
+			return out, errs
+		}},
+		{"a retired docker key", "image:\n  name: img\n  tag: v1\ndocker:\n  command: docker\n  name: c\n", "command", func(r Request) (string, []Issue) {
+			plan, errs, _ := GenerateDocker(r, Resolver{Rand: fixedStatusRand})
+			return plan.Compose, errs
+		}},
+		{"a key moved under network", "image:\n  name: img\n  tag: v1\npodman:\n  name: c\n  ports:\n  - 8090\n", "ports", func(r Request) (string, []Issue) {
+			plan, errs, _ := GeneratePodman(r, Resolver{Rand: fixedStatusRand})
+			return plan.Unit.Content, errs
+		}},
+		{"a retired podman key", "image:\n  name: img\n  tag: v1\npodman:\n  name: c\n  base-dir: /srv/podman\n", "base-dir", func(r Request) (string, []Issue) {
+			plan, errs, _ := GeneratePodman(r, Resolver{Rand: fixedStatusRand})
+			return plan.Unit.Content, errs
+		}},
+		{"a key moved out of deployment", "image:\n  name: img\n  tag: v1\nkubernetes:\n  deployment:\n    name: c\n    namespace: ns\n", "deployment", func(r Request) (string, []Issue) {
+			out, errs, _ := GenerateKubernetes(r, Resolver{Rand: fixedStatusRand}, KubeOpts{})
+			return out, errs
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out, errs := c.gen(Request{Env: &File{Name: "env.yaml", Data: []byte(c.env)}, Workflows: synthWorkflowFiles(1)})
+			if out != "" {
+				t.Errorf("an unknown key must stop the render, got:\n%s", out)
+			}
+			if !issuesContain(errs, "the key "+c.key+tail) {
+				t.Errorf("want the key %s refused by name, got %v", c.key, errs)
+			}
+		})
+	}
+}
+
 // TestGenerateJavaOptionsReachEveryPlatform is the end-to-end pin for the
-// top-level java-options: block. Written once, as a >- folded block with
-// ${VAR} references in it, it reaches the kubernetes manifest, the compose file
-// and the quadlet unit as the same single line; and an unsafe value stops every
+// top-level javaOptions: block. Written once, as a >- folded block, it reaches
+// the kubernetes manifest, the compose file and the quadlet unit as the same
+// single line; and an unsafe value -- a quote, or a ${VAR}, which the tool
+// passes on as written and each platform would read as its own -- stops every
 // platform's generation before anything renders.
 func TestGenerateJavaOptionsReachEveryPlatform(t *testing.T) {
 	const (
 		base   = "image:\n  name: img\n  tag: v1\n"
-		block  = "java-options:\n  tool: >-\n    -Xms512m\n    -Xmx${HEAP:768m}\n  jdk: -Dregion=${REGION}\n"
-		kube   = "kubernetes:\n  command: kubectl\n  deployment:\n    name: solmq\n    namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n"
-		docker = "docker:\n  command: docker\n  name: solmq\n"
-		podman = "podman:\n  command: podman\n  name: solmq\n"
+		block  = "javaOptions:\n  tool: >-\n    -Xms512m\n    -Xmx768m\n  jdk: -Dregion=apac\n"
+		kube   = "kubernetes:\n  cli: kubectl\n  name: solmq\n  namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n"
+		docker = "docker:\n  cli: docker\n  name: solmq\n"
+		podman = "podman:\n  name: solmq\n"
 	)
-	res := Resolver{Rand: fixedStatusRand, Env: func(name string) (string, bool) {
-		if name == "REGION" {
-			return "apac", true
-		}
-		return "", false
-	}}
+	res := Resolver{Rand: fixedStatusRand, Env: func(string) (string, bool) { return "apac", true }}
 	req := func(env string) Request {
 		return Request{Env: &File{Name: "env.yaml", Data: []byte(env)}, Workflows: synthWorkflowFiles(1)}
 	}
@@ -1182,7 +1262,7 @@ func TestGenerateJavaOptionsReachEveryPlatform(t *testing.T) {
 		t.Fatalf("kubernetes: unexpected errors: %v", errs)
 	}
 	if v := valueOf(k8s, "- name: JAVA_TOOL_OPTIONS\n              value: "); !strings.HasSuffix(v, `-Xms512m -Xmx768m"`) {
-		t.Errorf("kubernetes JAVA_TOOL_OPTIONS = %s, want it to end with the folded, expanded options:\n%s", v, k8s)
+		t.Errorf("kubernetes JAVA_TOOL_OPTIONS = %s, want it to end with the folded options:\n%s", v, k8s)
 	}
 	if v := valueOf(k8s, "- name: JDK_JAVA_OPTIONS\n              value: "); v != `"-Dregion=apac"` {
 		t.Errorf("kubernetes JDK_JAVA_OPTIONS = %s, want \"-Dregion=apac\"", v)
@@ -1193,7 +1273,7 @@ func TestGenerateJavaOptionsReachEveryPlatform(t *testing.T) {
 		t.Fatalf("docker: unexpected errors: %v", errs)
 	}
 	if v := valueOf(compose.Compose, "JAVA_TOOL_OPTIONS: "); !strings.HasSuffix(v, `-Xms512m -Xmx768m"`) {
-		t.Errorf("compose JAVA_TOOL_OPTIONS = %s, want it to end with the folded, expanded options:\n%s", v, compose.Compose)
+		t.Errorf("compose JAVA_TOOL_OPTIONS = %s, want it to end with the folded options:\n%s", v, compose.Compose)
 	}
 	if v := valueOf(compose.Compose, "JDK_JAVA_OPTIONS: "); v != `"-Dregion=apac"` {
 		t.Errorf("compose JDK_JAVA_OPTIONS = %s, want \"-Dregion=apac\"", v)
@@ -1204,37 +1284,44 @@ func TestGenerateJavaOptionsReachEveryPlatform(t *testing.T) {
 		t.Fatalf("podman: unexpected errors: %v", errs)
 	}
 	if v := valueOf(quadlet.Unit.Content, "JAVA_TOOL_OPTIONS="); !strings.HasSuffix(v, `-Xms512m -Xmx768m"`) {
-		t.Errorf("quadlet JAVA_TOOL_OPTIONS = %s, want the quoted, folded, expanded options:\n%s", v, quadlet.Unit.Content)
+		t.Errorf("quadlet JAVA_TOOL_OPTIONS = %s, want the quoted, folded options:\n%s", v, quadlet.Unit.Content)
 	}
 	if v := valueOf(quadlet.Unit.Content, `Environment="JDK_JAVA_OPTIONS=`); v != `-Dregion=apac"` {
 		t.Errorf("quadlet JDK_JAVA_OPTIONS = %s, want -Dregion=apac\"", v)
 	}
 
-	// The gate runs before any renderer, on every platform.
-	const bad = "java-options:\n  tool: '-Dx=\"y\"'\n"
-	gated := func(platform string, errs []Issue) {
-		t.Helper()
-		for _, e := range errs {
-			if strings.Contains(e.Msg, "java-options.tool (JAVA_TOOL_OPTIONS)") {
-				return
+	// The gate runs before any renderer, on every platform. why is what the
+	// error opens with after the key; more is a phrase it carries further on.
+	for bad, want := range map[string]struct{ why, more string }{
+		"javaOptions:\n  tool: '-Dx=\"y\"'\n":      {why: "contains '\"'"},
+		"javaOptions:\n  tool: -Xmx${HEAP:768m}\n": {why: "contains '$'", more: "passes a ${VAR} on as written"},
+	} {
+		why := want.why
+		gated := func(platform string, errs []Issue) {
+			t.Helper()
+			if !issuesContain(errs, "javaOptions.tool (JAVA_TOOL_OPTIONS) "+why) {
+				t.Errorf("%s: an unsafe javaOptions.tool must be an error naming %q, got %v", platform, why, errs)
+			}
+			if want.more != "" && !issuesContain(errs, want.more) {
+				t.Errorf("%s: the javaOptions.tool error must say %q, got %v", platform, want.more, errs)
 			}
 		}
-		t.Errorf("%s: an unsafe java-options.tool must be an error, got %v", platform, errs)
+		if out, errs, _ := GenerateKubernetes(req(base+bad+kube), res, KubeOpts{}); out != "" || len(errs) == 0 {
+			t.Errorf("kubernetes rendered despite an unsafe javaOptions.tool (%s)", why)
+		} else {
+			gated("kubernetes", errs)
+		}
+		_, errs, _ = GenerateDocker(req(base+bad+docker), res)
+		gated("docker", errs)
+		_, errs, _ = GeneratePodman(req(base+bad+podman), res)
+		gated("podman", errs)
 	}
-	if out, errs, _ := GenerateKubernetes(req(base+bad+kube), res, KubeOpts{}); out != "" || len(errs) == 0 {
-		t.Errorf("kubernetes rendered despite an unsafe java-options.tool")
-	} else {
-		gated("kubernetes", errs)
-	}
-	_, errs, _ = GenerateDocker(req(base+bad+docker), res)
-	gated("docker", errs)
-	_, errs, _ = GeneratePodman(req(base+bad+podman), res)
-	gated("podman", errs)
 }
 
 // TestGeneratePodmanRejectsModeKey pins the removed podman.mode key. Both former
 // values error: generate emits the quadlet unit either way, so a section asking
-// for the old run script is told rather than silently given something else.
+// for the old run script is told rather than silently given something else. It
+// is an unknown key now, refused at load like any other.
 func TestGeneratePodmanRejectsModeKey(t *testing.T) {
 	for _, mode := range []string{"run", "quadlet"} {
 		t.Run(mode, func(t *testing.T) {
@@ -1242,14 +1329,13 @@ func TestGeneratePodmanRejectsModeKey(t *testing.T) {
   name: solace/connector
   tag: "9.9"
 podman:
-  command: podman
   mode: ` + mode + `
   name: solmq-connector
 `
 			req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthWorkflowFiles(1)}
 			res := Resolver{Env: func(string) (string, bool) { return "v", true }}
 			_, errs, _ := GeneratePodman(req, res)
-			if !issuesContain(errs, "podman.mode is no longer configured") {
+			if !issuesContain(errs, "the key mode is not one this tool reads here") {
 				t.Errorf("mode %q should be rejected, got %v", mode, errs)
 			}
 		})
@@ -1265,7 +1351,6 @@ func TestGeneratePodmanNoModeKeyIsClean(t *testing.T) {
   name: solace/connector
   tag: "9.9"
 podman:
-  command: podman
   name: solmq-connector
 `
 	req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthWorkflowFiles(1)}
@@ -1443,7 +1528,7 @@ func TestResolveStatusPasswordNoMaterialIsRandomAndOverrideWins(t *testing.T) {
 // Through the real docker render: the same spec renders the same compose file, with
 // no random draw, and a changed credential changes it.
 func TestStatusPasswordIsStableAcrossRenders(t *testing.T) {
-	env := &File{Name: "env.yaml", Data: []byte("image:\n  name: img\n  tag: v1\ndocker:\n  command: docker\n  name: solmq\n  ports:\n    - 8090\n")}
+	env := &File{Name: "env.yaml", Data: []byte("image:\n  name: img\n  tag: v1\ndocker:\n  cli: docker\n  name: solmq\n  network:\n    ports:\n    - 8090\n")}
 	render := func(wfs []File) string {
 		plan, errs, _ := GenerateDocker(Request{Env: env, Workflows: wfs}, Resolver{Rand: func([]byte) error { t.Error("Rand drawn"); return errors.New("no") }})
 		if len(errs) > 0 {
@@ -1476,8 +1561,8 @@ func TestStatusPasswordStaysRandomOffDockerAndPodman(t *testing.T) {
 		t.Errorf("generate config drew Rand %d times, want 1", drawn)
 	}
 	drawn = 0
-	kube := &File{Name: "env.yaml", Data: []byte("image:\n  name: img\n  tag: v1\nkubernetes:\n  command: kubectl\n" +
-		"  deployment:\n    name: solmq\n    namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n")}
+	kube := &File{Name: "env.yaml", Data: []byte("image:\n  name: img\n  tag: v1\nkubernetes:\n  cli: kubectl\n" +
+		"  name: solmq\n  namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n")}
 	if _, errs, _ := GenerateKubernetes(Request{Env: kube, Workflows: synthWorkflowFiles(1)}, res, KubeOpts{}); len(errs) > 0 {
 		t.Fatalf("kubernetes errs = %v", errs)
 	}
@@ -1509,12 +1594,12 @@ func TestConfigStatusPasswordRandErrorNoOutput(t *testing.T) {
 // memory value carrying newlines is a legal YAML double-quoted scalar, and
 // before the quantity check it reached the Deployment as keys of its own.
 func TestGenerateKubernetesRefusesAnInjectedQuantity(t *testing.T) {
-	envData := "image:\n  name: img\n  tag: v1\nkubernetes:\n  command: kubectl\n  deployment:\n    name: solmq\n    namespace: ns\n" +
-		"    resources:\n      memory: \"1Gi\\n          injected: true\"\n" +
+	envData := "image:\n  name: img\n  tag: v1\nkubernetes:\n  cli: kubectl\n  name: solmq\n  namespace: ns\n" +
+		"  resources:\n    memory: \"1Gi\\n          injected: true\"\n" +
 		"  secrets:\n    credentials:\n      existing: their-creds\n"
 	req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthWorkflowFiles(1)}
 	out, errs, _ := GenerateKubernetes(req, Resolver{Rand: fixedStatusRand}, KubeOpts{})
-	if !hasIssue(errs, "kubernetes.deployment.resources.memory") || !hasIssue(errs, "is not a Kubernetes quantity") {
+	if !hasIssue(errs, "kubernetes.resources.memory: must be a number with an optional fraction") {
 		t.Fatalf("an injected memory value must be refused, got %v", errs)
 	}
 	if strings.Contains(out, "injected: true") {
@@ -1527,7 +1612,7 @@ func TestGenerateKubernetesRefusesAnInjectedQuantity(t *testing.T) {
 // the reserved account and the port GenerateKubernetes itself resolved (the
 // same fallback chain deploy.ManagementPort implements).
 func TestGenerateKubernetesCarriesStatusScript(t *testing.T) {
-	envData := "image:\n  name: img\n  tag: v1\nkubernetes:\n  command: kubectl\n  deployment:\n    name: solmq\n    namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n"
+	envData := "image:\n  name: img\n  tag: v1\nkubernetes:\n  cli: kubectl\n  name: solmq\n  namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n"
 	req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthWorkflowFiles(1)}
 	out, errs, _ := GenerateKubernetes(req, Resolver{Rand: fixedStatusRand}, KubeOpts{})
 	if len(errs) > 0 {
@@ -1539,7 +1624,7 @@ func TestGenerateKubernetesCarriesStatusScript(t *testing.T) {
 	if !strings.Contains(out, "USER_NAME="+spec.StatusUserName) {
 		t.Errorf("rendered status script missing USER_NAME=%s:\n%s", spec.StatusUserName, out)
 	}
-	if !strings.Contains(out, "PORT=8090") { // no management.port/service.port set: falls back to 8090
+	if !strings.Contains(out, "PORT=8090") { // no management.port set: falls back to 8090
 		t.Errorf("rendered status script missing the fallback management port:\n%s", out)
 	}
 }
@@ -1548,7 +1633,7 @@ func TestGenerateKubernetesCarriesStatusScript(t *testing.T) {
 // top-level config (<name>-status) inlines the rendered script and the
 // service mounts it at statusscript.ContainerPath.
 func TestGenerateDockerCarriesStatusScript(t *testing.T) {
-	envData := "image:\n  name: img\n  tag: v1\ndocker:\n  command: docker\n  name: solmq-connector\n"
+	envData := "image:\n  name: img\n  tag: v1\ndocker:\n  cli: docker\n  name: solmq-connector\n"
 	req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthWorkflowFiles(1)}
 	plan, errs, _ := GenerateDocker(req, Resolver{Rand: fixedStatusRand})
 	if len(errs) > 0 {
@@ -1571,7 +1656,7 @@ func TestGenerateDockerCarriesStatusScript(t *testing.T) {
 // the unit mounts each from podman's secret store at its fixed path rather
 // than from a host file.
 func TestGeneratePodmanCarriesStatusScript(t *testing.T) {
-	envData := "image:\n  name: img\n  tag: v1\npodman:\n  command: podman\n  name: solmq-connector\n"
+	envData := "image:\n  name: img\n  tag: v1\npodman:\n  name: solmq-connector\n"
 	req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthWorkflowFiles(1)}
 	res := Resolver{Env: func(string) (string, bool) { return "v", true }, Rand: fixedStatusRand}
 
@@ -1607,7 +1692,7 @@ func TestGeneratePodmanCarriesStatusScript(t *testing.T) {
 // logback-spring.xml as <name>-logback-spring.xml and the unit mounts it from
 // the secret store where the image reads it; without it there is neither.
 func TestGeneratePodmanCarriesLogbackOnlyWithSyslog(t *testing.T) {
-	const env = "image:\n  name: img\n  tag: v1\npodman:\n  command: podman\n  name: c\n"
+	const env = "image:\n  name: img\n  tag: v1\npodman:\n  name: c\n"
 	res := Resolver{Env: func(string) (string, bool) { return "v", true }, Rand: fixedStatusRand}
 	for _, c := range []struct {
 		name   string
@@ -1666,7 +1751,6 @@ tls:
         pkcs12: ./certs/key.p12
       password: ks
 podman:
-  command: podman
   name: c
 `
 	req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthTLSWorkflowFiles(1, "ts", "ks")}
@@ -1724,7 +1808,7 @@ func TestStoresSharingAFileNameMountApart(t *testing.T) {
 			}
 			res := Resolver{Rand: fixedStatusRand, Env: func(string) (string, bool) { return "v", true }, ReadFile: func(p string) ([]byte, error) { return pfxShellOf(t, []byte("STORE "+p)), nil }}
 
-			dp, errs, _ := GenerateDocker(req("docker:\n  command: docker\n  name: c\n"), res)
+			dp, errs, _ := GenerateDocker(req("docker:\n  cli: docker\n  name: c\n"), res)
 			if len(errs) > 0 {
 				t.Fatalf("docker: unexpected errors: %v", errs)
 			}
@@ -1734,7 +1818,7 @@ func TestStoresSharingAFileNameMountApart(t *testing.T) {
 				}
 			}
 
-			pp, errs, _ := GeneratePodman(req("podman:\n  command: podman\n  name: c\n"), res)
+			pp, errs, _ := GeneratePodman(req("podman:\n  name: c\n"), res)
 			if len(errs) > 0 {
 				t.Fatalf("podman: unexpected errors: %v", errs)
 			}
@@ -1747,8 +1831,7 @@ func TestStoresSharingAFileNameMountApart(t *testing.T) {
 				}
 			}
 
-			k8s, errs, _ := GenerateKubernetes(req("kubernetes:\n  command: kubectl\n  deployment:\n    name: c\n    namespace: ns\n"+
-				"  secrets:\n    credentials:\n      create: true\n"), res, KubeOpts{})
+			k8s, errs, _ := GenerateKubernetes(req("kubernetes:\n  cli: kubectl\n  name: c\n  namespace: ns\n"), res, KubeOpts{})
 			if len(errs) > 0 {
 				t.Fatalf("kubernetes: unexpected errors: %v", errs)
 			}
@@ -1763,33 +1846,6 @@ func TestStoresSharingAFileNameMountApart(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// TestGeneratePodmanIgnoresBaseDir pins that podman.base-dir decides nothing
-// any more: with it set -- even to a value the old host-path gate refused,
-// holding an unset variable -- generate renders the same unit and plan as
-// without it, with no error and no warning (validate alone notes it).
-func TestGeneratePodmanIgnoresBaseDir(t *testing.T) {
-	const env = "image:\n  name: img\n  tag: v1\npodman:\n  command: podman\n  name: c\n"
-	res := Resolver{Env: func(n string) (string, bool) { return "v", n != "UNSET" }, Rand: fixedStatusRand}
-	gen := func(envData string) (PodmanPlan, []Issue, []Issue) {
-		req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthWorkflowFiles(1)}
-		return GeneratePodman(req, res)
-	}
-	plain, errs, warns := gen(env)
-	if len(errs) > 0 {
-		t.Fatalf("unexpected errors: %v", errs)
-	}
-	with, errs2, warns2 := gen(env + "  base-dir: \"/old dir/${UNSET}\"\n")
-	if len(errs2) > 0 {
-		t.Fatalf("base-dir must not be an error, got %v", errs2)
-	}
-	if with.Unit != plain.Unit || !slices.Equal(with.Files, plain.Files) {
-		t.Errorf("base-dir changed the plan:\n%s\nvs\n%s", with.Unit.Content, plain.Unit.Content)
-	}
-	if !slices.Equal(warns2, warns) {
-		t.Errorf("base-dir must add no warning outside validate: %v", warns2)
 	}
 }
 
@@ -1867,12 +1923,8 @@ tls:
         pkcs12: ./certs/truststore.jks
       password: ts
 kubernetes:
-  deployment:
-    name: c
-    namespace: ns
-  secrets:
-    credentials:
-      create: true
+  name: c
+  namespace: ns
 `
 	req := Request{
 		Env:       &File{Name: "env.yaml", Data: []byte(envData)},
@@ -1964,27 +2016,19 @@ target:
 }
 
 // TestGenerateExtraHostsAndResourcesReachEachPlatform is the end-to-end pin for
-// the top-level extra-hosts: list and the docker and podman resources: blocks,
-// with ${VAR} references expanded on the way. Written once, extra-hosts reaches
-// the compose file, the quadlet unit and the kubernetes manifest; host-gateway
-// is left out of the kubernetes manifest with a warning.
+// the top-level extraHosts: list and the docker and podman resources: blocks.
+// Written once, extraHosts reaches the compose file, the quadlet unit and the
+// kubernetes manifest; host-gateway has no form on kubernetes, so generate
+// leaves it out of the manifest without a word while validate refuses it.
 func TestGenerateExtraHostsAndResourcesReachEachPlatform(t *testing.T) {
 	const (
-		base   = "image:\n  name: img\n  tag: v1\nextra-hosts:\n  - ip: ${MQ_IP}\n    hostnames: [mq1.internal, mq1]\n"
-		gate   = "  - ip: host-gateway\n    hostnames: [host.docker.internal]\n"
-		kube   = "kubernetes:\n  command: kubectl\n  deployment:\n    name: solmq\n    namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n"
-		docker = "docker:\n  command: docker\n  name: solmq\n  resources:\n    cpu: \"1.5\"\n    cpuset: \"0-1\"\n    memory: ${MEM}\n"
-		podman = "podman:\n  command: podman\n  name: solmq\n  resources:\n    cpu: \"1.5\"\n    cpuset: \"0-1\"\n    memory: ${MEM}\n"
+		base   = "image:\n  name: img\n  tag: v1\nextraHosts:\n- ip: 10.0.0.5\n  hostnames:\n  - mq1.internal\n  - mq1\n"
+		gate   = "- ip: host-gateway\n  hostnames:\n  - host.docker.internal\n"
+		kube   = "kubernetes:\n  cli: kubectl\n  name: solmq\n  namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n"
+		docker = "docker:\n  cli: docker\n  name: solmq\n  resources:\n    cpu: \"1.5\"\n    cpuset: \"0-1\"\n    memory: 1g\n"
+		podman = "podman:\n  name: solmq\n  resources:\n    cpu: \"1.5\"\n    cpuset: \"0-1\"\n    memory: 1g\n"
 	)
-	res := Resolver{Rand: fixedStatusRand, Env: func(name string) (string, bool) {
-		switch name {
-		case "MQ_IP":
-			return "10.0.0.5", true
-		case "MEM":
-			return "1g", true
-		}
-		return "", false
-	}}
+	res := Resolver{Rand: fixedStatusRand, Env: func(string) (string, bool) { return "v", true }}
 	req := func(env string) Request {
 		return Request{Env: &File{Name: "env.yaml", Data: []byte(env)}, Workflows: synthWorkflowFiles(1)}
 	}
@@ -2017,16 +2061,17 @@ func TestGenerateExtraHostsAndResourcesReachEachPlatform(t *testing.T) {
 		}
 	}
 
-	// host-gateway is docker and podman only: kubernetes warns and leaves it out.
+	// host-gateway is docker and podman only: generate leaves it out of the
+	// manifest without a word, and validate refuses it at the entry's ip.
 	manifest, errs, warns := GenerateKubernetes(req(base+gate+kube), res, KubeOpts{})
 	if len(errs) != 0 || strings.Contains(manifest, "host.docker.internal") || !strings.Contains(manifest, "\"mq1.internal\"") {
 		t.Errorf("kubernetes must render without the host-gateway entry, got errs=%v manifest=%q", errs, manifest)
 	}
-	var warned bool
-	for _, w := range warns {
-		warned = warned || strings.Contains(w.Msg, "is left out of the kubernetes Deployment")
+	if issuesContain(warns, "host-gateway") || issuesContain(warns, "extraHosts") {
+		t.Errorf("generate leaves the host-gateway entry out without a word, got %v", warns)
 	}
-	if !warned {
-		t.Errorf("kubernetes must warn that host-gateway is left out, got %v", warns)
+	verrs, _ := Validate(req(base+gate+kube), res)
+	if !issuesContain(verrs, `extraHosts[1].ip "host-gateway": has no form on Kubernetes`) {
+		t.Errorf("validate must refuse host-gateway on kubernetes, got %v", verrs)
 	}
 }

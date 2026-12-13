@@ -1,18 +1,23 @@
 package spec
 
 import (
-	"fmt"
-	"strconv"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"github.com/hafio/go-deploy-utility/containerart/workload"
+	"github.com/hafio/go-deploy-utility/envblock"
 )
 
-// Deploy CLI defaults per target section.
+// The CLI each target section runs: docker.cli when unset, and podman, which
+// has no client key. kubernetes.cli's is DefaultKubeCommand.
 const (
 	DefaultDockerCommand = "docker"
 	DefaultPodmanCommand = "podman"
 )
+
+// DefaultPullPolicy is docker.imagePullPolicy and podman.imagePullPolicy when
+// unset: pull the image only when the host does not hold it. It is read by the
+// module's renderers (step 2 of the adoption round); today it is checked only.
+const DefaultPullPolicy = "missing"
 
 // Shared docker/podman container defaults.
 //
@@ -117,19 +122,6 @@ func BaseName(p string) string {
 	return p
 }
 
-// StoresMount was the docker/podman stores: block. The block is removed: the
-// stores connections select are always mounted (bind-mounted on docker, from
-// podman's secret store on podman), under the fixed in-container directory
-// DefaultStoresMountPath, so there was nothing left for it to decide -- its
-// one field could only ever hold that same fixed path.
-//
-// The type survives with no fields so an old env.yaml still decodes into a non-nil
-// pointer and validate can reject it by name. ParseEnv decodes without
-// KnownFields, so deleting the field outright would drop the section in silence --
-// and the behaviour change runs both ways, since omitting stores: used to mean "do
-// not bind-mount" and now means nothing at all.
-type StoresMount struct{}
-
 // LibsMount bind-mounts a host directory of IBM MQ jars into the container.
 //
 // Only the host side is configurable. The container side is fixed at
@@ -138,151 +130,154 @@ type StoresMount struct{}
 // puts the jars where the JVM never looks -- and kubernetes, which has no
 // mount-path key at all, always used the fixed path anyway.
 type LibsMount struct {
-	Dir       string `yaml:"dir"`        // host dir (relative to env.yaml or absolute)
-	MountPath string `yaml:"mount-path"` // removed; non-empty is a validation error
+	Dir string `yaml:"dir"` // host dir (relative to env.yaml or absolute)
 }
 
-// Port is one container port publication. A bare YAML scalar (e.g. 8090)
-// publishes to the same host port (Host == Container); a "host:container" string
-// (e.g. "8080:8090") maps distinct ports. Both renderers emit it as Host:Container.
-type Port struct {
-	Host      int
-	Container int
+// ContainerResources is the resources: block of docker and podman: the
+// module's memory and cpuset, and cpu, a CPU count such as 1.5, which the tool
+// declares beside them and hands to the module's check as its optional key.
+// Each set key is a limit in the compose file or a PodmanArgs= line in the
+// unit; an unset one is left out.
+type ContainerResources struct {
+	envblock.Resources `yaml:",inline"`
+	CPU                string `yaml:"cpu"`
 }
 
-// UnmarshalYAML accepts either a scalar int (host == container) or a
-// "host:container" string. A non-scalar node, a non-integer field, or more than
-// one colon errors at parse; the 1-65535 range check lives in validate so parse
-// stays about shape.
-func (p *Port) UnmarshalYAML(node *yaml.Node) error {
-	if node.Kind != yaml.ScalarNode {
-		return fmt.Errorf(`ports entry must be an integer or "host:container", got a %s`, node.Tag)
-	}
-	s := strings.TrimSpace(node.Value)
-	host, container, hasColon := strings.Cut(s, ":")
-	if !hasColon {
-		n, err := strconv.Atoi(s)
-		if err != nil {
-			return fmt.Errorf(`ports entry %q must be an integer or "host:container"`, s)
-		}
-		p.Host, p.Container = n, n
-		return nil
-	}
-	if strings.Contains(container, ":") {
-		return fmt.Errorf(`ports entry %q must be "host:container" (exactly one colon)`, s)
-	}
-	h, herr := strconv.Atoi(strings.TrimSpace(host))
-	c, cerr := strconv.Atoi(strings.TrimSpace(container))
-	if herr != nil || cerr != nil {
-		return fmt.Errorf(`ports entry %q must be "host:container" with integer ports`, s)
-	}
-	p.Host, p.Container = h, c
-	return nil
-}
-
-// String renders the mapping as host:container, the form docker compose and
-// podman both expect (a bare port yields "N:N").
-func (p Port) String() string {
-	return strconv.Itoa(p.Host) + ":" + strconv.Itoa(p.Container)
-}
-
-// Docker is the parsed docker section of env.yaml. Deploy uses `command compose`.
+// Docker is the parsed docker section of env.yaml: the module's keys (cli,
+// compose, context, projectName, name, restart, imagePullPolicy, runAs,
+// readOnlyRoot), its network and resources blocks, and the tool's own libs.
+// Deploy runs the command line CommandLine builds, with compose appended.
 //
-// There is no secrets: section: credentials are derived from the config's own
-// credential fields and delivered as compose secrets, so there is nothing left
-// to configure here. Secrets is kept unexported-in-spirit (parsed but rejected)
-// so an old env.yaml fails loudly instead of silently losing its credentials.
-// Image, Timezone and Stores are kept on the same terms: the first two moved to
-// their own top-level keys, and the store bind-mount is now derived from the
-// files of the tls.stores connections select.
-//
-// ProjectName has no Podman counterpart: it names a compose project, and podman
-// has no equivalent grouping to attach one to.
+// There is no secrets: or stores: block: credentials are derived from the
+// config's own credential fields and delivered as compose secrets, and the
+// selected tls stores are bind-mounted or carried as compose secrets, so there
+// is nothing left to configure for either.
 type Docker struct {
-	Command string `yaml:"command"` // default docker; e.g. "podman" or "docker --context foo"
-	Image   string `yaml:"image"`   // removed; non-empty is a validation error
-	Name    string `yaml:"name"`
-	// ProjectName becomes the compose file's top-level name:, which is what
-	// labels every container in the stack as belonging to one project.
-	ProjectName string       `yaml:"project-name"`
-	Restart     string       `yaml:"restart"`
-	Ports       []Port       `yaml:"ports"`
-	Timezone    string       `yaml:"timezone"` // removed; non-empty is a validation error
-	Secrets     *Secrets     `yaml:"secrets"`  // removed; non-nil is a validation error
-	Stores      *StoresMount `yaml:"stores"`   // removed; non-nil is a validation error
-	Libs        *LibsMount   `yaml:"libs"`
-	// RunAs is the uid[:gid] the container runs as (ParseRunAs), or "image" to
-	// keep the image's own user. Defaulted to DefaultRunAs.
-	RunAs string `yaml:"run-as"`
-	// Resources is the container's cpu quota, cpuset and memory limit; every
-	// key is omitted from the compose file when unset.
-	Resources Resources `yaml:"resources"`
+	envblock.Docker `yaml:",inline"`
+	Network         envblock.Network   `yaml:"network"`
+	Resources       ContainerResources `yaml:"resources"`
+	Libs            *LibsMount         `yaml:"libs"`
 }
 
-// Quadlet was the podman quadlet: block. The whole block is removed, both keys.
-//
-// scope selected user or system, and the only thing an explicit value could add
-// was the ability to disagree with the identity running the tool: `scope: system`
-// as a non-root operator targets a root-owned directory the process cannot
-// write, failing mid-deploy after the credentials were already in podman's secret
-// store. It now follows the effective uid, so the mismatch cannot be expressed.
-//
-// dir moved the unit file, but systemd only loads units from its own generator
-// directories -- so every value except the default pointed somewhere the unit
-// would never be read from, and it was the second way to create the same
-// permission mismatch. There is no directory left for an operator to choose.
-//
-// The type survives with no fields so an old env.yaml decodes into a non-nil
-// pointer and validate can reject it by name rather than yaml dropping it in
-// silence.
-type Quadlet struct{}
-
-// Podman is the parsed podman section of env.yaml. generate renders a .container
-// quadlet unit; deploy/remove install and tear that same unit down via systemctl.
+// Podman is the parsed podman section of env.yaml: the module's keys (rootful,
+// name, restart, imagePullPolicy, runAs, readOnlyRoot), its network and
+// resources blocks, and the tool's own libs. generate renders a .container
+// quadlet unit; deploy/remove install and tear that same unit down via
+// systemctl. The program is always podman: the section has no client key.
 type Podman struct {
-	Command string `yaml:"command"` // default podman
-	Mode    string `yaml:"mode"`    // removed; non-empty is a validation error
-	// BaseDir is ignored. It named the host directory deploy wrote the rendered
-	// application.yml, status script and logback config to; those now go into
-	// podman's secret store with the credentials and the TLS stores, so deploy
-	// writes nothing of a podman deployment to the host but its unit. The key
-	// still parses so an older env.yaml keeps working: validate notes it and
-	// names the files earlier deploys left there. Nothing reads its value, so it
-	// is never expanded either.
-	BaseDir  string       `yaml:"base-dir" expand:"no"`
-	Quadlet  *Quadlet     `yaml:"quadlet"` // removed; non-nil is a validation error
-	Image    string       `yaml:"image"`   // removed; non-empty is a validation error (see Docker)
-	Name     string       `yaml:"name"`
-	Ports    []Port       `yaml:"ports"`
-	Restart  string       `yaml:"restart"`
-	Timezone string       `yaml:"timezone"` // removed; non-empty is a validation error (see Docker)
-	Secrets  *Secrets     `yaml:"secrets"`  // removed; non-nil is a validation error (see Docker)
-	Stores   *StoresMount `yaml:"stores"`   // removed; non-nil is a validation error (see Docker)
-	Libs     *LibsMount   `yaml:"libs"`
-	// RunAs is the uid[:gid] the container runs as (ParseRunAs), or "image" to
-	// keep the image's own user. Defaulted to DefaultRunAs; deployed rootless,
-	// the ids map into the invoking user's subuid/subgid range.
-	RunAs string `yaml:"run-as"`
-	// Rootful deploys the rootful engine, which needs root. Rootless is the
-	// default: deploy as the unprivileged user that owns the containers, with no
-	// sudo. Setting it as a non-root user is refused, and so is running as root
-	// without it. Unset means false.
-	Rootful bool `yaml:"rootful"`
-	// Resources is the container's cpu quota, cpuset and memory limit; each set
-	// key becomes a PodmanArgs= line in the unit.
-	Resources Resources `yaml:"resources"`
+	envblock.Podman `yaml:",inline"`
+	Network         envblock.Network   `yaml:"network"`
+	Resources       ContainerResources `yaml:"resources"`
+	Libs            *LibsMount         `yaml:"libs"`
 }
 
-// applyDockerDefaults fills command/name/project-name/restart/run-as.
+// Command is a command line as argv entries, each with the env.yaml key (or the
+// flag) it came from: Keys[i] is where Argv[i] was written, which the command
+// guard's messages name in place of an argv index. A flag given with no entry
+// at all is the one exception: no argv, and the flag as the one key, so the
+// guard's empty-command refusal names the flag (OverrideCommand).
+type Command struct {
+	Argv []string
+	Keys []string
+}
+
+// String is the command line as one line, for a message or a test. It is never
+// split again: the runner takes Argv.
+func (c Command) String() string { return strings.Join(c.Argv, " ") }
+
+// SectionCommand builds a section's command line from its client keys -- until
+// the module's clients take those keys over (step 3 of the adoption round): each
+// word of cli, then --kubeconfig with the context file and --context with the
+// context, each when stated. section is the key prefix the entries are named by
+// ("kubernetes", "docker"). Every value stays one argv entry, so a path holding
+// a space is never torn apart (the guard then refuses it as one argument). A
+// backslash in the file, as a Windows path writes it, becomes '/', which every
+// CLI reads the same and the command guard accepts.
+func SectionCommand(section, cli, contextFile, context string) Command {
+	var c Command
+	add := func(key string, args ...string) {
+		for _, a := range args {
+			c.Argv = append(c.Argv, a)
+			c.Keys = append(c.Keys, key)
+		}
+	}
+	add(section+".cli", strings.Fields(cli)...)
+	if contextFile != "" {
+		add(section+".contextFile", "--kubeconfig", strings.ReplaceAll(contextFile, `\`, "/"))
+	}
+	if context != "" {
+		add(section+".context", "--context", context)
+	}
+	return c
+}
+
+// OverrideCommand is the value of a command-line flag that replaces a section's
+// command line (status, logs and cli's --command): split on whitespace, every
+// entry named by the flag. A value with no entry is no argv and the flag as the
+// one key, so the guard says the flag is empty, not a cli key the platform may
+// not have (podman has none).
+func OverrideCommand(flag, line string) Command {
+	var c Command
+	for _, a := range strings.Fields(line) {
+		c.Argv = append(c.Argv, a)
+		c.Keys = append(c.Keys, flag)
+	}
+	if len(c.Argv) == 0 {
+		c.Keys = []string{flag}
+	}
+	return c
+}
+
+// CommandLine is the docker command line: docker.cli (docker when unset), with
+// --context when docker.context is stated. docker.compose takes effect with the
+// module's client (step 3); until then the runner appends the compose
+// subcommand to this line. Nil-safe.
+func (d *Docker) CommandLine() Command {
+	if d == nil {
+		return SectionCommand("docker", DefaultDockerCommand, "", "")
+	}
+	return SectionCommand("docker", orDefault(d.CLI, DefaultDockerCommand), "", d.Context)
+}
+
+// CommandLine is the podman command line: always podman, which no key names, so
+// its one entry is named by the section. Nil-safe.
+func (p *Podman) CommandLine() Command {
+	return Command{Argv: []string{DefaultPodmanCommand}, Keys: []string{"podman"}}
+}
+
+// orDefault returns v, or def when v is empty.
+func orDefault(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
+}
+
+// PortText writes one network.ports entry the way the compose file and the
+// quadlet unit publish it: host:container, a bare port N as N:N, with a bind
+// address and a protocol when stated. An entry the module's check refuses is
+// returned as written; validate has reported it before anything renders.
+func PortText(s string) string {
+	p, f := workload.ParsePort(s)
+	if f != nil {
+		return s
+	}
+	return p.String()
+}
+
+// applyDockerDefaults fills the keys the module's check expects stated:
+// cli, name, projectName, runAs (a bare uid is turned into uid:0 first),
+// imagePullPolicy and readOnlyRoot. restart keeps the tool's own default
+// until the module's renderer writes the file (step 2 of the adoption round).
 //
 // ports is deliberately not defaulted: publishing a container port to the host
 // is an exposure decision, and nothing the tool does needs one -- status execs
 // into the container rather than reaching it over a published port. An omitted
-// ports: therefore publishes nothing, and the operator opts in by listing the
-// ports they want.
+// network.ports therefore publishes nothing, and the operator opts in by
+// listing the ports they want.
 func applyDockerDefaults(d *Docker) {
-	if d.Command == "" {
-		d.Command = DefaultDockerCommand
+	if d.CLI == "" {
+		d.CLI = DefaultDockerCommand
 	}
 	if d.Name == "" {
 		d.Name = DefaultConnectorName
@@ -293,33 +288,33 @@ func applyDockerDefaults(d *Docker) {
 	if d.Restart == "" {
 		d.Restart = DefaultRestart
 	}
-	if d.RunAs == "" {
-		d.RunAs = DefaultRunAs
+	d.RunAs = NormalizeRunAs(d.RunAs)
+	if d.ImagePullPolicy == "" {
+		d.ImagePullPolicy = DefaultPullPolicy
+	}
+	if d.ReadOnlyRoot == nil {
+		d.ReadOnlyRoot = boolPtr(true)
 	}
 }
 
 // applyPodmanDefaults mirrors applyDockerDefaults (ports left unpublished
-// included) and additionally defaults the quadlet scope (auto).
-//
-// Mode is deliberately not defaulted: the key is removed, and validate rejects a
-// non-empty one. Defaulting it here would make every section fail that check for a
-// value the operator never wrote. The same goes for libs.mount-path, which is why
-// neither of these functions fills in a mount path any more: both container-side
-// paths are fixed by the image, so there is nothing left to default.
+// included) for the keys podman has: name, restart (systemd's always), runAs,
+// imagePullPolicy and readOnlyRoot. rootful stays false unless stated.
 func applyPodmanDefaults(p *Podman) {
-	if p.Command == "" {
-		p.Command = DefaultPodmanCommand
-	}
 	if p.Name == "" {
 		p.Name = DefaultConnectorName
 	}
 	if p.Restart == "" {
 		p.Restart = DefaultPodmanRestart
 	}
-	if p.RunAs == "" {
-		p.RunAs = DefaultRunAs
+	p.RunAs = NormalizeRunAs(p.RunAs)
+	if p.ImagePullPolicy == "" {
+		p.ImagePullPolicy = DefaultPullPolicy
 	}
-	// Quadlet is deliberately NOT filled in when absent. It is a removed block
-	// that validate rejects when non-nil, so defaulting it to an empty struct
-	// would fail every section for a block the operator never wrote.
+	if p.ReadOnlyRoot == nil {
+		p.ReadOnlyRoot = boolPtr(true)
+	}
 }
+
+// boolPtr returns a pointer to a copy of b.
+func boolPtr(b bool) *bool { return &b }

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/logback"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/statusscript"
@@ -16,10 +17,8 @@ const testImage = "solace/solace-pubsub-connector-ibmmq:2.13.0"
 func fullInput() Input {
 	return Input{
 		Podman: &spec.Podman{
-			Command: "podman",
-			Name:    "solmq-connector",
-			Ports:   []spec.Port{{Host: 8090, Container: 8090}, {Host: 8080, Container: 8091}},
-			Restart: "always",
+			Podman:  envblock.Podman{Name: "solmq-connector", Restart: "always"},
+			Network: envblock.Network{Ports: []string{"8090", "8080:8091"}},
 		},
 		Instance: Instance{Name: "solmq-connector", Image: testImage, Timezone: "Asia/Singapore", AppYAMLSecret: "solmq-connector-application.yml", MQTLS: true, StatusScriptSecret: "solmq-connector-status-script", LeaderMode: spec.LeaderActiveActive, RunAs: spec.RunAsID{UID: 1000, GID: 0}},
 		Secrets: []SecretRef{
@@ -34,13 +33,13 @@ func fullInput() Input {
 }
 
 // minimalInput is the bare case: no creds/stores/libs, MQTLS false, empty
-// timezone, empty restart, run-as image (no User=/Group=, the rest of the
+// timezone, empty restart, runAs: default (no User=/Group=, the rest of the
 // posture still). Only a single port remains.
 func minimalInput() Input {
 	return Input{
 		Podman: &spec.Podman{
-			Name:  "solmq-connector",
-			Ports: []spec.Port{{Host: 8090, Container: 8090}},
+			Podman:  envblock.Podman{Name: "solmq-connector"},
+			Network: envblock.Network{Ports: []string{"8090"}},
 		},
 		Instance: Instance{Name: "solmq-connector", Image: testImage, AppYAMLSecret: "solmq-connector-application.yml", MQTLS: false, StatusScriptSecret: "solmq-connector-status-script", LeaderMode: "", RunAs: spec.RunAsID{Image: true}},
 	}
@@ -270,7 +269,7 @@ func TestHealthcheckRunsTheStatusScript(t *testing.T) {
 	}
 }
 
-// TestQuadletJavaOptionsEnvironment covers the java-options: block in the
+// TestQuadletJavaOptionsEnvironment covers the javaOptions: block in the
 // unit: both variables are set, the MQ TLS flag stays first in
 // JAVA_TOOL_OPTIONS, and a value with spaces is quoted whole -- unquoted,
 // systemd would split it into one assignment per option and the container
@@ -293,7 +292,7 @@ func TestQuadletJavaOptionsEnvironment(t *testing.T) {
 	// Nothing set: neither variable appears, not even empty.
 	plain := RenderQuadlet(minimalInput()).Content
 	if strings.Contains(plain, "JAVA_TOOL_OPTIONS") || strings.Contains(plain, "JDK_JAVA_OPTIONS") {
-		t.Errorf("no TLS and no java-options must set no JVM options variable:\n%s", plain)
+		t.Errorf("no TLS and no javaOptions must set no JVM options variable:\n%s", plain)
 	}
 }
 
@@ -334,12 +333,30 @@ func TestSyslogAbsentEmitsNoMountOrEnv(t *testing.T) {
 	}
 }
 
+// TestQuadletNetworkPorts pins one PublishPort= line per network.ports entry,
+// in the order listed: host:container, a bare port N as N:N, with a bind
+// address (IPv6 in brackets) and a protocol kept when written.
+func TestQuadletNetworkPorts(t *testing.T) {
+	in := minimalInput()
+	in.Podman.Network.Ports = []string{"8095", "127.0.0.1:8081:8090", "[::1]:9000:9000/udp"}
+	want := "PublishPort=8095:8095\n" +
+		"PublishPort=127.0.0.1:8081:8090\n" +
+		"PublishPort=[::1]:9000:9000/udp\n"
+	if unit := RenderQuadlet(in).Content; !strings.Contains(unit, want) {
+		t.Errorf("PublishPort= lines missing or wrong, want:\n%s\ngot:\n%s", want, unit)
+	}
+	in.Podman.Network.Ports = nil
+	if unit := RenderQuadlet(in).Content; strings.Contains(unit, "PublishPort=") {
+		t.Errorf("no network.ports, so nothing is published:\n%s", unit)
+	}
+}
+
 // TestQuadletResources pins the PodmanArgs= lines of the limits: right after
 // the PublishPort= lines, in the order memory, cpus, cpuset, each only when
 // set, and none when unset.
 func TestQuadletResources(t *testing.T) {
 	in := minimalInput()
-	in.Podman.Resources = spec.Resources{CPU: "1.5", CPUSet: "0-1", Memory: "1g"}
+	in.Podman.Resources = spec.ContainerResources{Resources: envblock.Resources{CPUSet: "0-1", Memory: "1g"}, CPU: "1.5"}
 	unit := RenderQuadlet(in).Content
 	want := "PublishPort=8090:8090\n" +
 		"PodmanArgs=--memory=1g\n" +
@@ -350,13 +367,13 @@ func TestQuadletResources(t *testing.T) {
 	}
 
 	for _, c := range []struct {
-		r    spec.Resources
+		r    spec.ContainerResources
 		want string
 		gone []string
 	}{
-		{spec.Resources{Memory: "512m"}, "PodmanArgs=--memory=512m\n", []string{"--cpus", "--cpuset-cpus"}},
-		{spec.Resources{CPU: "2"}, "PodmanArgs=--cpus=2\n", []string{"--memory", "--cpuset-cpus"}},
-		{spec.Resources{CPUSet: "0,2-3"}, "PodmanArgs=--cpuset-cpus=0,2-3\n", []string{"--memory", "--cpus="}},
+		{spec.ContainerResources{Resources: envblock.Resources{Memory: "512m"}}, "PodmanArgs=--memory=512m\n", []string{"--cpus", "--cpuset-cpus"}},
+		{spec.ContainerResources{CPU: "2"}, "PodmanArgs=--cpus=2\n", []string{"--memory", "--cpuset-cpus"}},
+		{spec.ContainerResources{Resources: envblock.Resources{CPUSet: "0,2-3"}}, "PodmanArgs=--cpuset-cpus=0,2-3\n", []string{"--memory", "--cpus="}},
 	} {
 		in := minimalInput()
 		in.Podman.Resources = c.r
@@ -380,7 +397,7 @@ func TestQuadletResources(t *testing.T) {
 // limits, with IPv4, IPv6 and host-gateway written as host:ip.
 func TestQuadletExtraHosts(t *testing.T) {
 	in := minimalInput()
-	in.Podman.Resources = spec.Resources{Memory: "1g"}
+	in.Podman.Resources = spec.ContainerResources{Resources: envblock.Resources{Memory: "1g"}}
 	in.Instance.ExtraHosts = []spec.ExtraHost{
 		{IP: "10.0.0.5", Hostnames: []string{"mq1.internal", "mq1"}},
 		{IP: "::1", Hostnames: []string{"loop6"}},

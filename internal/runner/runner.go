@@ -1,9 +1,9 @@
 // Package runner executes the deploy/remove actions for each target by shelling
 // out to the configured CLI (kubectl/oc, docker, podman/systemctl) through an
 // argv slice -- never a shell string, so no token is ever re-interpreted by a
-// shell. Command strings from env.yaml are tokenised and ParseCommand checks
-// every token with the shared guard (execguard.Check, through
-// validate.CommandRules) before a process is started: the charset, the
+// shell. Command lines from env.yaml arrive as argv entries (spec.Command) and
+// ParseCommand checks every entry with the shared guard (validate.GuardCommand)
+// before a process is started: the charset, the
 // per-platform binary allowlist and the flag-shape rules. Preflight runs a
 // read-only login/daemon probe before any mutating call. Every command crosses
 // the shared runner (github.com/hafio/go-deploy-utility/runner), whose Exec
@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -91,23 +92,22 @@ func runParsed(ctx context.Context, r gdurunner.Runner, c gdurunner.Cmd) (string
 	return out, nil
 }
 
-// ParseCommand splits a command string into an argv slice on whitespace (the
-// same split the validator uses, so a command that passed validation parses
-// identically here) and runs the shared guard over it: every token passes the
-// charset, argv[0] must be a bare name on the platform's allowlist or among the
-// operator's approvals, and every later token must be flag-shaped. A privilege
-// escalation wrapper is refused whatever the approvals say. Quoted arguments
-// containing spaces are intentionally unsupported: the split tears them apart
-// before the guard sees them.
+// ParseCommand holds a command line -- a section's (its CommandLine) or a
+// --command override (spec.OverrideCommand) -- to the shared guard, the same
+// check the validator runs (validate.GuardCommand), and returns its argv: every
+// entry passes the charset, argv[0] must be a bare name on the platform's
+// allowlist or among the operator's approvals, and every later entry must be
+// flag-shaped. A privilege escalation wrapper is refused whatever the approvals
+// say. A refusal names the key the refused entry was written in. The argv is a
+// copy, so a caller appending its subcommand never writes into the line.
 //
 // A refusal is marked as a usage error, because what it refuses came from the
 // env file or the command line, so it is exit 2 wherever it surfaces.
-func ParseCommand(platform, cmd string, approvals execguard.Approvals) ([]string, error) {
-	tokens := strings.Fields(cmd)
-	if err := execguard.Check(validate.CommandRules(platform), tokens, approvals); err != nil {
+func ParseCommand(platform string, cmd spec.Command, approvals execguard.Approvals) ([]string, error) {
+	if err := validate.GuardCommand(platform, cmd, approvals); err != nil {
 		return nil, exitcode.AsUsage(err)
 	}
-	return tokens, nil
+	return slices.Clone(cmd.Argv), nil
 }
 
 // WriteFile writes content to path with mode, creating parent directories as
@@ -129,11 +129,10 @@ func WriteFile(path, content string, mode os.FileMode) error {
 // (`apply -f -`) or kube.Delete (`delete -f - --ignore-not-found`), with the
 // manifest on stdin, so the manifest bytes never appear on a command line.
 //
-// A teardown names every object the instance can own -- the stores Secret
-// always, whether or not this spec renders it -- so an object already gone
-// is the expected case, not a failure that would stop remove before the
-// namespace step.
-func Kubernetes(ctx context.Context, r gdurunner.Runner, command, action, manifest string, approvals execguard.Approvals) (string, error) {
+// A teardown names each object the env file names, by name alone
+// (deploy.Teardown), so an object already gone is the expected case, not a
+// failure that would stop remove before the namespace step.
+func Kubernetes(ctx context.Context, r gdurunner.Runner, command spec.Command, action, manifest string, approvals execguard.Approvals) (string, error) {
 	argv, err := ParseCommand(validate.PlatformKubernetes, command, approvals)
 	if err != nil {
 		return "", err
@@ -171,7 +170,7 @@ func Kubernetes(ctx context.Context, r gdurunner.Runner, command, action, manife
 // secrets read, in this child process only -- which is why no secret material is
 // ever written to disk for docker. It is passed on both actions: `down` resolves
 // the same secret declarations `up` did.
-func Docker(ctx context.Context, r gdurunner.Runner, command, action, compose, projectDir string, env []string, approvals execguard.Approvals) (string, error) {
+func Docker(ctx context.Context, r gdurunner.Runner, command spec.Command, action, compose, projectDir string, env []string, approvals execguard.Approvals) (string, error) {
 	argv, err := ParseCommand(validate.PlatformDocker, command, approvals)
 	if err != nil {
 		return "", err
@@ -198,7 +197,7 @@ func Docker(ctx context.Context, r gdurunner.Runner, command, action, compose, p
 //
 // A listing that cannot be read is an error: with no answer the deploy cannot tell
 // whether it would recreate a running service, and so cannot ask.
-func DockerDeployDigest(ctx context.Context, r gdurunner.Runner, command, name, key string, approvals execguard.Approvals) (running bool, digest string, err error) {
+func DockerDeployDigest(ctx context.Context, r gdurunner.Runner, command spec.Command, name, key string, approvals execguard.Approvals) (running bool, digest string, err error) {
 	argv, err := ParseCommand(validate.PlatformDocker, command, approvals)
 	if err != nil {
 		return false, "", err
@@ -230,7 +229,7 @@ func DockerDeployDigest(ctx context.Context, r gdurunner.Runner, command, name, 
 // scales it to 0, start scales it back to replicas (the env.yaml value), and
 // restart is `rollout restart`, which replaces the pods one by one as a
 // rollout does (kube.Scale and kube.RolloutRestart).
-func KubernetesLifecycle(ctx context.Context, r gdurunner.Runner, command, action, namespace, name string, replicas int, approvals execguard.Approvals) (string, error) {
+func KubernetesLifecycle(ctx context.Context, r gdurunner.Runner, command spec.Command, action, namespace, name string, replicas int, approvals execguard.Approvals) (string, error) {
 	argv, err := ParseCommand(validate.PlatformKubernetes, command, approvals)
 	if err != nil {
 		return "", err
@@ -254,7 +253,7 @@ func KubernetesLifecycle(ctx context.Context, r gdurunner.Runner, command, actio
 // the caller turns a refusal (kube.Forbidden of the output) into a warning, and a
 // timeout or a failed rollout into an error. The output is stdout and stderr merged,
 // since both carry progress and the refusal.
-func KubernetesRolloutStatus(ctx context.Context, r gdurunner.Runner, command, namespace, name string, approvals execguard.Approvals) (string, error) {
+func KubernetesRolloutStatus(ctx context.Context, r gdurunner.Runner, command spec.Command, namespace, name string, approvals execguard.Approvals) (string, error) {
 	argv, err := ParseCommand(validate.PlatformKubernetes, command, approvals)
 	if err != nil {
 		return "", err
@@ -281,7 +280,7 @@ func KubernetesDeleteNamespace(ctx context.Context, r gdurunner.Runner, base []s
 
 // DockerLifecycle runs `<command> start|stop|restart <container>` on the
 // container a deploy created.
-func DockerLifecycle(ctx context.Context, r gdurunner.Runner, command, action, container string, approvals execguard.Approvals) (string, error) {
+func DockerLifecycle(ctx context.Context, r gdurunner.Runner, command spec.Command, action, container string, approvals execguard.Approvals) (string, error) {
 	argv, err := ParseCommand(validate.PlatformDocker, command, approvals)
 	if err != nil {
 		return "", err
@@ -327,7 +326,7 @@ func PodmanLifecycle(ctx context.Context, r gdurunner.Runner, sc QuadletScope, a
 // image yet -- so the caller pulls it and asks again (DockerImagePull). The
 // answer is read from stdout alone (runParsed): a warning the CLI prints on
 // stderr must not turn a reply into "no answer".
-func DockerImageCommand(ctx context.Context, r gdurunner.Runner, command, image string, approvals execguard.Approvals) (entrypoint, cmd []string, found bool, err error) {
+func DockerImageCommand(ctx context.Context, r gdurunner.Runner, command spec.Command, image string, approvals execguard.Approvals) (entrypoint, cmd []string, found bool, err error) {
 	argv, err := ParseCommand(validate.PlatformDocker, command, approvals)
 	if err != nil {
 		return nil, nil, false, err
@@ -348,7 +347,7 @@ func DockerImageCommand(ctx context.Context, r gdurunner.Runner, command, image 
 // a deploy that has to see how an image starts before compose runs it. The
 // pull prints its progress on both streams, so it runs through Run and its
 // output is reported, never parsed.
-func DockerImagePull(ctx context.Context, r gdurunner.Runner, command, image string, approvals execguard.Approvals) (string, error) {
+func DockerImagePull(ctx context.Context, r gdurunner.Runner, command spec.Command, image string, approvals execguard.Approvals) (string, error) {
 	argv, err := ParseCommand(validate.PlatformDocker, command, approvals)
 	if err != nil {
 		return "", err
@@ -373,7 +372,7 @@ func DockerImagePull(ctx context.Context, r gdurunner.Runner, command, image str
 // next step instead of a bare CLI error. rootless is whether a podman deployment
 // runs rootless (the resolved quadlet scope's UserMode): it picks
 // containercli.EngineHint's hint, and is ignored on every other platform.
-func Preflight(ctx context.Context, r gdurunner.Runner, platform, command string, rootless bool, probes []rbac.Probe, approvals execguard.Approvals) (string, error) {
+func Preflight(ctx context.Context, r gdurunner.Runner, platform string, command spec.Command, rootless bool, probes []rbac.Probe, approvals execguard.Approvals) (string, error) {
 	argv, err := ParseCommand(platform, command, approvals)
 	if err != nil {
 		return "", err
@@ -423,9 +422,10 @@ var kindResources = map[string]string{
 // write, and only what that write needs:
 //
 //   - deploy: create, and remove: delete, each resource of every object in written
-//     (deploy.Written, so the probes and the owned objects cannot drift), once, plus
-//     persistentvolumes when pv (libs.pvc.create). The Namespace is not among them:
-//     the namespace flow asks for it only when it is absent.
+//     (deploy.Written for a deploy, gen.KubernetesRemoveSet for a remove, so the
+//     probes and the objects written or deleted cannot drift), once, plus
+//     persistentvolumes when pv (the libs volume). The Namespace is not among
+//     them: the namespace flow asks for it only when it is absent.
 //   - start, stop, restart: patch deployments in namespace (scale and rollout
 //     restart both patch the Deployment).
 //   - status, logs, cli: nothing. They read what they are allowed to read and report
@@ -472,7 +472,7 @@ func KubernetesProbes(action, namespace string, written []nsgate.Object, pv bool
 // PodmanVersion is the podman client's version, as `podman version --format
 // {{.Client.Version}}` prints it (5.8.2), read from stdout alone. Pass it to
 // podman.SupportsReplace, which ignores surrounding space.
-func PodmanVersion(ctx context.Context, r gdurunner.Runner, command string, approvals execguard.Approvals) (string, error) {
+func PodmanVersion(ctx context.Context, r gdurunner.Runner, command spec.Command, approvals execguard.Approvals) (string, error) {
 	argv, err := ParseCommand(validate.PlatformPodman, command, approvals)
 	if err != nil {
 		return "", err
@@ -525,7 +525,7 @@ type PodmanHostInfo struct {
 // --format {{json .Host}}` prints it, from stdout alone. Every argument but
 // the command is fixed, so nothing from env.yaml reaches the argv beyond the
 // command ParseCommand has already vetted.
-func PodmanHost(ctx context.Context, r gdurunner.Runner, command string, approvals execguard.Approvals) (PodmanHostInfo, error) {
+func PodmanHost(ctx context.Context, r gdurunner.Runner, command spec.Command, approvals execguard.Approvals) (PodmanHostInfo, error) {
 	var h PodmanHostInfo
 	argv, err := ParseCommand(validate.PlatformPodman, command, approvals)
 	if err != nil {
@@ -550,7 +550,7 @@ func PodmanHost(ctx context.Context, r gdurunner.Runner, command string, approva
 // intact. Below 4.7, where the rest of the quadlet wiring still works, it is a
 // remove-then-create: a create that fails then leaves the installed unit
 // naming a secret that is gone until deploy is run again.
-func PodmanSecretCreate(ctx context.Context, r gdurunner.Runner, command, name, value string, replace bool, approvals execguard.Approvals) (string, error) {
+func PodmanSecretCreate(ctx context.Context, r gdurunner.Runner, command spec.Command, name, value string, replace bool, approvals execguard.Approvals) (string, error) {
 	argv, err := ParseCommand(validate.PlatformPodman, command, approvals)
 	if err != nil {
 		return "", err
@@ -577,7 +577,7 @@ func PodmanSecretCreate(ctx context.Context, r gdurunner.Runner, command, name, 
 
 // PodmanSecretRemove deletes the named secrets, ignoring any that are already
 // gone so a repeated delete stays quiet.
-func PodmanSecretRemove(ctx context.Context, r gdurunner.Runner, command string, names []string, approvals execguard.Approvals) (string, error) {
+func PodmanSecretRemove(ctx context.Context, r gdurunner.Runner, command spec.Command, names []string, approvals execguard.Approvals) (string, error) {
 	if len(names) == 0 {
 		return "", nil
 	}
@@ -599,7 +599,7 @@ func PodmanSecretRemove(ctx context.Context, r gdurunner.Runner, command string,
 // value stays inside this function, is never printed, and no error carries it. A
 // missing secret, a probe that fails and a command the guard refuses all read as
 // false: none of them proves the stored value is the one about to be written.
-func PodmanSecretMatches(ctx context.Context, r gdurunner.Runner, command, name, value string, approvals execguard.Approvals) bool {
+func PodmanSecretMatches(ctx context.Context, r gdurunner.Runner, command spec.Command, name, value string, approvals execguard.Approvals) bool {
 	argv, err := ParseCommand(validate.PlatformPodman, command, approvals)
 	if err != nil {
 		return false
@@ -615,7 +615,7 @@ func PodmanSecretMatches(ctx context.Context, r gdurunner.Runner, command, name,
 // PodmanIDMap is podman's id mapping for the invoking user, its gid map when gid
 // is set, read from stdout alone (see podman.IDMap). Ask only for a rootless
 // deploy, since rootful podman reports no mappings.
-func PodmanIDMap(ctx context.Context, r gdurunner.Runner, command string, gid bool, approvals execguard.Approvals) (string, error) {
+func PodmanIDMap(ctx context.Context, r gdurunner.Runner, command spec.Command, gid bool, approvals execguard.Approvals) (string, error) {
 	argv, err := ParseCommand(validate.PlatformPodman, command, approvals)
 	if err != nil {
 		return "", err
@@ -842,8 +842,10 @@ func PodmanDeploy(ctx context.Context, r gdurunner.Runner, sc QuadletScope, serv
 // are the matching systemd unit names to stop.
 //
 // units are generator-built, pre-validated basenames (a DNS-1123 label plus
-// ".container"), so no path-traversal containment guard is applied here -- see
-// TestCheckContainerNameRejected in internal/validate/validate_extra_test.go.
+// ".container": validate holds podman.name to it for deploy, and remove's own
+// name check, which skips validate, does too), so no path-traversal containment
+// guard is applied here -- see TestCheckContainerNameRejected in
+// internal/validate/validate_extra_test.go.
 func PodmanRemove(ctx context.Context, r gdurunner.Runner, sc QuadletScope, services, units []string) (string, error) {
 	var out strings.Builder
 	for _, s := range services {

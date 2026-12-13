@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/envblock"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/dockergen"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
@@ -643,7 +644,9 @@ func TestPodmanChangeSummary(t *testing.T) {
 // resolve the full scope report that refusal.
 func TestSessionRootless(t *testing.T) {
 	h := testHost(t.TempDir()) // euid 1000, not root
-	podman := func(rootful bool) *spec.Env { return &spec.Env{Podman: &spec.Podman{Rootful: rootful}} }
+	podman := func(rootful bool) *spec.Env {
+		return &spec.Env{Podman: &spec.Podman{Podman: envblock.Podman{Rootful: rootful}}}
+	}
 	for _, c := range []struct {
 		name string
 		s    instanceSession

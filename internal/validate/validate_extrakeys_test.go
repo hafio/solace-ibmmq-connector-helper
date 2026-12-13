@@ -45,7 +45,7 @@ func siteIssues(issues []Issue) []Issue {
 		if strings.HasPrefix(i.Msg, "target solace: producing to queue") {
 			continue
 		}
-		for _, prefix := range []string{"source mq:", "source solace:", "target mq:", "target solace:", "connections.", "leader-election session solace:", "mq-defaults mq:"} {
+		for _, prefix := range []string{"source mq:", "source solace:", "target mq:", "target solace:", "connections.", "leaderElection session solace:", "mqDefaults mq:"} {
 			if strings.HasPrefix(i.Msg, prefix) {
 				out = append(out, i)
 				break
@@ -291,7 +291,7 @@ func TestConnRefSideRejectsExtraKeys(t *testing.T) {
 
 // TestExtraKeysCheckedOnConnectionsSessionAndDefaults pins the other sites,
 // each under its own label and on every run (no Lint): a connection in
-// env.yaml, the inline management session, and the mq-defaults block.
+// env.yaml, the inline management session, and the mqDefaults block.
 func TestExtraKeysCheckedOnConnectionsSessionAndDefaults(t *testing.T) {
 	d := &spec.Defaults{
 		Connections: map[string]spec.Side{
@@ -304,14 +304,14 @@ func TestExtraKeysCheckedOnConnectionsSessionAndDefaults(t *testing.T) {
 	errs, warns := Run(Context{Workflows: wfOK(), Defaults: d})
 	for _, want := range []string{
 		`connections.qm mq: "queueManager" is another spelling of queue-manager`,
-		`leader-election session solace: "msgVpn" is another spelling of msg-vpn`,
-		`mq-defaults mq: "channel" is a key the tool reads on each connection, not a default; set channel on the connection instead`,
+		`leaderElection session solace: "msgVpn" is another spelling of msg-vpn`,
+		`mqDefaults mq: "channel" is a key the tool reads on each connection, not a default; set channel on the connection instead`,
 	} {
 		if !issueWith(errs, want) {
 			t.Errorf("want an error containing %q, got %v", want, errs)
 		}
 	}
-	if !issueWith(warns, `mq-defaults mq: "token" looks like a secret`) {
-		t.Errorf("want the mq-defaults secret warning, got %v", warns)
+	if !issueWith(warns, `mqDefaults mq: "token" looks like a secret`) {
+		t.Errorf("want the mqDefaults secret warning, got %v", warns)
 	}
 }

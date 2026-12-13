@@ -521,14 +521,14 @@ func (c *statusCollector) collectKubernetes(rep *statusreport.Report) error {
 	// deployed may have neither. Both reads are best-effort: a note, never a
 	// failure, since the per-pod facts above are the report.
 	if c.wantsContainerFacts() && !o.all && c.env != nil && c.env.Kubernetes != nil {
-		name := c.env.Kubernetes.Deployment.Name
+		name := c.env.Kubernetes.Name
 		c.prog.step("read deployment %s", name)
 		if doc, derr := runner.KubernetesGetJSON(bg(), c.r, c.cmdArgv, o.ns, "deployment", name); derr != nil {
 			rep.Notes = append(rep.Notes, fmt.Sprintf("could not read deployment %s: %v", name, derr))
 		} else if w, werr := statusreport.ParseDeployment(doc); werr == nil {
 			rep.Workload = w
 		}
-		if c.env.Kubernetes.Service.Enabled {
+		if c.env.Kubernetes.HasService() {
 			c.prog.step("read service %s", name)
 			if doc, serr := runner.KubernetesGetJSON(bg(), c.r, c.cmdArgv, o.ns, "service", name); serr == nil {
 				rep.Workload, _ = statusreport.MergeService(rep.Workload, doc)
@@ -754,8 +754,8 @@ func (c *statusCollector) compareImage(rep *statusreport.Report) {
 
 // compareProject flags containers labelled with a compose project other than the
 // one env.yaml configures. That happens to every stack brought up before
-// docker.project-name existed -- compose named those after the directory holding
-// the compose file -- and to any stack whose project-name was edited since. It
+// docker.projectName existed -- compose named those after the directory holding
+// the compose file -- and to any stack whose projectName was edited since. It
 // matters because `remove` runs `compose down` against the configured project, so
 // it tears down nothing and reports success while the stack keeps running.
 //
@@ -788,7 +788,7 @@ func (c *statusCollector) compareProject(rep *statusreport.Report) {
 		return
 	}
 	rep.Notes = append(rep.Notes, fmt.Sprintf(
-		"running under compose project %s, not the %q env.yaml configures; remove would not see this stack -- set docker.project-name to the running value, or tear it down by hand with %q",
+		"running under compose project %s, not the %q env.yaml configures; remove would not see this stack -- set docker.projectName to the running value, or tear it down by hand with %q",
 		strings.Join(quoteAll(others), ", "), want,
 		"docker compose -p "+others[0]+" down"))
 }

@@ -242,8 +242,8 @@ target:
 }
 
 // TestParseDefaultsCapturesExtraKeys covers the env.yaml sites read through
-// the same structs: each connection, the inline leader-election session, and
-// mq-defaults as a block of its own; a connection naming both systems is
+// the same structs: each connection, the inline leaderElection session, and
+// mqDefaults as a block of its own; a connection naming both systems is
 // ambiguous and carries nothing.
 func TestParseDefaultsCapturesExtraKeys(t *testing.T) {
 	d, err := ParseDefaults([]byte(`connections:
@@ -263,14 +263,14 @@ func TestParseDefaultsCapturesExtraKeys(t *testing.T) {
       host: tcp://b
     mq:
       conn-name: h(1414)
-leader-election:
+leaderElection:
   mode: active_standby
   queue: mgmt-q
   session:
     host: tcp://b
     msg-vpn: v
     connect-retries-per-host: 3
-mq-defaults:
+mqDefaults:
   application-name: fleet
 `))
 	if err != nil {
@@ -289,10 +289,10 @@ mq-defaults:
 		t.Errorf("session extra keys = %v", got)
 	}
 	if got := extraKeyNames(d.MQDefaults); !reflect.DeepEqual(got, []string{"application-name"}) {
-		t.Errorf("mq-defaults = %v, want [application-name]", got)
+		t.Errorf("mqDefaults = %v, want [application-name]", got)
 	}
 	if empty, err := ParseDefaults(nil); err != nil || empty.MQDefaults != nil {
-		t.Errorf("an empty env.yaml has no mq-defaults, got %v (%v)", empty.MQDefaults, err)
+		t.Errorf("an empty env.yaml has no mqDefaults, got %v (%v)", empty.MQDefaults, err)
 	}
 }
 
@@ -329,8 +329,8 @@ func TestResolveCarriesTheConnectionsExtraKeys(t *testing.T) {
 // management session, which is read through the same struct as a side and so
 // would drop a transform just as silently.
 func TestMisplacedEnvTransformsCoversLeaderSession(t *testing.T) {
-	doc := []byte("leader-election:\n  mode: active_standby\n  session:\n    host: tcp://b\n    msg-vpn: v\n    transform: x\n")
-	want := []string{"leader-election.session.transform"}
+	doc := []byte("leaderElection:\n  mode: active_standby\n  session:\n    host: tcp://b\n    msg-vpn: v\n    transform: x\n")
+	want := []string{"leaderElection.session.transform"}
 	e, err := ParseEnv(doc)
 	if err != nil {
 		t.Fatal(err)
@@ -350,19 +350,5 @@ func TestParseWorkflowTypeErrorInsideASideStillNamesTheLine(t *testing.T) {
 	_, err := ParseWorkflow([]byte("source:\n  mq:\n    conn-name: h(1414)\n    tls: notabool\n"), "wf.yaml")
 	if err == nil || !strings.Contains(err.Error(), "line 4") || !strings.Contains(err.Error(), "cannot unmarshal") {
 		t.Errorf("err = %v, want the yaml type error naming line 4", err)
-	}
-}
-
-// TestExpandLeavesExtraKeysAlone pins rule 6 for the new field: a ${...}
-// inside another key reaches Spring as typed, never expanded here.
-func TestExpandLeavesExtraKeysAlone(t *testing.T) {
-	var doc yaml.Node
-	if err := yaml.Unmarshal([]byte("client-name: ${SHOULD_NOT_EXPAND}\n"), &doc); err != nil {
-		t.Fatal(err)
-	}
-	wfs := []Workflow{{Source: Side{Extra: doc.Content[0]}}}
-	Expand(Expander{Lookup: lookupOf(map[string]string{"SHOULD_NOT_EXPAND": "changed"})}, &Env{}, wfs)
-	if got := wfs[0].Source.Extra.Content[1].Value; got != "${SHOULD_NOT_EXPAND}" {
-		t.Errorf("extra key expanded to %q", got)
 	}
 }

@@ -76,10 +76,20 @@ func TestDockerConfigJSONEscapesAwkwardValues(t *testing.T) {
 	}
 }
 
-// TestResolvePullSecret covers the three ways the block resolves, including the
-// reference-only case that must not touch the environment at all.
+// pullImage is a top-level image block on registry.internal with the given
+// registry account: each part as a literal or a variable name.
+func pullImage(user, userEnv, pass, passEnv string) *spec.Image {
+	img := &spec.Image{}
+	img.Registry, img.Name, img.Tag = "registry.internal", "c", "1"
+	img.User, img.UserEnv, img.Pass, img.PassEnv = user, userEnv, pass, passEnv
+	return img
+}
+
+// TestResolvePullSecret covers the ways the image-pull Secret resolves,
+// including the reference-only case that must not touch the environment at
+// all.
 func TestResolvePullSecret(t *testing.T) {
-	img := &spec.Image{Repo: "registry.internal", Name: "c", Tag: "1", User: "svc", PassEnv: "REGISTRY_PASSWORD"}
+	img := pullImage("svc", "", "", "REGISTRY_PASSWORD")
 
 	t.Run("reference only: no payload, no environment read", func(t *testing.T) {
 		read := false
@@ -96,13 +106,12 @@ func TestResolvePullSecret(t *testing.T) {
 		}
 	})
 
-	// Both halves are literal/-env pairs, so all four combinations have to reach
-	// the same payload. The -env forms are the ones a committed env.yaml should
-	// use, and the literal forms are what every other credential position here
-	// also allows -- neither is a special case.
-	t.Run("both credentials in their -env form", func(t *testing.T) {
-		envImg := &spec.Image{Repo: "registry.internal", Name: "c", Tag: "1",
-			UserEnv: "REGISTRY_USER", PassEnv: "REGISTRY_PASSWORD"}
+	// Both halves are literal/variable pairs, so all four combinations have to
+	// reach the same payload. The Env forms are the ones a committed env.yaml
+	// should use, and the literal forms are what every other credential position
+	// here also allows -- neither is a special case.
+	t.Run("both credentials in their Env form", func(t *testing.T) {
+		envImg := pullImage("", "REGISTRY_USER", "", "REGISTRY_PASSWORD")
 		ps, err := resolvePullSecret("solmq-image-pull", true, envImg,
 			Resolver{Env: func(k string) (string, bool) {
 				switch k {
@@ -123,7 +132,7 @@ func TestResolvePullSecret(t *testing.T) {
 	})
 
 	t.Run("both credentials in their literal form", func(t *testing.T) {
-		litImg := &spec.Image{Repo: "registry.internal", Name: "c", Tag: "1", User: "svc", Pass: "hunter2"}
+		litImg := pullImage("svc", "", "hunter2", "")
 		// No environment access at all: a literal pair must not need one.
 		ps, err := resolvePullSecret("solmq-image-pull", true, litImg, Resolver{})
 		if err != nil {
@@ -135,9 +144,8 @@ func TestResolvePullSecret(t *testing.T) {
 		}
 	})
 
-	t.Run("an unset user-env fails, naming that variable", func(t *testing.T) {
-		envImg := &spec.Image{Repo: "registry.internal", Name: "c", Tag: "1",
-			UserEnv: "REGISTRY_USER", PassEnv: "REGISTRY_PASSWORD"}
+	t.Run("an unset userEnv fails, naming that variable", func(t *testing.T) {
+		envImg := pullImage("", "REGISTRY_USER", "", "REGISTRY_PASSWORD")
 		_, err := resolvePullSecret("solmq-image-pull", true, envImg,
 			Resolver{Env: func(k string) (string, bool) { return "pw", k == "REGISTRY_PASSWORD" }})
 		if err == nil {
@@ -176,9 +184,9 @@ func TestResolvePullSecret(t *testing.T) {
 		}
 	})
 
-	// validate rejects create without both credential fields, so reaching here
-	// means a caller skipped it. The guard exists so that is an error rather
-	// than a Secret built from an empty account.
+	// validate refuses a half account, so reaching here means a caller skipped
+	// it. The guard exists so that is an error rather than a Secret built from an
+	// empty account.
 	t.Run("create with no image block at all", func(t *testing.T) {
 		if _, err := resolvePullSecret("solmq-image-pull", true, nil,
 			Resolver{Env: func(string) (string, bool) { return "pw", true }}); err == nil {
@@ -187,56 +195,54 @@ func TestResolvePullSecret(t *testing.T) {
 	})
 	t.Run("create with a partial image block", func(t *testing.T) {
 		for _, partial := range []*spec.Image{
-			{Name: "c", Tag: "1", PassEnv: "REGISTRY_PASSWORD"}, // no user
-			{Name: "c", Tag: "1", User: "svc"},                  // no pass in either form
+			pullImage("", "", "", "REGISTRY_PASSWORD"), // no user
+			pullImage("svc", "", "", ""),               // no pass in either form
 		} {
-			if _, err := resolvePullSecret("solmq-image-pull", true, partial,
-				Resolver{Env: func(string) (string, bool) { return "pw", true }}); err == nil {
-				t.Errorf("want an error for %+v", partial)
+			_, err := resolvePullSecret("solmq-image-pull", true, partial,
+				Resolver{Env: func(string) (string, bool) { return "pw", true }})
+			if err == nil || !strings.Contains(err.Error(), "image.userEnv and image.passEnv") {
+				t.Errorf("want an error naming the account keys for %+v, got %v", partial, err)
 			}
 		}
 	})
 }
 
 // kubeEnvWithPull builds an env.yaml carrying the image block plus a kubernetes
-// section whose secrets.image-pull is in the requested mode. creds controls
-// whether the registry account is present, so the create-without-credentials
-// path can be driven too.
-func kubeEnvWithPull(mode string, creds bool) []byte {
-	env := "image:\n  repo: registry.internal\n  name: c\n  tag: v1\n"
-	if creds {
-		env += "  user: svc\n  pass-env: REGISTRY_PASSWORD\n"
+// section: account says how much of the registry account the image block states
+// (none, both halves, or the user alone), and existing names the operator's
+// pull Secret in kubernetes.secrets.imagePull.existing when not empty.
+func kubeEnvWithPull(account, existing string) []byte {
+	env := "image:\n  registry: registry.internal\n  name: c\n  tag: v1\n"
+	switch account {
+	case "both":
+		env += "  user: svc\n  passEnv: REGISTRY_PASSWORD\n"
+	case "user":
+		env += "  user: svc\n"
 	}
-	env += "kubernetes:\n  command: kubectl\n  deployment:\n    name: solmq\n    namespace: ns\n"
+	env += "kubernetes:\n  cli: kubectl\n  name: solmq\n  namespace: ns\n"
 	env += "  secrets:\n    credentials:\n      existing: their-creds\n"
-	switch mode {
-	case "reference":
-		env += "    image-pull:\n      name: regcred\n"
-	case "create":
-		env += "    image-pull:\n      create: true\n"
-	case "create-with-retired-name":
-		// What an env.yaml written before the Secret name was derived still
-		// carries: name is ignored, and only validate reports it.
-		env += "    image-pull:\n      name: regcred\n      create: true\n"
+	if existing != "" {
+		env += "    imagePull:\n      existing: " + existing + "\n"
 	}
 	return []byte(env)
 }
 
 // TestGenerateKubernetesImagePull covers the wiring between the image-pull
 // config and the rendered manifest -- the integration point TestResolvePullSecret
-// skips by calling the helper directly. All three states are asserted on the
-// manifest itself, because that is the only place the difference between
-// "reference" and "create" is observable.
+// skips by calling the helper directly. Every state is asserted on the manifest
+// itself, because that is the only place the difference between a Secret the
+// operator manages and one the tool builds from the image block's registry
+// account is observable.
 func TestGenerateKubernetesImagePull(t *testing.T) {
-	run := func(mode string, creds bool, env func(string) (string, bool)) (string, []Issue) {
-		req := Request{Env: &File{Name: "env.yaml", Data: kubeEnvWithPull(mode, creds)}, Workflows: synthWorkflowFiles(1)}
+	run := func(account, existing string, env func(string) (string, bool)) (string, []Issue) {
+		req := Request{Env: &File{Name: "env.yaml", Data: kubeEnvWithPull(account, existing)}, Workflows: synthWorkflowFiles(1)}
 		out, errs, _ := GenerateKubernetes(req, Resolver{Env: env, Rand: fixedStatusRand}, KubeOpts{})
 		return out, errs
 	}
 	withPass := func(k string) (string, bool) { return "hunter2", k == "REGISTRY_PASSWORD" }
 
-	t.Run("no block: neither reference nor Secret", func(t *testing.T) {
-		out, errs := run("", false, withPass)
+	t.Run("no account and no Secret named: neither reference nor Secret", func(t *testing.T) {
+		out, errs := run("", "", withPass)
 		if len(errs) > 0 {
 			t.Fatalf("unexpected errors: %v", errs)
 		}
@@ -245,8 +251,8 @@ func TestGenerateKubernetesImagePull(t *testing.T) {
 		}
 	})
 
-	t.Run("reference: the entry, and no Secret", func(t *testing.T) {
-		out, errs := run("reference", false, withPass)
+	t.Run("existing: the entry, and no Secret", func(t *testing.T) {
+		out, errs := run("", "regcred", withPass)
 		if len(errs) > 0 {
 			t.Fatalf("unexpected errors: %v", errs)
 		}
@@ -258,12 +264,12 @@ func TestGenerateKubernetesImagePull(t *testing.T) {
 		}
 	})
 
-	t.Run("create: the entry and the Secret, carrying the resolved password", func(t *testing.T) {
-		out, errs := run("create", true, withPass)
+	t.Run("an account: the entry and the Secret, carrying the resolved password", func(t *testing.T) {
+		out, errs := run("both", "", withPass)
 		if len(errs) > 0 {
 			t.Fatalf("unexpected errors: %v", errs)
 		}
-		// Named after the deployment, so a second instance in the namespace
+		// Named after kubernetes.name, so a second instance in the namespace
 		// can neither overwrite it nor delete it on remove.
 		if !strings.Contains(out, "imagePullSecrets:\n        - name: solmq-image-pull\n") {
 			t.Errorf("imagePullSecrets entry missing:\n%s", out)
@@ -288,21 +294,27 @@ func TestGenerateKubernetesImagePull(t *testing.T) {
 		}
 	})
 
-	t.Run("create with a retired name: the name is ignored, not rejected", func(t *testing.T) {
-		out, errs := run("create-with-retired-name", true, withPass)
-		if len(errs) > 0 {
-			t.Fatalf("generate must ignore the retired name quietly, got %v", errs)
+	t.Run("an account and an existing Secret: the module refuses the pair", func(t *testing.T) {
+		out, errs := run("both", "regcred", withPass)
+		if out != "" || !issuesContain(errs, "kubernetes.secrets.imagePull.existing") {
+			t.Errorf("want the module's problem on kubernetes.secrets.imagePull.existing and no manifest, got errs=%v", errs)
 		}
-		if strings.Contains(out, "regcred") {
-			t.Errorf("the retired image-pull.name must not reach the manifest:\n%s", out)
-		}
-		if !strings.Contains(out, "- name: solmq-image-pull\n") {
-			t.Errorf("the derived name must be used instead:\n%s", out)
+		for _, e := range errs {
+			if strings.Contains(e.Msg, "hunter2") {
+				t.Errorf("the registry password reached an issue: %v", e)
+			}
 		}
 	})
 
-	t.Run("create with the variable unset fails the generate", func(t *testing.T) {
-		_, errs := run("create", true, func(string) (string, bool) { return "", false })
+	t.Run("half an account fails the generate", func(t *testing.T) {
+		out, errs := run("user", "", withPass)
+		if out != "" || !issuesContain(errs, "and only one of them is set") {
+			t.Errorf("want the half-account error and no manifest, got errs=%v", errs)
+		}
+	})
+
+	t.Run("an account with the variable unset fails the generate", func(t *testing.T) {
+		_, errs := run("both", "", func(string) (string, bool) { return "", false })
 		if len(errs) == 0 {
 			t.Fatal("want an issue when the registry password is not exported")
 		}

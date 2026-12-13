@@ -21,7 +21,7 @@ type SolaceBinder struct {
 	MsgVPN     string
 	ClientUser string
 	ClientPass string
-	Extras     []Prop // solace-defaults, overridden by the connection's own other keys (Side.Extra)
+	Extras     []Prop // solaceDefaults, overridden by the connection's own other keys (Side.Extra)
 	APIProps   []Prop // ordered api-properties (tool TLS keys first, then verbatim passthrough)
 }
 
@@ -33,7 +33,7 @@ type MQBinder struct {
 	User         string
 	Password     string
 	SSLBundle    string // "" when the binder has no TLS bundle
-	Extras       []Prop // mq-defaults, overridden by the connection's own other keys (Side.Extra); after ssl-bundle
+	Extras       []Prop // mqDefaults, overridden by the connection's own other keys (Side.Extra); after ssl-bundle
 	AddlProps    []Prop // ordered additional-properties (tool cipher first, then passthrough)
 }
 
@@ -125,9 +125,7 @@ type WorkflowEnable struct {
 // effective management port (operator value or spec.DefaultMgmtPort), and
 // HealthShowDetails the effective show-details (operator value or
 // spec.DefaultHealthShowDetails);
-// Exposure is fixed by applyStatusAccess rather than carried through from
-// spec.Management.Exposure, which by this point is only a removed-key marker
-// for validate.
+// Exposure is fixed by applyStatusAccess: env.yaml has no key for it.
 type Management struct {
 	Port              int
 	Exposure          string
@@ -137,7 +135,7 @@ type Management struct {
 // Session is the Solace management session for leader-election (active_standby /
 // active_active). The connector documents session.* as the same interface as
 // solace.java.*, so this carries the same key set as a SolaceBinder --
-// solace-defaults and the connection's own verbatim api-properties included,
+// solaceDefaults and the connection's own verbatim api-properties included,
 // not only the tool-managed TLS keys. The two stay in
 // step through render's TestApplicationLeaderElectionSessionMatchesBinderKeySet
 // rather than through a shared type: the shapes coincide because of the
@@ -147,7 +145,7 @@ type Session struct {
 	MsgVPN     string
 	ClientUser string
 	ClientPass string
-	Extras     []Prop // solace-defaults, overridden by the session's own other keys (Side.Extra)
+	Extras     []Prop // solaceDefaults, overridden by the session's own other keys (Side.Extra)
 	APIProps   []Prop // ordered api-properties (tool TLS keys first, then verbatim passthrough)
 }
 

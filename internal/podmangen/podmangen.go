@@ -44,12 +44,12 @@ type Instance struct {
 	// logback-spring.xml; empty (no syslog) omits the mount.
 	LogbackSecret string
 	LeaderMode    string // leader-election mode; empty means standalone (see leaderLabels)
-	// JavaOptions is the top-level java-options: block, nil when absent. It is
+	// JavaOptions is the top-level javaOptions: block, nil when absent. It is
 	// merged with the MQTLS flag by spec.JavaEnv, as on every platform.
 	JavaOptions *spec.JavaOptions
-	// ExtraHosts is the top-level extra-hosts: list, nil when absent.
+	// ExtraHosts is the top-level extraHosts: list, nil when absent.
 	ExtraHosts []spec.ExtraHost
-	// RunAs is the identity the container runs as, from podman.run-as. Its
+	// RunAs is the identity the container runs as, from podman.runAs. Its
 	// zero value is root, so the caller always sets it.
 	RunAs spec.RunAsID
 }
@@ -155,8 +155,8 @@ func RenderQuadlet(in Input) Unit {
 	// Identity and privileges are stated, never inherited. The image declares
 	// no USER, so without User= the connector would run as root -- host root on
 	// a rootful deploy. Deployed rootless, the ids map into the invoking user's
-	// subuid and subgid ranges, and Group=0 is the invoker's own group. run-as:
-	// image leaves out User=/Group= alone. Quadlet has no privileged key: a
+	// subuid and subgid ranges, and Group=0 is the invoker's own group. runAs:
+	// default leaves out User=/Group= alone. Quadlet has no privileged key: a
 	// container is unprivileged unless asked, and nothing here asks. All four
 	// keys need podman 4.4, inside the tool's 4.5 floor.
 	if !inst.RunAs.Image {
@@ -164,8 +164,8 @@ func RenderQuadlet(in Input) Unit {
 		w.Line(0, "Group="+strconv.Itoa(inst.RunAs.GID))
 	}
 	w.Raw(quadlet.Posture)
-	for _, port := range p.Ports {
-		w.Line(0, "PublishPort="+port.String())
+	for _, port := range p.Network.Ports {
+		w.Line(0, "PublishPort="+spec.PortText(port))
 	}
 	// Resource limits and extra hosts go through PodmanArgs=, not the native
 	// Memory= and AddHost= keys: Memory= needs podman 5.5 and the tool's floor
@@ -251,5 +251,9 @@ func RenderQuadlet(in Input) Unit {
 	w.Line(0, "[Install]")
 	w.Line(0, "WantedBy=default.target")
 
-	return Unit{Filename: inst.Name + ".container", Content: w.String()}
+	return Unit{Filename: UnitFilename(inst.Name), Content: w.String()}
 }
+
+// UnitFilename is the quadlet file of the container name: <name>.container,
+// which remove deletes by that name alone.
+func UnitFilename(name string) string { return name + ".container" }

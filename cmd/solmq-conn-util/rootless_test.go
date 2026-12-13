@@ -208,13 +208,13 @@ func TestValidatePodmanRefusesWithoutLinger(t *testing.T) {
 	useHost(&a, linuxHost(t.TempDir(), nil))
 	r := &probeRunner{}
 	if code, stderr := runPodmanVerb(t, "validate", podmanEnv(), a.withRunner(r)); code != 0 {
-		t.Errorf("a lingering user with a mappable run-as validates: exit=%d\n%s", code, stderr)
+		t.Errorf("a lingering user with a mappable runAs validates: exit=%d\n%s", code, stderr)
 	}
 }
 
 // Deploy and validate ask podman for the user's id map and refuse a numeric
-// run-as outside it, with the usermod fix naming both ranges computed from the
-// subid files, then this tool's own alternative. Id 0 and run-as image need no
+// runAs outside it, with the usermod fix naming both ranges computed from the
+// subid files, then this tool's own alternative. Id 0 and runAs: default need no
 // range, and unreadable files say the range was not computed.
 func TestPodmanRunAsAgainstTheSubIDRanges(t *testing.T) {
 	files := map[string]string{"/etc/subuid": "alice:100000:65536\n", "/etc/subgid": "other:165536:65536\n"}
@@ -229,22 +229,22 @@ func TestPodmanRunAsAgainstTheSubIDRanges(t *testing.T) {
 	}{
 		{"inside the range", "", &probeRunner{}, files, nil, 1},
 		{"uid outside the range", "70000:0", &probeRunner{}, files,
-			[]string{"podman.run-as subuid 70000 is outside this user's subuid ranges (0:1 1:65536).", fix,
-				"podman system migrate", "or to image"}, 1},
+			[]string{"podman.runAs subuid 70000 is outside this user's subuid ranges (0:1 1:65536).", fix,
+				"podman system migrate", "or to default"}, 1},
 		{"gid outside the range", "1000:70000", &probeRunner{}, files,
-			[]string{"podman.run-as subgid 70000 is outside this user's subgid ranges (0:1 1:65536)."}, 2},
+			[]string{"podman.runAs subgid 70000 is outside this user's subgid ranges (0:1 1:65536)."}, 2},
 		{"no allocation at all", "1000:0", &probeRunner{noMaps: true}, files,
-			[]string{`this user has no subuid allocation, so podman.run-as "1000:0" cannot work`}, 1},
+			[]string{`this user has no subuid allocation, so podman.runAs "1000:0" cannot work`}, 1},
 		{"id 0 needs no range", "0:0", &probeRunner{noMaps: true}, files, nil, 0},
-		{"image needs no range", "image", &probeRunner{noMaps: true}, files, nil, 0},
+		{"default needs no range", "default", &probeRunner{noMaps: true}, files, nil, 0},
 		{"unreadable files: the range is not computed", "70000:0", &probeRunner{}, nil,
 			[]string{"--add-subuids 100000-170000 --add-subgids 100000-170000 alice   # /etc/subuid unreadable: check this does not overlap"}, 1},
 		{"probe fails", "1000:0", &probeRunner{mapErr: errors.New("exit status 125")}, files,
-			[]string{`cannot check podman.run-as 1000:0 against this user's subuid ranges`, "exit status 125"}, 1},
+			[]string{`cannot check podman.runAs 1000:0 against this user's subuid ranges`, "exit status 125"}, 1},
 	} {
 		section := podmanEnv()
 		if c.runAs != "" {
-			section += "  run-as: \"" + c.runAs + "\"\n"
+			section += "  runAs: \"" + c.runAs + "\"\n"
 		}
 		// Deploy exits 1 before it stores or writes anything.
 		t.Run("deploy "+c.name, func(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
 
@@ -33,10 +34,16 @@ func defsWithStores() *spec.Defaults {
 
 // imageOK is the top-level image: block every platform-checking context needs
 // now that the image is declared once rather than per platform. A context that
-// enables any Check* flag without it fails on "image: is required", which is
-// the point -- but it is not what most of these tests are about.
+// enables any Check* flag without it fails the module's check on image.name,
+// which is the point -- but it is not what most of these tests are about.
 func imageOK() *spec.Image {
-	return &spec.Image{Name: "solace/connector", Tag: "9.9"}
+	return imageOf("solace/connector", "9.9")
+}
+
+// imageOf is an image block naming the repository name and the tag tag, the
+// module's block wrapped in the tool's type.
+func imageOf(name, tag string) *spec.Image {
+	return &spec.Image{Image: envblock.Image{ImageRef: envblock.ImageRef{Name: name, Tag: tag}}}
 }
 
 func hasErr(errs []Issue, sub string) bool {
@@ -166,10 +173,10 @@ func manyWorkflows(n int) []spec.Workflow {
 // TestWorkflowCap pins the fatal cap, which follows the release in image.tag:
 // 20 before 3.2, 100 from 3.2 on. A folder over it is rejected outright (no
 // sharding survives to split them), and the message names the remedy (separate
-// folders, each its own deployment.name/docker.name/podman.name, each deployed
+// folders, each its own kubernetes.name/docker.name/podman.name, each deployed
 // as its own connector). A tag naming no release leaves the count unchecked.
 func TestWorkflowCap(t *testing.T) {
-	img := func(tag string) *spec.Image { return &spec.Image{Name: "img", Tag: tag} }
+	img := func(tag string) *spec.Image { return imageOf("img", tag) }
 	count := func(n int, im *spec.Image) []Issue {
 		errs, _ := Run(Context{Workflows: manyWorkflows(n), Defaults: &spec.Defaults{}, Image: im})
 		return errs
@@ -183,7 +190,7 @@ func TestWorkflowCap(t *testing.T) {
 		if !hasErr(errs, want) {
 			t.Fatalf("tag %s: want %q, got %v", tc.tag, want, errs)
 		}
-		if !hasErr(errs, "Split them across separate folders, each with its own env.yaml and its own deployment.name/docker.name/podman.name, and deploy each as its own connector") {
+		if !hasErr(errs, "Split them across separate folders, each with its own env.yaml and its own kubernetes.name/docker.name/podman.name, and deploy each as its own connector") {
 			t.Fatalf("tag %s: want cap error to name the remedy, got %v", tc.tag, errs)
 		}
 		// Exactly the cap must not trip it.
@@ -210,7 +217,7 @@ func TestWorkflowCapValues(t *testing.T) {
 		n   int
 		ok  bool
 	}{{"3.1.0", 20, true}, {"3.2.0", 100, true}, {"4.0.0", 100, true}, {"2.14.1", 20, true}, {"latest", 0, false}, {"", 0, false}} {
-		n, ok := WorkflowCap(&spec.Image{Tag: tc.tag})
+		n, ok := WorkflowCap(imageOf("", tc.tag))
 		if n != tc.n || ok != tc.ok {
 			t.Errorf("WorkflowCap(%q) = %d, %v; want %d, %v", tc.tag, n, ok, tc.n, tc.ok)
 		}
@@ -221,17 +228,19 @@ func TestWorkflowCapValues(t *testing.T) {
 }
 
 // TestDeployNameTooLong pins the kube ConfigMap name-length guard now that
-// there is no per-shard instance suffix: it is simply deployment.name +
-// "-config" <= 63.
+// there is no per-shard instance suffix: it is simply kubernetes.name +
+// "-config" <= 63. The name itself is a valid label, so the module's check
+// passes it and the tool's own rule on the derived names reports it.
 func TestDeployNameTooLong(t *testing.T) {
 	longName := strings.Repeat("a", 57) // 57 + len("-config")=7 -> 64 > 63
-	k := &spec.Kubernetes{Deployment: spec.Deployment{Name: longName, Namespace: "ns", Replicas: 1}}
+	k := kubeOK()
+	k.Name = longName
 	errs, _ := Run(Context{Workflows: leWorkflows(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
-	if !hasErr(errs, "exceeds the 63-char DNS-1123 limit") {
+	if !hasErr(errs, `kubernetes.name "`+longName+`" is too long: it derives the name "`+longName+`-config", which exceeds the 63-char DNS-1123 limit`) {
 		t.Fatalf("want too-long name error, got %v", errs)
 	}
 	// A short name is fine.
-	k.Deployment.Name = "solmq"
+	k.Name = "solmq"
 	errs2, _ := Run(Context{Workflows: leWorkflows(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
 	if hasErr(errs2, "exceeds the 63-char DNS-1123 limit") {
 		t.Fatalf("short name should not trip the length guard, got %v", errs2)
@@ -286,30 +295,6 @@ func mgmtSide() spec.Side {
 	return spec.Side{System: spec.SystemSolace, Host: "tcps://mgmt:55443", MsgVPN: "mgmt", ClientUser: "u", ClientPassEnv: "MGMT_CLIENT_PASSWORD"}
 }
 
-// TestLeaderElectionSolaceKeyRenamed pins the retired spelling. It rides in
-// checkRemovedDefaultsKeys rather than checkLeaderElection so it is reported
-// whatever the mode is -- including standalone, where checkLeaderElection
-// returns before it could look.
-func TestLeaderElectionSolaceKeyRenamed(t *testing.T) {
-	for _, c := range []struct {
-		name string
-		mode string
-	}{
-		{"active_standby", spec.LeaderActiveStby},
-		{"standalone", spec.LeaderStandalone},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			d := defsWithStores()
-			sess := mgmtSide()
-			d.LeaderElection = spec.LeaderElection{Present: true, Mode: c.mode, Queue: "mgmt-q", Session: &sess, SolaceKey: true}
-			errs, _ := Run(Context{Workflows: leWorkflows(), Defaults: d})
-			if !hasErr(errs, "leader-election.solace has been renamed to leader-election.session") {
-				t.Fatalf("want the rename error, got %v", errs)
-			}
-		})
-	}
-}
-
 // TestLeaderElectionConnRefAndInlineSession rejects the combination that used to
 // resolve silently: consolidate prefers conn-ref, so the inline block is dead
 // config -- yet credential checking still ran over it, reporting errors about a
@@ -325,8 +310,8 @@ func TestLeaderElectionConnRefAndInlineSession(t *testing.T) {
 }
 
 // TestLeaderElectionSessionRejectsBindingFields covers the four keys a session
-// parses and then discards. leader-election.session.queue in particular is the
-// near miss for leader-election.queue, so silence there costs an operator the
+// parses and then discards. leaderElection.session.queue in particular is the
+// near miss for leaderElection.queue, so silence there costs an operator the
 // management queue itself.
 func TestLeaderElectionSessionRejectsBindingFields(t *testing.T) {
 	for _, c := range []struct {
@@ -344,7 +329,7 @@ func TestLeaderElectionSessionRejectsBindingFields(t *testing.T) {
 			c.apply(&sess)
 			d.LeaderElection = spec.LeaderElection{Present: true, Mode: spec.LeaderActiveStby, Queue: "mgmt-q", Session: &sess}
 			errs, _ := Run(Context{Workflows: leWorkflows(), Defaults: d})
-			if !hasErr(errs, "leader-election.session may not set queue/topic/consumer/producer") {
+			if !hasErr(errs, "leaderElection.session may not set queue/topic/consumer/producer") {
 				t.Fatalf("want the binding-field error, got %v", errs)
 			}
 		})
@@ -421,14 +406,18 @@ func TestMQCipherRequiresTLS(t *testing.T) {
 	}
 }
 
+// TestDeployKubeChecks pins that kubernetes.name is the module's key: a name
+// that is no DNS label is its problem, marked Shared and not echoed, and the
+// tool's own rule on the names derived from it stays quiet.
 func TestDeployKubeChecks(t *testing.T) {
-	k := &spec.Kubernetes{Deployment: spec.Deployment{Name: "Bad_Name", Namespace: "ns"}}
+	k := kubeOK()
+	k.Name = "Bad_Name"
 	errs, _ := Run(Context{
 		Workflows: []spec.Workflow{wf("x.yaml", vSolace("Q", spec.DestQueue, ""), vMQ("MQ", spec.DestQueue, false))},
 		Defaults:  &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true,
 	})
-	if !hasErr(errs, "not a valid DNS-1123 label") {
-		t.Fatalf("want DNS-1123 error, got %v", errs)
+	if len(errs) != 1 || !errs[0].Shared || !hasErr(errs, "env.yaml: kubernetes.name: must be a DNS label") || hasErr(errs, "Bad_Name") {
+		t.Fatalf("want the module's one DNS-label error, got %v", errs)
 	}
 }
 

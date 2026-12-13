@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/containerart/compose"
+	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/logback"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/statusscript"
@@ -33,14 +34,16 @@ curl -fsS "$STATUS_URL"
 // instance with creds (rendered as a per-service secrets list plus a
 // top-level environment-provider secrets block -- never an env_file), a store
 // mount, a libs mount, MQTLS, ports, a timezone, and the default non-root
-// run-as with the posture every service carries.
+// runAs with the posture every service carries.
 func TestRenderFull_WithEverything(t *testing.T) {
 	in := Input{
 		Docker: &spec.Docker{
-			Name:        "solmq-connector",
-			ProjectName: "solace-ibmmq-connectors",
-			Restart:     "unless-stopped",
-			Ports:       []spec.Port{{Host: 8090, Container: 8090}, {Host: 8080, Container: 8091}},
+			Docker: envblock.Docker{
+				Name:        "solmq-connector",
+				ProjectName: "solace-ibmmq-connectors",
+				Restart:     "unless-stopped",
+			},
+			Network: envblock.Network{Ports: []string{"8090", "8080:8091"}},
 		},
 		Instance: Instance{
 			Name:         "solmq-connector",
@@ -144,16 +147,16 @@ secrets:
 // TestRenderFull_Minimal is the second full-string golden: no creds, no stores,
 // no libs, MQTLS false, empty timezone, no restart and no ports -- so the
 // restart, ports, environment, secrets and volumes blocks are all omitted --
-// and run-as image, which leaves out the user: line and nothing else of the
+// and runAs: default, which leaves out the user: line and nothing else of the
 // posture.
 //
-// It also carries no project-name, which is the other half of the pair with
+// It also carries no projectName, which is the other half of the pair with
 // TestRenderFull_WithEverything: one full document pins the leading name: line,
 // this one pins its absence, so both branches are covered byte-for-byte.
 func TestRenderFull_Minimal(t *testing.T) {
 	in := Input{
 		Docker: &spec.Docker{
-			Name: "solmq",
+			Docker: envblock.Docker{Name: "solmq"},
 		},
 		Instance: Instance{Name: "solmq", Image: "img:1", AppYAML: "key: value\n", MQTLS: false, StatusScript: "echo ok\n", RunAs: spec.RunAsID{Image: true}},
 	}
@@ -202,7 +205,7 @@ configs:
 // any env_file line, is ever emitted).
 func TestSecretsBranches(t *testing.T) {
 	withSecret := Render(Input{
-		Docker:   &spec.Docker{Name: "s"},
+		Docker:   &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 		Instance: Instance{Name: "s", Image: "img", AppYAML: "k: v\n", StatusScript: "echo ok\n", LeaderMode: spec.LeaderStandalone},
 		Secrets:  []string{"MQ_USER"},
 	})
@@ -217,7 +220,7 @@ func TestSecretsBranches(t *testing.T) {
 	}
 
 	noSecrets := Render(Input{
-		Docker:   &spec.Docker{Name: "s"},
+		Docker:   &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 		Instance: Instance{Name: "s", Image: "img", AppYAML: "k: v\n", StatusScript: "echo ok\n", LeaderMode: spec.LeaderStandalone},
 	})
 	if strings.Contains(noSecrets, "secrets:") {
@@ -232,7 +235,7 @@ func TestSecretsBranches(t *testing.T) {
 func TestEnvironmentBranches(t *testing.T) {
 	// TZ only (no MQTLS).
 	tzOnly := Render(Input{
-		Docker:   &spec.Docker{Name: "s"},
+		Docker:   &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 		Instance: Instance{Name: "s", Image: "img", Timezone: "UTC", AppYAML: "k: v\n", MQTLS: false, StatusScript: "echo ok\n", LeaderMode: spec.LeaderStandalone},
 	})
 	if !strings.Contains(tzOnly, "    environment:\n      TZ: \"UTC\"\n") {
@@ -244,7 +247,7 @@ func TestEnvironmentBranches(t *testing.T) {
 
 	// MQTLS only (no timezone).
 	mqOnly := Render(Input{
-		Docker:   &spec.Docker{Name: "s"},
+		Docker:   &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 		Instance: Instance{Name: "s", Image: "img", AppYAML: "k: v\n", MQTLS: true, StatusScript: "echo ok\n", LeaderMode: spec.LeaderStandalone},
 	})
 	if !strings.Contains(mqOnly, `    environment:
@@ -261,7 +264,7 @@ func TestEnvironmentBranches(t *testing.T) {
 // are indented 6 spaces under content: and that blank lines stay truly empty.
 func TestContentIndentationAndBlankLines(t *testing.T) {
 	out := Render(Input{
-		Docker:   &spec.Docker{Name: "s"},
+		Docker:   &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 		Instance: Instance{Name: "s", Image: "img", AppYAML: "root:\n  child: v\n\ntail: end\n", StatusScript: "echo ok\n", LeaderMode: spec.LeaderStandalone},
 	})
 	// A nested line keeps its own indentation on top of the 6-space block indent.
@@ -283,7 +286,7 @@ func TestContentIndentationAndBlankLines(t *testing.T) {
 // TestStoresOnlyAndLibsOnly covers the two partial-volumes shapes.
 func TestStoresOnlyAndLibsOnly(t *testing.T) {
 	storesOnly := Render(Input{
-		Docker:   &spec.Docker{Name: "s"},
+		Docker:   &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 		Instance: Instance{Name: "s", Image: "img", AppYAML: "k: v\n", StatusScript: "echo ok\n", LeaderMode: spec.LeaderStandalone},
 		Stores:   []Mount{{Source: "/h/a.jks", Target: "/c/a.jks"}},
 	})
@@ -292,7 +295,7 @@ func TestStoresOnlyAndLibsOnly(t *testing.T) {
 	}
 
 	libsOnly := Render(Input{
-		Docker:   &spec.Docker{Name: "s"},
+		Docker:   &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 		Instance: Instance{Name: "s", Image: "img", AppYAML: "k: v\n", StatusScript: "echo ok\n", LeaderMode: spec.LeaderStandalone},
 		Libs:     &Mount{Source: "/h/libs", Target: "/c/libs"},
 	})
@@ -307,7 +310,7 @@ func TestStoresOnlyAndLibsOnly(t *testing.T) {
 // present rather than that it is the final block.
 func TestSplitLinesNoTrailingNewline(t *testing.T) {
 	out := Render(Input{
-		Docker:   &spec.Docker{Name: "s"},
+		Docker:   &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 		Instance: Instance{Name: "s", Image: "img", AppYAML: "only: line", StatusScript: "echo ok\n", LeaderMode: spec.LeaderStandalone},
 	})
 	if !strings.Contains(out, "    content: |\n      only: line\n") {
@@ -334,7 +337,7 @@ func TestLabelsPerMode(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			out := Render(Input{
-				Docker:   &spec.Docker{Name: "s"},
+				Docker:   &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 				Instance: Instance{Name: "s", Image: "img", AppYAML: "k: v\n", StatusScript: "echo ok\n", LeaderMode: tt.mode},
 			})
 			wantModeLine := "    labels:\n      " + spec.LabelModeKey + ": " + tt.wantMode + "\n"
@@ -349,14 +352,14 @@ func TestLabelsPerMode(t *testing.T) {
 	}
 }
 
-// TestJavaOptionsEnvironment covers the java-options: block on compose: both
+// TestJavaOptionsEnvironment covers the javaOptions: block on compose: both
 // variables land in the service environment, the MQ TLS flag stays first in
 // JAVA_TOOL_OPTIONS with the operator's options after it, JDK_JAVA_OPTIONS
 // never carries the TLS flag, and a block with nothing in it adds nothing.
 func TestJavaOptionsEnvironment(t *testing.T) {
 	render := func(mqTLS bool, j *spec.JavaOptions) string {
 		return Render(Input{
-			Docker:   &spec.Docker{Name: "s"},
+			Docker:   &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 			Instance: Instance{Name: "s", Image: "img", AppYAML: "k: v\n", MQTLS: mqTLS, StatusScript: "echo ok\n", LeaderMode: spec.LeaderStandalone, JavaOptions: j},
 		})
 	}
@@ -380,7 +383,7 @@ func TestJavaOptionsEnvironment(t *testing.T) {
 	}
 
 	if empty := render(false, &spec.JavaOptions{Tool: " ", JDK: "\n"}); strings.Contains(empty, "environment:") {
-		t.Errorf("a java-options block with nothing in it must not open an environment block:\n%s", empty)
+		t.Errorf("a javaOptions block with nothing in it must not open an environment block:\n%s", empty)
 	}
 }
 
@@ -389,7 +392,7 @@ func TestJavaOptionsEnvironment(t *testing.T) {
 // /app/external/.status-script.
 func TestStatusScriptConfigSourceAndTarget(t *testing.T) {
 	out := Render(Input{
-		Docker:   &spec.Docker{Name: "s"},
+		Docker:   &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 		Instance: Instance{Name: "solmq", Image: "img", AppYAML: "k: v\n", StatusScript: "echo ok\n", LeaderMode: spec.LeaderStandalone},
 	})
 	if !strings.Contains(out, "      - source: \"solmq-status\"\n        target: /app/external/.status-script\n") {
@@ -409,7 +412,7 @@ func TestStatusScriptConfigSourceAndTarget(t *testing.T) {
 // probe cannot drift apart.
 func TestHealthcheckRunsTheStatusScript(t *testing.T) {
 	out := Render(Input{
-		Docker:   &spec.Docker{Name: "s"},
+		Docker:   &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 		Instance: Instance{Name: "solmq", Image: "img", AppYAML: "k: v\n", StatusScript: "echo ok\n", LeaderMode: spec.LeaderStandalone},
 	})
 
@@ -447,7 +450,7 @@ func TestHealthcheckRunsTheStatusScript(t *testing.T) {
 // renderContentConfig applies to application.yml.
 func TestStatusScriptContentIsEscaped(t *testing.T) {
 	out := Render(Input{
-		Docker:   &spec.Docker{Name: "s"},
+		Docker:   &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 		Instance: Instance{Name: "s", Image: "img", AppYAML: "k: v\n", StatusScript: statusScript1, LeaderMode: spec.LeaderStandalone},
 	})
 	want := "  \"s-status\":\n    content: |\n      #!/bin/sh\n      STATUS_URL=\"http://localhost:8080/actuator/health\"\n\n      curl -fsS \"$$STATUS_URL\"\n"
@@ -466,7 +469,7 @@ func TestStatusScriptContentIsEscaped(t *testing.T) {
 func TestContentEscapesDollarsForCompose(t *testing.T) {
 	script := "P=$PORT\nQ=${VAR}\nR=${SPRING_CONFIG_LOCATION:-}\nS=$(printf %s x)\nT=$$\n"
 	out := Render(Input{
-		Docker:   &spec.Docker{Name: "s"},
+		Docker:   &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 		Instance: Instance{Name: "s", Image: "img", AppYAML: "k: $LITERAL\n", StatusScript: script, LeaderMode: spec.LeaderStandalone},
 	})
 	for _, want := range []string{
@@ -502,7 +505,7 @@ func TestContentEscapesDollarsForCompose(t *testing.T) {
 // document. The placeholder must survive to the container intact.
 func TestAppYAMLSecretPlaceholdersAreNotInterpolated(t *testing.T) {
 	out := Render(Input{
-		Docker: &spec.Docker{Name: "s"},
+		Docker: &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 		Instance: Instance{
 			Name:         "s",
 			AppYAML:      "client-username: ${LOCAL_SOLACE_CLIENT_USERNAME}\nclient-password: ${LOCAL_SOLACE_CLIENT_PASSWORD}\n",
@@ -584,9 +587,8 @@ func TestRenderWithoutSyslogEmitsNeither(t *testing.T) {
 func minimalDockerInput() Input {
 	return Input{
 		Docker: &spec.Docker{
-			Command: "docker",
-			Name:    "solmq-connector",
-			Ports:   []spec.Port{{Host: 8090, Container: 8090}},
+			Docker:  envblock.Docker{CLI: "docker", Name: "solmq-connector"},
+			Network: envblock.Network{Ports: []string{"8090"}},
 		},
 		Instance: Instance{
 			Name:         "solmq-connector",
@@ -600,13 +602,13 @@ func minimalDockerInput() Input {
 // A service carrying created stores starts through the storescript -- handed
 // the image's own command, since entrypoint: drops its CMD -- with the encoded
 // stores mounted beside the credentials, the script as a configs entry, the
-// in-memory store directory owned by the run-as identity, and a stores label
+// in-memory store directory owned by the runAs identity, and a stores label
 // compose fills from deploy's environment so a changed store recreates the
 // container. Every created store is a top-level secret read from the
 // environment, after the credentials.
 func TestRenderCreatedStores(t *testing.T) {
 	out := Render(Input{
-		Docker:   &spec.Docker{Name: "solmq"},
+		Docker:   &spec.Docker{Docker: envblock.Docker{Name: "solmq"}},
 		Instance: Instance{Name: "solmq", Image: "img", AppYAML: "k: v\n", StatusScript: "echo ok\n", RunAs: spec.RunAsID{UID: 1000, GID: 0}},
 		Secrets:  []string{"SOL_PASSWORD"},
 		Stores:   []Mount{{Source: "/h/mq-ca.p12", Target: "/app/external/classpath/truststores/mq-ca"}},
@@ -632,17 +634,17 @@ func TestRenderCreatedStores(t *testing.T) {
 	}
 }
 
-// With run-as: image the identity is the image's own, so the in-memory store
+// With runAs: default the identity is the image's own, so the in-memory store
 // directory names no uid or gid; without created stores nothing about the
 // service changes.
 func TestRenderCreatedStoresRunAsImageAndNone(t *testing.T) {
 	in := Input{
-		Docker:   &spec.Docker{Name: "s"},
+		Docker:   &spec.Docker{Docker: envblock.Docker{Name: "s"}},
 		Instance: Instance{Name: "s", Image: "img", AppYAML: "k: v\n", StatusScript: "echo ok\n", RunAs: spec.RunAsID{Image: true}},
 		Created:  []CreatedStore{{Name: "ca", Secret: "_GEN_TLS_CA_STORE"}},
 	}
 	if out := Render(in); !strings.Contains(out, "    tmpfs:\n      - /app/external/classpath/truststores:mode=0700\n") {
-		t.Errorf("run-as image tmpfs wrong:\n%s", out)
+		t.Errorf("runAs default tmpfs wrong:\n%s", out)
 	}
 	in.Created = nil
 	out := Render(in)
@@ -675,7 +677,7 @@ func TestRenderCreatedStoresRunAsImageAndNone(t *testing.T) {
 // where memory and cpuset are quoted strings.
 func TestRenderResources(t *testing.T) {
 	in := minimalDockerInput()
-	in.Docker.Resources = spec.Resources{CPU: "1.5", CPUSet: "0-1", Memory: "1g"}
+	in.Docker.Resources = spec.ContainerResources{Resources: envblock.Resources{CPUSet: "0-1", Memory: "1g"}, CPU: "1.5"}
 	out := Render(in)
 	want := "    - no-new-privileges=true\n" +
 		"    mem_limit: \"1g\"\n" +
@@ -688,13 +690,13 @@ func TestRenderResources(t *testing.T) {
 
 	// Each key alone: the others write nothing.
 	for _, c := range []struct {
-		r    spec.Resources
+		r    spec.ContainerResources
 		want string
 		gone []string
 	}{
-		{spec.Resources{Memory: "512m"}, "    mem_limit: \"512m\"\n", []string{"cpus:", "cpuset:"}},
-		{spec.Resources{CPU: "2"}, "    cpus: 2\n", []string{"mem_limit:", "cpuset:"}},
-		{spec.Resources{CPUSet: "0,2-3"}, "    cpuset: \"0,2-3\"\n", []string{"mem_limit:", "cpus:"}},
+		{spec.ContainerResources{Resources: envblock.Resources{Memory: "512m"}}, "    mem_limit: \"512m\"\n", []string{"cpus:", "cpuset:"}},
+		{spec.ContainerResources{CPU: "2"}, "    cpus: 2\n", []string{"mem_limit:", "cpuset:"}},
+		{spec.ContainerResources{Resources: envblock.Resources{CPUSet: "0,2-3"}}, "    cpuset: \"0,2-3\"\n", []string{"mem_limit:", "cpus:"}},
 	} {
 		in := minimalDockerInput()
 		in.Docker.Resources = c.r
@@ -715,6 +717,26 @@ func TestRenderResources(t *testing.T) {
 		if strings.Contains(plain, g) {
 			t.Errorf("%q must be absent when unset:\n%s", g, plain)
 		}
+	}
+}
+
+// TestRenderNetworkPorts pins how each network.ports entry is published: as
+// host:container, a bare port N as N:N, with a bind address (IPv6 in brackets)
+// and a protocol kept when written, in the order listed.
+func TestRenderNetworkPorts(t *testing.T) {
+	in := minimalDockerInput()
+	in.Docker.Network.Ports = []string{"8095", "127.0.0.1:8081:8090", "[::1]:9000:9000/udp", "8100-8101:9100-9101/tcp"}
+	want := "    ports:\n" +
+		"      - \"8095:8095\"\n" +
+		"      - \"127.0.0.1:8081:8090\"\n" +
+		"      - \"[::1]:9000:9000/udp\"\n" +
+		"      - \"8100-8101:9100-9101/tcp\"\n"
+	if out := Render(in); !strings.Contains(out, want) {
+		t.Errorf("ports missing or wrong, want:\n%s\ngot:\n%s", want, out)
+	}
+	in.Docker.Network.Ports = nil
+	if out := Render(in); strings.Contains(out, "ports:") {
+		t.Errorf("no network.ports, so nothing is published:\n%s", out)
 	}
 }
 
@@ -742,5 +764,27 @@ func TestRenderExtraHosts(t *testing.T) {
 	in.Instance.ExtraHosts = nil
 	if out := Render(in); strings.Contains(out, "extra_hosts") {
 		t.Errorf("no extra hosts set, so no key may be written:\n%s", out)
+	}
+}
+
+// TestTeardownNamesTheProjectAndServiceOnly pins the file remove hands `docker
+// compose down`: the project and its one service by name, as Render writes them,
+// and nothing else -- no config, no secret, no environment -- so down reads no
+// credential and needs nothing of the env file past docker.name and
+// docker.projectName.
+func TestTeardownNamesTheProjectAndServiceOnly(t *testing.T) {
+	d := &spec.Docker{}
+	d.Name, d.ProjectName = "solmq", "connectors"
+	want := "name: \"connectors\"\n" +
+		"services:\n" +
+		"  \"solmq\":\n" +
+		"    image: scratch\n" +
+		"    container_name: \"solmq\"\n"
+	if got := Teardown(d); got != want {
+		t.Errorf("Teardown =\n%s\nwant:\n%s", got, want)
+	}
+	d.ProjectName = ""
+	if got := Teardown(d); strings.HasPrefix(got, "name:") || !strings.HasPrefix(got, "services:\n  \"solmq\":\n") {
+		t.Errorf("no projectName, no name: line, as Render omits it:\n%s", got)
 	}
 }

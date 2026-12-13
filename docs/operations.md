@@ -71,11 +71,12 @@ combination, an unreadable or invalid `env.yaml`, a file or variable it names,
 the platform selected). `cli` passes the remote command's own status back once
 it is running.
 
-**Trust model.** `env.yaml` is executable configuration: its `command:` runs
-with your privileges. Review a file someone hands you before `deploy` or
-`remove`. `generate` is the dry run. A privilege-escalation wrapper (`sudo`
-and the like) in `command:` is refused outright: run `sudo solmq-conn-util`
-instead.
+**Trust model.** `env.yaml` is executable configuration: the command line its
+`cli`, `context` and `contextFile` keys build runs with your privileges, and a
+context or kubeconfig decides where it lands. Review a file someone hands you
+before `deploy` or `remove`. `generate` is the dry run. `cli` takes only the
+platform's own program, so a privilege-escalation wrapper (`sudo` and the
+like) has no place in the file: run `sudo solmq-conn-util` instead.
 
 ## 2. validate
 
@@ -109,8 +110,11 @@ solmq-conn-util generate --platform kubernetes -e env.yaml  # the manifest set
 - `generate` without `config` renders the resolved platform's artifacts,
   resolving credentials and building created stores where the artifact embeds
   them (kubernetes). See [section 11](#11-what-gets-generated).
-- It fails fast: the first error stops it and nothing is written. Output is
-  buffered, so `-o` never leaves a half-written file. With `-o` the file is
+- It fails fast: the first error stops it and nothing is written. The
+  problems of the keys shared with `solace-util` are the one exception: they
+  are printed together, then the run stops
+  ([configuration.md section 1.1](configuration.md#11-how-envyaml-is-read)).
+  Output is buffered, so `-o` never leaves a half-written file. With `-o` the file is
   written mode `0600`.
 - Point `-o` outside the workflow folder, or the output is scanned as a
   workflow next time.
@@ -122,7 +126,8 @@ solmq-conn-util deploy --platform kubernetes -e env.yaml [--no-prompt] [--allow-
 ```
 
 Generates for the resolved platform, then applies it through the section's
-`command:`:
+command line (`<command>` below: `cli` with `--kubeconfig` and `--context` from
+`contextFile` and `context`, or `podman`):
 
 | Platform | Runs |
 |---|---|
@@ -139,7 +144,7 @@ and rootful podman:
 | Verb | Asks |
 |---|---|
 | `deploy` | `create` of each kind the manifest writes: `deployments`, `configmaps` and, when written, `services`, `secrets` (a Secret only when one is written: the credentials Secret when created, the stores Secret when a store is carried in it, the image-pull Secret when built), `persistentvolumeclaims` and, for `libs.pvc.create`, `persistentvolumes` (asked cluster-wide, since it is cluster-scoped) |
-| `remove` | `delete` of the same set (a teardown always names the stores Secret) |
+| `remove` | `delete` of exactly the kinds it deletes, derived from the keys the env file states: `deployments` and `configmaps` always, `services`, `persistentvolumeclaims`, `secrets` and, cluster-wide, `persistentvolumes` only when the file makes one (section 5) |
 | `start`, `stop`, `restart` | `patch deployments` |
 | `status`, `logs`, `cli` | nothing on kubernetes: they read what they may and report what they are refused. docker and podman still run `info` |
 
@@ -168,13 +173,12 @@ status deployment/<name> --timeout=300s`. It is a convenience, and the change is
 already applied: if kubectl refuses it (Forbidden) the tool prints a `warning:`
 and exits 0; a timeout or a rollout that fails is an error, exit 1.
 
-`command:` must start with an allowlisted bare binary (`kubectl`/`oc`,
-`docker`, `podman`). `--allow-command <name>` approves another one (a chained
-runner such as `lima`) for this run only. A privilege-escalation wrapper
-(`sudo`, `doas`, `su` and the like) is never approved, in the flag or in the
-file: run `sudo solmq-conn-util ...` instead (for podman, with `podman.rootful:
-true`). The command runs as an argv slice,
-never through a shell, and every token is checked against a safe charset.
+`cli` names the program: `docker`, or `kubectl` or `oc`; podman is always
+`podman`. A privilege-escalation wrapper (`sudo`, `doas`, `su` and the like) is
+never approved, in the flag or in the file: run `sudo solmq-conn-util ...`
+instead (for podman, with `podman.rootful: true`). The command runs as an argv
+slice, never through a shell, and every token, the context and kubeconfig
+included, is checked against a safe charset.
 
 **Podman scope.** Podman is rootless unless `podman.rootful: true` asks for the
 rootful engine, which needs root. Resolved before the preflight, a non-root user
@@ -191,7 +195,7 @@ deploy:
    not `yes`, runs `loginctl enable-linger` for your own account, printing one
    `note:` line. A refused enable ends the deploy with `sudo loginctl
    enable-linger <user>` for an administrator;
-2. for a numeric `run-as` other than `image` and id 0, asks `podman info` for
+2. for a numeric `runAs` other than `default` and id 0, asks `podman info` for
    your uid and gid maps and refuses an id outside them, with the `usermod`
    line for a range no other user holds and `podman system migrate`.
 
@@ -242,7 +246,15 @@ random only when the deployment has no secret at all.
 solmq-conn-util remove --platform kubernetes -e env.yaml [--no-prompt]
 ```
 
-Tears down what `deploy` created, after asking:
+Tears down what `deploy` created, after asking. It derives what to delete from
+the keys the env file states: nothing is rendered, no check runs, no credential
+is resolved, no store opened and no workflow read, so a file holding just the
+names is enough and a value `validate` would refuse elsewhere does not stop it
+([commands.md](commands.md#what-each-command-reads-from-envyaml)). Each object
+is the one `deploy` builds from those keys, under the name it derives, never
+found by label, and one that is not there is not an error. A part the file
+leaves out is left out, so a file other than the one used to deploy removes
+what that file names, and an object it does not name stays.
 
 ```text
 remove kubernetes: this tears down deployment solmq-connector in namespace prod -- continue? [y/N]
@@ -252,19 +264,37 @@ Anything but `y`/`yes` exits 0 having touched nothing. `--no-prompt` answers
 yes to both questions and is required when stdin is not a terminal for the first;
 the namespace question never fails a remove (below).
 
-- kubernetes: pipes the manifest set, minus the Namespace, to `<command>
-  delete -f - --ignore-not-found`, in reverse order. Secrets the tool owns are
-  deleted by name; nothing is resolved. Then the namespace gate runs, in this
-  order, and nothing in it fails the remove (exit 0 throughout; the namespace is
-  kept with a message):
+- kubernetes: `kubernetes.namespace` must be stated (exit 2 otherwise, before
+  the question): it is where the instance was deployed. Then one names-only list goes to `<command>
+  delete -f - --ignore-not-found`, after `auth can-i delete` of exactly its
+  kinds, in this order:
+
+  | Object | Deleted when the file states |
+  |---|---|
+  | Service `<name>` | `kubernetes.service.ports` with a port |
+  | Deployment `<name>` | always |
+  | claim `<name>-libs`, then its PersistentVolume | `kubernetes.libs.pvc.create`; the volume when that block names `nfs` |
+  | Secret `<name>-image-pull` | a registry account in `image` (`user`, `pass`, `userEnv`, `passEnv`) |
+  | Secret `<name>-stores` | a `tls.stores` entry the tool holds (`create` or `existing.pkcs12`) |
+  | Secret `<name>-credentials` | a credential: a connection's username or password, the leader-election session's, a management user's or a store's password |
+  | ConfigMap `<name>-config` | always |
+
+  A Secret named in `secrets.credentials.existing`,
+  `secrets.imagePull.existing` or a store's `existing.secret.name` is yours and
+  never deleted. When every
+  credential is stated in a workflow file, which remove does not read, the
+  credentials Secret is not in the list and stays (and keeps the namespace).
+  No Namespace is in the list. Then the namespace
+  gate runs, in this order, and nothing in it fails the remove (exit 0
+  throughout; the namespace is kept with a message):
   1. the cluster namespaces (`default`, `kube-system`, `kube-public`,
      `kube-node-lease`) are never removed;
   2. what is left in the namespace is listed in one `get`
      (`all,persistentvolumeclaims,secrets,configmaps`). A listing that fails or
      cannot be read keeps the namespace. Anything the release does not own is kept
-     and the occupants listed, on every path; the release's own objects are
-     matched by kind and name, with what they own, so a ConfigMap that merely
-     shares the Deployment's name is an occupant;
+     and the occupants listed, on every path; the release's own objects -- the
+     set just deleted -- are matched by kind and name, with what they own, so a
+     ConfigMap that merely shares the Deployment's name is an occupant;
   3. `auth can-i delete namespaces` is asked before the question, so nobody is
      asked and then refused; a refusal, or no answer, keeps the namespace with a
      warning;
@@ -272,10 +302,17 @@ the namespace question never fails a remove (below).
      `--no-prompt` answers it. With no terminal and no `--no-prompt` the
      namespace is kept with a warning that names the flag; a "no" keeps it;
   5. `delete namespace <ns>`; if it fails the namespace is kept with a warning.
-- docker: `compose down` against the configured project. Store secrets are
-  handed to compose as placeholders, so no store source is needed.
-- podman: stops the unit, removes it, reloads systemd, then removes every
-  secret the unit or the spec mounted.
+- docker: `compose down` against `projectName`, with a compose file naming only
+  the project and the `name` service; no credential or store source is needed.
+  A `projectName` that is not a compose project name exits 2 before the
+  question.
+- podman: reads the deployed unit, stops it, removes it, reloads systemd, then
+  removes by name the secrets env.yaml names (each credential's, the
+  `application.yml` and status-script secrets, the logback one with
+  `logging.syslog`, one per `tls.stores` entry the tool holds) and every secret
+  the unit mounted, each once. With the unit already gone, a credential stated
+  only in a workflow file is not known and its secret stays (`podman secret ls`
+  lists it).
 
 ## 6. start, stop, restart
 
@@ -289,7 +326,7 @@ solmq-conn-util restart --platform kubernetes -e env.yaml
 | docker | `docker stop <name>` | `docker start <name>` | `docker restart <name>` |
 | podman | `systemctl [--user] stop` | `start` | `restart` |
 
-They read only the section's names and `command:`. Nothing is rendered, no
+They read only the section's names and command line. Nothing is rendered, no
 credential resolved, no store opened. `restart` is how the connector picks up a
 rotated store or a changed `application.yml` where `deploy` does not restart it.
 
@@ -356,7 +393,7 @@ compose project / container; or the container alone).
 
 | Line | From |
 |---|---|
-| `leader-election mode` | `env.yaml` |
+| `leader-election mode` | `env.yaml`, `leaderElection.mode` |
 | `leader-election state` | `/actuator/leaderelection`: `active` or `standby` |
 | `health` | `/actuator/health`: `UP`, or the status plus a `health-detail` line with the raw document. Once a `connections` block names the failing binder, that line is shown under `-d` only |
 | `connections` | `/actuator/health`: one row per binder with its status and the first line of its error. Shown only when a binder is not `UP`, and then only those binders. `-d` lists every binder |
@@ -392,7 +429,7 @@ from an older release reports no connections until it is redeployed.
   slot empty gets a note.
 - An instance that cannot be reached still gets a block, with the failure as a
   `status:` line.
-- On docker, a compose project that differs from `project-name` in `env.yaml`
+- On docker, a compose project that differs from `projectName` in `env.yaml`
   gets a note, since `remove` would then miss the stack.
 
 ### 7.3 Installing the status script

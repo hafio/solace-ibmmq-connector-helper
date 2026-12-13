@@ -29,7 +29,7 @@ const validateCertificateKey = "SSL_VALIDATE_CERTIFICATE"
 // connection's api-properties, which warn once, on the connection.
 type postureSite struct {
 	file  string
-	label string // what the finding opens with: "connections.edge", "source", "leader-election session"
+	label string // what the finding opens with: "connections.edge", "source", "leaderElection session"
 	side  spec.Side
 	conn  string // the connection's name for a connections.<name> site, else ""
 }
@@ -116,7 +116,7 @@ func postureSites(wfs []spec.Workflow, d *spec.Defaults) []postureSite {
 		}
 	}
 	if sess := inlineSession(d); sess != nil {
-		out = append(out, postureSite{file: fileEnv, label: "leader-election session", side: *sess})
+		out = append(out, postureSite{file: fileEnv, label: "leaderElection session", side: *sess})
 	}
 	return out
 }
@@ -198,7 +198,7 @@ func checkValidatePosture(add, warn func(string, string, ...any), wfs, resolved 
 				shared = append(shared, fmt.Sprintf("every workflow side on this connection (%d)", n))
 			}
 			if st.conn != "" && st.conn == leaderRef {
-				shared = append(shared, "the leader-election session")
+				shared = append(shared, "the leaderElection session")
 			}
 			suffix := ""
 			if len(shared) > 0 {
@@ -288,5 +288,5 @@ func checkSessionPosture(warn func(string, string, ...any), resolved []spec.Work
 	if statedOff(*sess) {
 		sessVerb, sidesVerb = "does not validate", "validate"
 	}
-	warn(fileEnv, "the leader-election session %s the broker certificate, but the workflow sides on the same broker connection (%s) %s it; the session is configured separately -- set %s the same way in the session's api-properties, or use leader-election conn-ref so it follows the connection", sessVerb, strings.Join(list, ", "), sidesVerb, validateCertificateKey)
+	warn(fileEnv, "the leaderElection session %s the broker certificate, but the workflow sides on the same broker connection (%s) %s it; the session is configured separately -- set %s the same way in the session's api-properties, or use leaderElection.conn-ref so it follows the connection", sessVerb, strings.Join(list, ", "), sidesVerb, validateCertificateKey)
 }

@@ -116,17 +116,15 @@ kubernetes section:
 
 ```yaml
 kubernetes:
-  command: kubectl                 # or "oc", or "kubectl --context prod"
-  deployment:
-    name: solmq-connector
-    namespace: solace-connectors
-    resources:
-      cpu: "1"
-      memory: 1Gi
-  secrets:
-    credentials:
-      create: true
+  cli: kubectl                     # or oc; add context: prod for another context
+  name: solmq-connector
+  namespace: solace-connectors
+  resources:
+    cpu: "1"
+    memory: 1Gi
 ```
+
+The tool builds the credentials Secret from the credentials the spec names.
 
 The smallest docker or podman section:
 
@@ -187,5 +185,7 @@ workflows run. Both are in
 - [configuration.md](configuration.md): every `env.yaml` and workflow key.
 - [operations.md](operations.md): every verb, flag and exit code.
 - [troubleshooting.md](troubleshooting.md): known pitfalls and upgrade notes.
+- [migration.md](migration.md): moving an `env.yaml` from the previous
+  release.
 - [commands.md](commands.md): the generated command reference, with an example
   per command.

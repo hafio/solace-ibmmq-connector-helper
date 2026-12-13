@@ -39,19 +39,19 @@ type Side struct {
 	// resolve to a stable secret name, mounted as a file under /run/secrets.
 	Host          string
 	MsgVPN        string
-	ClientUser    string `expand:"no"` // credential: out of scope (rule 5)
-	ClientUserEnv string `expand:"no"` // names a host var; expanding it would defeat the -env indirection
-	ClientPass    string `expand:"no"` // credential: out of scope (rule 5)
-	ClientPassEnv string `expand:"no"` // names a host var; expanding it would defeat the -env indirection
+	ClientUser    string
+	ClientUserEnv string
+	ClientPass    string
+	ClientPassEnv string
 
 	// MQ connection tuple.
 	ConnName     string
 	QueueManager string
 	Channel      string
-	User         string `expand:"no"` // credential: out of scope (rule 5)
-	UserEnv      string `expand:"no"` // names a host var; expanding it would defeat the -env indirection
-	Password     string `expand:"no"` // credential: out of scope (rule 5)
-	PasswordEnv  string `expand:"no"` // names a host var; expanding it would defeat the -env indirection
+	User         string
+	UserEnv      string
+	Password     string
+	PasswordEnv  string
 	TLS          bool
 	Cipher       string
 

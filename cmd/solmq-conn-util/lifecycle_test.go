@@ -23,7 +23,7 @@ func TestLifecycleVerbsActInPlace(t *testing.T) {
 		write(t, dir, "10.yaml", tlsWF)
 		return filepath.Join(dir, "env.yaml")
 	}
-	kube := strings.Replace(kubeEnv, "namespace: solace-connectors\n", "namespace: solace-connectors\n    replicas: 2\n", 1)
+	kube := strings.Replace(kubeEnv, "namespace: solace-connectors\n", "namespace: solace-connectors\n  replicas: 2\n", 1)
 	for _, c := range []struct {
 		verb, platform, section string
 		want                    [][]string
@@ -99,6 +99,35 @@ func TestLifecycleVerbsRefuseBeforeActing(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "docker-compose.yml")); !os.IsNotExist(err) {
 		t.Errorf("a lifecycle verb writes no compose file: %v", err)
+	}
+}
+
+// A key only the shared module's check refuses -- here an imagePullPolicy no
+// Kubernetes knows -- does not stop stop, which reads the names alone, while
+// deploy, which runs that check, refuses it naming the key before anything runs.
+func TestStopRunsPastAKeyDeployRefuses(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "env.yaml", sharedEnv+kubeEnv+"  imagePullPolicy: sometimes\n")
+	write(t, dir, "10.yaml", validWF)
+	env := filepath.Join(dir, "env.yaml")
+
+	f := useFakeRunner(t)
+	code, stderr := runKube(t, testApp(f), env, "stop")
+	if code != 0 {
+		t.Fatalf("stop: exit=%d, want 0\n%s", code, stderr)
+	}
+	scale := []string{"kubectl", "scale", "deployment/solmq-connector", "-n", "solace-connectors", "--replicas=0"}
+	if len(f.calls) != 2 || !reflect.DeepEqual(f.calls[1].argv, scale) {
+		t.Errorf("stop: calls = %+v, want the probe then %v", f.calls, scale)
+	}
+
+	f = useFakeRunner(t)
+	code, stderr = runKube(t, testApp(f), env, "deploy")
+	if code != 2 || !strings.Contains(stderr, "kubernetes.imagePullPolicy") {
+		t.Errorf("deploy: exit=%d, want 2 naming kubernetes.imagePullPolicy:\n%s", code, stderr)
+	}
+	if len(f.calls) != 0 {
+		t.Errorf("deploy: nothing may run, got %+v", f.calls)
 	}
 }
 

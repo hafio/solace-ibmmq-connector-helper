@@ -93,17 +93,18 @@ func TestTLSConfigStoreLookup(t *testing.T) {
 
 // TestParseTLSIsStrict pins rawTLS.UnmarshalYAML: tls takes only stores:, each
 // store, create: block, key entry and existing: block only their own keys in
-// their own shapes, and the retired single truststore/keystore and a store's
-// retired file/type fail loud instead of being dropped -- a dropped store would
-// leave connections trusting the JVM default store while env.yaml says
-// otherwise.
+// their own shapes -- the strict decode stops at the custom unmarshaler, so
+// these checks are the block's own. A retired key (the single truststore or
+// keystore, a store's file or type) is refused like any unknown key; a dropped
+// store would leave connections trusting the JVM default store while env.yaml
+// says otherwise.
 func TestParseTLSIsStrict(t *testing.T) {
 	for _, c := range []struct{ name, y, want string }{
-		{"retired truststore", "tls:\n  truststore:\n    file: t.jks\n", "tls.truststore is no longer read"},
-		{"retired keystore", "tls:\n  keystore:\n    file: k.jks\n", "tls.keystore is no longer read"},
+		{"retired truststore", "tls:\n  truststore:\n    file: t.jks\n", "tls.truststore is not a key: tls takes only stores:"},
+		{"retired keystore", "tls:\n  keystore:\n    file: k.jks\n", "tls.keystore is not a key"},
 		{"unknown key", "tls:\n  storez: {}\n", "tls.storez is not a key"},
-		{"retired file", "tls:\n  stores:\n    mq-ca:\n      file: t.jks\n", "tls.stores.mq-ca.file is no longer read: name a PKCS12 you provide with existing: {pkcs12: <file>}, or one a kubernetes Secret holds with existing: {secret: {name: <Secret>}}, or have the tool build one with create:"},
-		{"retired type", "tls:\n  stores:\n    mq-ca:\n      type: JKS\n", "tls.stores.mq-ca.type is no longer read"},
+		{"retired file", "tls:\n  stores:\n    mq-ca:\n      file: t.jks\n", "tls.stores.mq-ca.file is not a store key: a store takes password or password-env, and create: and/or existing:"},
+		{"retired type", "tls:\n  stores:\n    mq-ca:\n      type: JKS\n", "tls.stores.mq-ca.type is not a store key"},
 		{"unknown store key", "tls:\n  stores:\n    mq-ca:\n      passwrd-env: X\n", "tls.stores.mq-ca.passwrd-env is not a store key: a store takes password or password-env, and create: and/or existing:"},
 		{"existing not a mapping", "tls:\n  stores:\n    mq-ca:\n      existing: ./t.p12\n", "tls.stores.mq-ca.existing must be a mapping holding pkcs12: <file> and/or secret: {name, key}, got a scalar"},
 		{"unknown existing key", "tls:\n  stores:\n    mq-ca:\n      existing:\n        file: ./t.p12\n", "tls.stores.mq-ca.existing.file is not an existing key"},
@@ -183,6 +184,34 @@ func TestParseCreateBlock(t *testing.T) {
 	}
 	if d.TLS.Store("bare").Created() {
 		t.Error("create: with nothing in it must decode as no create block")
+	}
+}
+
+// TestParseCertAliases pins checkCertAliases, the check of create.certs'
+// own keys when it is a mapping of alias: file: each alias a plain, non-empty
+// name, listed once -- the PKCS12 writer keys its entries by alias, so a second
+// one would replace the first. Each refusal names the store. A list has no
+// aliases to check.
+func TestParseCertAliases(t *testing.T) {
+	for _, c := range []struct{ name, certs, want string }{
+		{"an alias that is a list", "          ? - a\n          : ./a.pem\n", "tls.stores.mq-ca.create.certs has an alias that is not a plain name (a list)"},
+		{"an alias that is a mapping", "          ? a: b\n          : ./a.pem\n", "tls.stores.mq-ca.create.certs has an alias that is not a plain name (a mapping)"},
+		{"an empty alias", "          \"\": ./a.pem\n", "tls.stores.mq-ca.create.certs has an alias that is not a plain name (a scalar)"},
+		{"an alias given twice", "          root: ./a.pem\n          root: ./b.pem\n", `tls.stores.mq-ca.create.certs lists the alias "root" twice`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := ParseDefaults([]byte("tls:\n  stores:\n    mq-ca:\n      create:\n        certs:\n" + c.certs))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("err = %v, want it to contain %q", err, c.want)
+			}
+		})
+	}
+	d, err := ParseDefaults([]byte("tls:\n  stores:\n    mq-ca:\n      create:\n        certs:\n          root: ./a.pem\n          inter: ./b.pem\n"))
+	if err != nil {
+		t.Fatalf("distinct aliases must parse: %v", err)
+	}
+	if got := d.TLS.Store("mq-ca").Create.Certs; !got.Named || len(got.Items) != 2 || got.Items[1] != (CertSource{Name: "inter", File: "./b.pem"}) {
+		t.Errorf("certs = %+v", got)
 	}
 }
 

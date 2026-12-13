@@ -21,9 +21,13 @@ const (
 // checkTransforms validates every workflow's transforms: the transform: block,
 // the deprecated transform-headers: block, and every transform-looking key
 // found anywhere a transform is not read (spec.Workflow.MisplacedTransforms,
-// spec.Defaults.MisplacedTransforms). Both files decode without KnownFields,
-// so a transform-header: typo or a transform: nested under a side would
-// otherwise vanish, and the connector would start and run without it.
+// spec.Defaults.MisplacedTransforms). A workflow file decodes without
+// KnownFields, and env.yaml's solace:, mq: and leaderElection.session blocks
+// keep every other key as a connector property, so a transform-header: typo or
+// a transform: nested under a side would otherwise vanish, and the connector
+// would start and run without it. Anywhere else in env.yaml the strict decode
+// refuses the key before this check runs -- at the top level and directly under
+// a connection with these same words (spec.MisplacedTransformText).
 //
 // Both blocks are passed through verbatim, so only their shape is checked --
 // the SpEL is the connector's to evaluate. A key this tool does not know is a
@@ -35,7 +39,7 @@ const (
 // that uses it keeps deploying; validate is where it is asked to move.
 func checkTransforms(add, warn func(string, string, ...any), wfs []spec.Workflow, d *spec.Defaults, lint bool) {
 	for _, p := range d.MisplacedTransforms {
-		add(fileEnv, "%s is not read here: a transform belongs to one workflow, so write transform: (or the deprecated transform-headers:) at the top level of each workflow file it applies to", p)
+		add(fileEnv, "%s", spec.MisplacedTransformText(p))
 	}
 	for _, wf := range wfs {
 		for _, p := range wf.MisplacedTransforms {

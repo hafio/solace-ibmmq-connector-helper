@@ -229,9 +229,9 @@ func Build(wfs []spec.Workflow, d *spec.Defaults, opts Opts) (*Model, []string) 
 		}
 	}
 
-	// The defaults blocks are read once: a managed key in mq-defaults is reported
-	// once, not per binder (solace-defaults is left as written, as it always was).
-	mqDefaults := dropManaged(nodeToProps(d.MQDefaults), spec.SystemMQ, &warns, "mq-defaults")
+	// The defaults blocks are read once: a managed key in mqDefaults is reported
+	// once, not per binder (solaceDefaults is left as written, as it always was).
+	mqDefaults := dropManaged(nodeToProps(d.MQDefaults), spec.SystemMQ, &warns, "mqDefaults")
 	for _, a := range accs {
 		switch a.kind {
 		case spec.SystemSolace:
@@ -392,7 +392,7 @@ func binderOwner(name string) string { return fmt.Sprintf("binder %q", name) }
 
 // leaderSessionOwner is the passthrough-warning label for the leader-election
 // management session, which has no binder name to quote.
-const leaderSessionOwner = "leader-election session"
+const leaderSessionOwner = "leaderElection session"
 
 func isTCPS(host string) bool { return strings.HasPrefix(host, "tcps://") }
 
@@ -442,7 +442,7 @@ func buildBundle(a *acc, d *spec.Defaults, secretRef secretFn) *Bundle {
 // buildLeaderElection assembles the leader-election model for active_active /
 // active_standby (nil for standalone/absent). The management session carries the
 // same key set as a Solace binder -- the connector documents session.* as the
-// same interface as solace.java.* -- so solace-defaults, the connection's own
+// same interface as solace.java.* -- so solaceDefaults, the connection's own
 // other keys and its verbatim api-properties land here too, on top of the
 // wiring of the stores the session selects.
 func buildLeaderElection(d *spec.Defaults, secretRef secretFn, names leaderNameFn, warns *[]string) *LeaderElectionModel {

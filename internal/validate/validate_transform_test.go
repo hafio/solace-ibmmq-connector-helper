@@ -98,7 +98,7 @@ func TestTransformHeadersWarnings(t *testing.T) {
 func TestMisplacedTransformsAreErrors(t *testing.T) {
 	wfs := wfOK()
 	wfs[0].MisplacedTransforms = []string{"source.solace.transform-headers", "source.solace.transform", "transform-header", "transform-payload", "target.mq.transform-payloads"}
-	d := &spec.Defaults{MisplacedTransforms: []string{"connections.sol.transform-headers", "transform"}}
+	d := &spec.Defaults{MisplacedTransforms: []string{"connections.sol.solace.transform-headers", "leaderElection.session.transform"}}
 	errs, _ := Run(Context{Workflows: wfs, Defaults: d})
 
 	for _, c := range []struct{ file, want string }{
@@ -107,8 +107,8 @@ func TestMisplacedTransformsAreErrors(t *testing.T) {
 		{"x.yaml", "transform-header is not a key: a workflow file's transforms are written transform: (current) or transform-headers: (deprecated) at the top level of this file"},
 		{"x.yaml", "transform-payload is not read by this tool: payload transforms are written as target['payload'] expressions in a transform: block"},
 		{"x.yaml", "target.mq.transform-payloads is not read by this tool"},
-		{fileEnv, "connections.sol.transform-headers is not read here: a transform belongs to one workflow, so write transform: (or the deprecated transform-headers:)"},
-		{fileEnv, "transform is not read here: a transform belongs to one workflow"},
+		{fileEnv, "connections.sol.solace.transform-headers is not read here: a transform belongs to one workflow, so write transform: (or the deprecated transform-headers:) at the top level of each workflow file it applies to"},
+		{fileEnv, "leaderElection.session.transform is not read here: a transform belongs to one workflow"},
 	} {
 		found := false
 		for _, e := range errs {

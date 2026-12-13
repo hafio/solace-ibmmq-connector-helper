@@ -23,12 +23,14 @@ import (
 
 	"github.com/hafio/go-deploy-utility/confirm"
 	"github.com/hafio/go-deploy-utility/containercli"
+	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"github.com/hafio/go-deploy-utility/notice"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 	gduwatch "github.com/hafio/go-deploy-utility/watch"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/certfixture"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/dockergen"
+	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/libs"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/runner"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
@@ -122,28 +124,25 @@ timezone: UTC
 `
 
 // kubeEnv is a minimal-but-valid kubernetes: section for the deploy/remove/
-// platform-resolution seam tests -- a safe command, the fields checkKube
-// requires, and the credentials Secret any referenced credential needs.
+// platform-resolution seam tests -- a safe cli and the two names the module's
+// check requires. The credentials Secret needs no key: the tool builds it from
+// the credentials the workflows reference.
 const kubeEnv = `
 kubernetes:
-  command: kubectl
-  deployment:
-    name: solmq-connector
-    namespace: solace-connectors
-  secrets:
-    credentials:
-      create: true
+  cli: kubectl
+  name: solmq-connector
+  namespace: solace-connectors
 `
 
-// kubeEnvUnsafeCommand mirrors kubeEnv but with a command containing a shell
-// metacharacter -- it reaches the CLI and is refused by the shared command
-// guard (execguard.Check), at validate and again at runner.ParseCommand.
+// kubeEnvUnsafeCommand mirrors kubeEnv but with a cli containing a shell
+// metacharacter -- the module's check of kubernetes.cli refuses it at validate
+// and deploy, and the command guard (runner.ParseCommand) on the verbs that skip
+// that check, before anything reaches the runner.
 const kubeEnvUnsafeCommand = `
 kubernetes:
-  command: "kubectl; rm -rf /"
-  deployment:
-    name: solmq-connector
-    namespace: solace-connectors
+  cli: "kubectl; rm -rf /"
+  name: solmq-connector
+  namespace: solace-connectors
 `
 
 // ---- generic fixture helpers ---------------------------------------------------
@@ -472,6 +471,47 @@ func TestExitCodeContract(t *testing.T) {
 	}
 }
 
+// TestFailFastPrintsEverySharedProblemOrTheFirst pins how a command other than
+// validate stops on bad config, always with exit 2: when the first issue is one
+// of the module's check (Shared, which validate.Run puts first), every Shared
+// issue is printed and the tool's own findings are not; otherwise the first
+// issue alone.
+func TestFailFastPrintsEverySharedProblemOrTheFirst(t *testing.T) {
+	own1 := validate.Issue{File: "10.yaml", Msg: "own one"}
+	own2 := validate.Issue{File: "10.yaml", Msg: "own two"}
+	shared1 := validate.Issue{File: "env.yaml", Msg: "shared one", Shared: true}
+	shared2 := validate.Issue{File: "env.yaml", Msg: "shared two", Shared: true}
+	for _, c := range []struct {
+		name   string
+		errs   []validate.Issue
+		want   []string
+		absent []string
+	}{
+		{"shared first: every shared problem", []validate.Issue{shared1, shared2, own1},
+			[]string{"error: env.yaml: shared one\n", "error: env.yaml: shared two\n"}, []string{"own one"}},
+		{"own first: the first alone", []validate.Issue{own1, own2, shared1},
+			[]string{"error: 10.yaml: own one\n"}, []string{"own two", "shared one"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			code := -1
+			stderr := captureStderr(t, func() { code = failFast(c.errs) })
+			if code != 2 {
+				t.Errorf("exit = %d, want 2", code)
+			}
+			for _, w := range c.want {
+				if !strings.Contains(stderr, w) {
+					t.Errorf("stderr should carry %q, got:\n%s", w, stderr)
+				}
+			}
+			for _, a := range c.absent {
+				if strings.Contains(stderr, a) {
+					t.Errorf("stderr must not carry %q, got:\n%s", a, stderr)
+				}
+			}
+		})
+	}
+}
+
 // TestAutoCompleteDispatchPrintsScript covers the success path the exit-code
 // table cannot: every modeled shell exits 0, writes its script to stdout
 // (never a file), and never reaches the runner -- rendering is compiled-in, so
@@ -585,13 +625,14 @@ func TestDispatchHandlersMatchModel(t *testing.T) {
 }
 
 // TestPlatformMapsCoverThreeNames guards every platform-keyed map in this file
-// (generate's platform fallback, deploy/remove's platform dispatch) against the
-// same platformNames list resolvePlatform validates --platform against, so a
-// platform added to one and not the other fails here instead of drifting
-// silently.
+// (generate's platform fallback, deploy's and remove's platform dispatch)
+// against the same platformNames list resolvePlatform validates --platform
+// against, so a platform added to one and not the other fails here instead of
+// drifting silently.
 func TestPlatformMapsCoverThreeNames(t *testing.T) {
 	assertSameNameSet(t, "generate platform renderer", nameSet(platformNames), keySet(platformGenerators))
-	assertSameNameSet(t, "deploy/remove platform handler", nameSet(platformNames), keySet(actTargets))
+	assertSameNameSet(t, "deploy platform handler", nameSet(platformNames), keySet(actTargets))
+	assertSameNameSet(t, "remove platform handler", nameSet(platformNames), keySet(removeTargets))
 }
 
 func nameSet(names []string) map[string]bool {
@@ -843,27 +884,40 @@ func TestRemoveKubernetesSeamHappyPath(t *testing.T) {
 	if code := dispatch([]string{"remove", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 0 {
 		t.Fatalf("exit=%d", code)
 	}
-	if len(f.calls) != kubeProbes+4 {
-		t.Fatalf("want %d calls (probes, delete, listing, delete probe, namespace delete), got %d: %+v", kubeProbes+4, len(f.calls), f.calls)
+	if len(f.calls) != removeProbes+4 {
+		t.Fatalf("want %d calls (probes, delete, listing, delete probe, namespace delete), got %d: %+v", removeProbes+4, len(f.calls), f.calls)
 	}
-	// The teardown asks delete of every kind it deletes, including the stores
-	// Secret it always names; the Service is not enabled, so it is not asked.
-	for i, resource := range []string{"deployments", "configmaps", "secrets"} {
+	// The teardown asks delete of exactly the kinds it deletes, in the order the
+	// objects appear (gen.KubernetesRemoveSet): kubeEnv names the instance and its
+	// namespace and nothing else, so the Deployment and the ConfigMap.
+	for i, resource := range []string{"deployments", "configmaps"} {
 		want := []string{"kubectl", "auth", "can-i", "delete", resource, "-n", "solace-connectors"}
 		if !reflect.DeepEqual(f.calls[i].argv, want) {
 			t.Errorf("probe %d argv = %v, want %v", i, f.calls[i].argv, want)
 		}
 	}
-	want := []string{"kubectl", "delete", "-f", "-", "--ignore-not-found"}
-	if !reflect.DeepEqual(f.calls[kubeProbes].argv, want) {
-		t.Errorf("argv = %v, want %v", f.calls[kubeProbes].argv, want)
+	del := f.calls[removeProbes]
+	if want := []string{"kubectl", "delete", "-f", "-", "--ignore-not-found"}; !reflect.DeepEqual(del.argv, want) {
+		t.Errorf("argv = %v, want %v", del.argv, want)
+	}
+	// What is deleted goes by kind and derived name alone, never by label, and a
+	// name that is not there is no error (--ignore-not-found).
+	if got := teardownObjects(del.stdin); !reflect.DeepEqual(got, kubeTeardownObjects) {
+		t.Errorf("the teardown deletes %v, want %v:\n%s", got, kubeTeardownObjects, del.stdin)
 	}
 }
 
-// kubeProbes is how many permission probes a deploy or remove of kubeEnv asks before
-// its first write: deployments, configmaps and secrets (kubeEnv enables no Service
-// and no libs claim, and creates the credentials Secret).
+// kubeProbes is how many permission probes a deploy of kubeEnv asks before its
+// first write: deployments, configmaps and secrets (kubeEnv lists no service port
+// and no libs claim, and the credentials of validWF make the tool build the
+// credentials Secret).
 const kubeProbes = 3
+
+// removeProbes is how many a remove of kubeEnv asks: delete of each kind it
+// deletes (gen.KubernetesRemoveSet) -- deployments and configmaps, since kubeEnv
+// states nothing past the names. validWF's credentials are in a workflow, which
+// remove does not read.
+const removeProbes = 2
 
 // yesProbes answers n permission probes with a yes.
 func yesProbes(n int) []queuedResp {
@@ -877,7 +931,7 @@ func yesProbes(n int) []queuedResp {
 // removeResp is the answers a kubernetes remove of kubeEnv reads: its probes, the
 // manifest delete (no output), then rest, the namespace gate's calls.
 func removeResp(rest ...queuedResp) []queuedResp {
-	return append(append(yesProbes(kubeProbes), queuedResp{"", nil}), rest...)
+	return append(append(yesProbes(removeProbes), queuedResp{"", nil}), rest...)
 }
 
 // TestDeployKubernetesProbesOperatorSecrets pins the deploy-time check of a
@@ -938,7 +992,7 @@ func TestDeployKubernetesSeamRejectsUnsafeCommand(t *testing.T) {
 	write(t, dir, "10.yaml", validWF)
 
 	if code := dispatch([]string{"deploy", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, testApp(f)); code != 2 {
-		t.Fatalf("unsafe kubernetes.command should exit 2, got %d", code)
+		t.Fatalf("unsafe kubernetes.cli should exit 2, got %d", code)
 	}
 	if len(f.calls) != 0 {
 		t.Fatalf("nothing must reach the runner when the command is rejected, got %d calls", len(f.calls))
@@ -963,8 +1017,8 @@ func TestRemoveKubernetesSeamPromptsBeforeTearingDown(t *testing.T) {
 			}
 			// The same answer approves the namespace question too, so every call
 			// happens: probes, delete, listing, delete probe, namespace delete.
-			if len(f.calls) != kubeProbes+4 {
-				t.Fatalf("want %d calls, got %d: %+v", kubeProbes+4, len(f.calls), f.calls)
+			if len(f.calls) != removeProbes+4 {
+				t.Fatalf("want %d calls, got %d: %+v", removeProbes+4, len(f.calls), f.calls)
 			}
 		})
 	}
@@ -1017,8 +1071,8 @@ func TestRemoveNoPromptSkipsThePromptEntirely(t *testing.T) {
 	}
 	// Neither question is asked, and the empty namespace goes with it:
 	// probes, delete, listing, delete probe, namespace delete.
-	if len(f.calls) != kubeProbes+4 {
-		t.Fatalf("want %d calls, got %d: %+v", kubeProbes+4, len(f.calls), f.calls)
+	if len(f.calls) != removeProbes+4 {
+		t.Fatalf("want %d calls, got %d: %+v", removeProbes+4, len(f.calls), f.calls)
 	}
 	if out.Len() != 0 {
 		t.Errorf("--no-prompt must not prompt at all, got %q", out.String())
@@ -1097,14 +1151,13 @@ func TestRemovePromptNamesWhatItWillDestroy(t *testing.T) {
 
 // TestRemoveTargetDescriptions covers removeTarget directly, including the
 // branches the end-to-end tests cannot reach: a section-less env (guards, since
-// resolvePlatform demands the section for deploy/remove) and a namespace-less
-// deployment (which validate rejects moments later, so the prompt is the only
-// place it can surface).
+// resolvePlatform demands the section for deploy/remove). A namespace-less
+// kubernetes file never reaches the question (TestRemoveKubernetesNeedsTheNamespace).
 func TestRemoveTargetDescriptions(t *testing.T) {
 	kube := func(name, ns string) *spec.Env {
 		e := &spec.Env{Kubernetes: &spec.Kubernetes{}}
-		e.Kubernetes.Deployment.Name = name
-		e.Kubernetes.Deployment.Namespace = ns
+		e.Kubernetes.Name = name
+		e.Kubernetes.Namespace = ns
 		return e
 	}
 	for _, c := range []struct {
@@ -1114,12 +1167,11 @@ func TestRemoveTargetDescriptions(t *testing.T) {
 		want     string
 	}{
 		{"kube with namespace", "kubernetes", kube("solmq", "prod"), "deployment solmq in namespace prod"},
-		{"kube without namespace", "kubernetes", kube("solmq", ""), "deployment solmq in the current namespace"},
 		{"kube section missing", "kubernetes", &spec.Env{}, "the kubernetes deployment"},
 		{"kube env nil", "kubernetes", nil, "the kubernetes deployment"},
-		{"docker", "docker", &spec.Env{Docker: &spec.Docker{Name: "solmq-conn"}}, "container solmq-conn"},
+		{"docker", "docker", &spec.Env{Docker: &spec.Docker{Docker: envblock.Docker{Name: "solmq-conn"}}}, "container solmq-conn"},
 		{"docker section missing", "docker", &spec.Env{}, "the docker container"},
-		{"podman", "podman", &spec.Env{Podman: &spec.Podman{Name: "solmq-conn"}}, "container solmq-conn and its systemd unit solmq-conn.service"},
+		{"podman", "podman", &spec.Env{Podman: &spec.Podman{Podman: envblock.Podman{Name: "solmq-conn"}}}, "container solmq-conn and its systemd unit solmq-conn.service"},
 		{"podman section missing", "podman", &spec.Env{}, "the podman container"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -1194,8 +1246,8 @@ func TestRemoveTeardownManifestOmitsTheNamespace(t *testing.T) {
 	if code, stderr := runKube(t, a.withRunner(f), env, "remove"); code != 0 {
 		t.Fatalf("exit=%d, want 0\n%s", code, stderr)
 	}
-	if strings.Contains(f.calls[kubeProbes].stdin, "kind: Namespace") {
-		t.Fatalf("a teardown manifest must not carry the namespace:\n%s", f.calls[kubeProbes].stdin)
+	if strings.Contains(f.calls[removeProbes].stdin, "kind: Namespace") {
+		t.Fatalf("a teardown manifest must not carry the namespace:\n%s", f.calls[removeProbes].stdin)
 	}
 	// The namespace goes by its own `delete namespace`, not by a document piped
 	// in, and only after the occupancy check and the permission probe passed.
@@ -1367,22 +1419,22 @@ func TestDeployWaitsForTheRollout(t *testing.T) {
 }
 
 // TestKubernetesProbeSets: every probe of a command is asked before its first write.
-// A deploy asks create, and a remove delete, of each kind the manifest writes, once:
-// the credentials Secret only when created, the Service only when enabled, and the
-// libs claim and its cluster-scoped volume (asked cluster-wide) only for
-// libs.pvc.create. The Namespace is never among them.
+// A deploy asks create of each kind the manifest writes, once: the credentials
+// Secret only when the tool builds it, the Service only when service.ports lists a
+// port, and the libs claim and its cluster-scoped volume (asked cluster-wide) only
+// for libs.pvc.create. A remove asks delete of exactly the kinds it deletes, which
+// it derives from the keys the env file states (gen.KubernetesRemoveSet) -- the
+// workflows' credentials are not among them -- so an identity whose Role covers
+// only what was deployed passes. The Namespace is never among them.
 func TestKubernetesProbeSets(t *testing.T) {
 	const withLibs = `
 kubernetes:
-  command: kubectl
-  deployment:
-    name: solmq-connector
-    namespace: solace-connectors
+  cli: kubectl
+  name: solmq-connector
+  namespace: solace-connectors
   service:
-    enabled: true
-  secrets:
-    credentials:
-      create: true
+    ports:
+      - port: 8090
   libs:
     pvc:
       create:
@@ -1392,10 +1444,9 @@ kubernetes:
 `
 	const theirCreds = `
 kubernetes:
-  command: kubectl
-  deployment:
-    name: solmq-connector
-    namespace: solace-connectors
+  cli: kubectl
+  name: solmq-connector
+  namespace: solace-connectors
   secrets:
     credentials:
       existing: their-creds
@@ -1416,14 +1467,15 @@ kubernetes:
 		deploy, drop []string
 	}{
 		{"credentials secret, no service, no libs", kubeEnv,
-			in("create", "deployments", "configmaps", "secrets"), in("delete", "deployments", "configmaps", "secrets")},
+			in("create", "deployments", "configmaps", "secrets"),
+			in("delete", "deployments", "configmaps")},
 		{"a service and the libs claim with its volume", withLibs,
 			in("create", "deployments", "services", "configmaps", "secrets", "persistentvolumeclaims", "persistentvolumes"),
-			in("delete", "deployments", "services", "configmaps", "secrets", "persistentvolumeclaims", "persistentvolumes")},
+			in("delete", "services", "deployments", "persistentvolumeclaims", "configmaps", "persistentvolumes")},
 		// The credentials Secret is the operator's, so a deploy writes no Secret at
-		// all; a teardown still deletes the stores Secret by name, whose name the
-		// instance owns whether or not an earlier deploy made it.
-		{"no created secret", theirCreds, in("create", "deployments", "configmaps"), in("delete", "deployments", "configmaps", "secrets")},
+		// all, and a teardown deletes none.
+		{"no created secret", theirCreds, in("create", "deployments", "configmaps"),
+			in("delete", "deployments", "configmaps")},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := useFakeRunner(t)
@@ -1486,7 +1538,7 @@ func TestRemoveNamespaceOccupiedLeavesItAlone(t *testing.T) {
 		t.Fatalf("exit=%d, want 0 -- the teardown succeeded", code)
 	}
 	// probes, delete, the occupancy listing -- and nothing after it.
-	if len(q.calls) != kubeProbes+2 {
+	if len(q.calls) != removeProbes+2 {
 		t.Fatalf("the namespace must not be deleted, got %d calls: %+v", len(q.calls), q.calls)
 	}
 	for _, want := range []string{"deployment/billing-api", "statefulset/postgres", "persistentvolumeclaim/billing-data", "leaving namespace"} {
@@ -1520,15 +1572,15 @@ func TestRemoveNamespaceEmptyPromptsSeparately(t *testing.T) {
 			if code, stderr := runKube(t, a.withRunner(q), env, "remove"); code != 0 {
 				t.Fatalf("exit=%d, want 0\n%s", code, stderr)
 			}
-			want := kubeProbes + 3
+			want := removeProbes + 3
 			if c.deleted {
-				want = kubeProbes + 4
+				want = removeProbes + 4
 			}
 			if len(q.calls) != want {
 				t.Fatalf("want %d calls, got %d: %+v", want, len(q.calls), q.calls)
 			}
 			if c.deleted {
-				if got, want := q.calls[kubeProbes+3].argv, []string{"kubectl", "delete", "namespace", "solace-connectors", "--ignore-not-found"}; !reflect.DeepEqual(got, want) {
+				if got, want := q.calls[removeProbes+3].argv, []string{"kubectl", "delete", "namespace", "solace-connectors", "--ignore-not-found"}; !reflect.DeepEqual(got, want) {
 					t.Errorf("the namespace delete = %v, want %v", got, want)
 				}
 			}
@@ -1552,8 +1604,8 @@ func TestRemoveSharesOneReaderAcrossBothQuestions(t *testing.T) {
 	if n := strings.Count(out.String(), "[y/N]"); n != 2 {
 		t.Errorf("want 2 questions asked, got %d: %q", n, out.String())
 	}
-	if len(q.calls) != kubeProbes+4 {
-		t.Fatalf("both answers must be read, want %d calls (probes, delete, listing, delete probe, namespace delete), got %d: %+v", kubeProbes+4, len(q.calls), q.calls)
+	if len(q.calls) != removeProbes+4 {
+		t.Fatalf("both answers must be read, want %d calls (probes, delete, listing, delete probe, namespace delete), got %d: %+v", removeProbes+4, len(q.calls), q.calls)
 	}
 }
 
@@ -1578,7 +1630,7 @@ func TestRemoveNoPromptNeverRemovesAnOccupiedNamespace(t *testing.T) {
 		t.Errorf("--no-prompt must not prompt at all, got %q", out.String())
 	}
 	// probes, delete, listing -- and nothing after it, whatever the flags say.
-	if len(q.calls) != kubeProbes+2 {
+	if len(q.calls) != removeProbes+2 {
 		t.Fatalf("an occupied namespace must never be deleted, got %d calls: %+v", len(q.calls), q.calls)
 	}
 	for _, want := range []string{"deployment/billing-api", "leaving namespace"} {
@@ -1609,14 +1661,14 @@ func TestRemovePlainRunChecksTheNamespace(t *testing.T) {
 	if !strings.Contains(asked, "remove the namespace too?") {
 		t.Errorf("the second question should be about the namespace, got %q", asked)
 	}
-	if len(q.calls) != kubeProbes+4 {
-		t.Fatalf("want %d calls (probes, delete, listing, delete probe, namespace delete), got %d: %+v", kubeProbes+4, len(q.calls), q.calls)
+	if len(q.calls) != removeProbes+4 {
+		t.Fatalf("want %d calls (probes, delete, listing, delete probe, namespace delete), got %d: %+v", removeProbes+4, len(q.calls), q.calls)
 	}
-	if !containsToken(q.calls[kubeProbes+1].argv, nsListTypes) {
-		t.Errorf("call %d should be the occupancy listing, got %v", kubeProbes+1, q.calls[kubeProbes+1].argv)
+	if !containsToken(q.calls[removeProbes+1].argv, nsListTypes) {
+		t.Errorf("call %d should be the occupancy listing, got %v", removeProbes+1, q.calls[removeProbes+1].argv)
 	}
-	if want := []string{"kubectl", "auth", "can-i", "delete", "namespaces", "--all-namespaces"}; !reflect.DeepEqual(q.calls[kubeProbes+2].argv, want) {
-		t.Errorf("call %d should be the delete probe, got %v, want %v", kubeProbes+2, q.calls[kubeProbes+2].argv, want)
+	if want := []string{"kubectl", "auth", "can-i", "delete", "namespaces", "--all-namespaces"}; !reflect.DeepEqual(q.calls[removeProbes+2].argv, want) {
+		t.Errorf("call %d should be the delete probe, got %v, want %v", removeProbes+2, q.calls[removeProbes+2].argv, want)
 	}
 }
 
@@ -1634,7 +1686,7 @@ func TestRemoveNamespaceRefusesClusterNamespaces(t *testing.T) {
 				t.Fatalf("exit=%d, want 0", code)
 			}
 			// Refused before the occupancy listing: the probes and the delete only.
-			if len(q.calls) != kubeProbes+1 {
+			if len(q.calls) != removeProbes+1 {
 				t.Fatalf("%s must be refused without even being listed, got %d calls: %+v", ns, len(q.calls), q.calls)
 			}
 			if !strings.Contains(stderr, "never removed") {
@@ -1652,7 +1704,7 @@ func TestRemoveNamespaceProbeFailureLeavesItAlone(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0 -- the teardown itself succeeded", code)
 	}
-	if len(q.calls) != kubeProbes+2 {
+	if len(q.calls) != removeProbes+2 {
 		t.Fatalf("the namespace must not be deleted after a failed listing, got %d calls", len(q.calls))
 	}
 	if !strings.Contains(stderr, "left in place") {
@@ -1663,12 +1715,12 @@ func TestRemoveNamespaceProbeFailureLeavesItAlone(t *testing.T) {
 // TestRemoveFailedTeardownSkipsTheNamespace: whatever did not come down is still
 // in there, so the namespace is not even considered.
 func TestRemoveFailedTeardownSkipsTheNamespace(t *testing.T) {
-	q := &queueRunner{resp: append(yesProbes(kubeProbes), queuedResp{"boom", fmt.Errorf("denied")})}
+	q := &queueRunner{resp: append(yesProbes(removeProbes), queuedResp{"boom", fmt.Errorf("denied")})}
 	code, _ := runKube(t, testApp(q), kubeFixture(t, kubeEnv), "remove", noPromptFlagName)
 	if code != 1 {
 		t.Fatalf("exit=%d, want 1", code)
 	}
-	if len(q.calls) != kubeProbes+1 {
+	if len(q.calls) != removeProbes+1 {
 		t.Fatalf("a failed teardown must not list or delete the namespace, got %d calls: %+v", len(q.calls), q.calls)
 	}
 }
@@ -1689,23 +1741,33 @@ func TestRemoveKubernetesSeamRejectsUnsafeCommand(t *testing.T) {
 
 // gateKube is the section the direct calls to removeNamespace use.
 func gateKube(ns string) *spec.Kubernetes {
-	k := &spec.Kubernetes{Command: spec.DefaultKubeCommand}
-	k.Deployment.Name = "solmq-connector"
-	k.Deployment.Namespace = ns
+	k := &spec.Kubernetes{}
+	k.CLI = spec.DefaultKubeCommand
+	k.Name = "solmq-connector"
+	k.Namespace = ns
 	return k
 }
 
 // gateBase is the guarded kubectl argv the caller hands the gate.
 var gateBase = []string{"kubectl"}
 
+// gateOwned is what a remove of gateKube with a credential stated deletes, and
+// so what the gate counts as the release's own.
+var gateOwned = []nsgate.Object{
+	{Kind: "Deployment", Name: "solmq-connector"}, {Kind: "Secret", Name: "solmq-connector-credentials"}, {Kind: "ConfigMap", Name: "solmq-connector-config"},
+}
+
 // TestRemoveNamespaceDiscountsWhatTheReleaseOwnsByKind is the live half of the
-// occupancy check, now nsgate's: the objects this release created are passed with
-// their kinds, so the Deployment and what it owns do not count, but another kind of
-// object that merely shares a name does.
+// occupancy check, now nsgate's: the objects the remove deleted are passed with
+// their kinds, so the Deployment and what it owns do not count, but another kind
+// of object that merely shares a name does. An object the env file does not name
+// was not deleted, so it is an occupant even under a derived name: here the
+// credentials Secret, once it is not in the set.
 func TestRemoveNamespaceDiscountsWhatTheReleaseOwnsByKind(t *testing.T) {
 	list := nsList(
 		nsItemJSON("Deployment", "solmq-connector"),
 		nsItemJSON("ConfigMap", "solmq-connector-config"),
+		nsItemJSON("Secret", "solmq-connector-credentials"),
 		`{"kind":"ReplicaSet","metadata":{"name":"solmq-connector-7d4","ownerReferences":[{"kind":"Deployment","name":"solmq-connector"}]}}`,
 		`{"kind":"Pod","metadata":{"name":"solmq-connector-7d4-abc","ownerReferences":[{"kind":"ReplicaSet","name":"solmq-connector-7d4"}]}}`,
 		// Not ours, though the name is: a ConfigMap is not our Deployment.
@@ -1714,7 +1776,7 @@ func TestRemoveNamespaceDiscountsWhatTheReleaseOwnsByKind(t *testing.T) {
 	q := &queueRunner{resp: []queuedResp{{list, nil}}}
 	var code int
 	stderr := captureStderr(t, func() {
-		code = removeNamespace(q, actionOpts{action: "remove", noPrompt: true}, gateKube("prod"), gateBase)
+		code = removeNamespace(q, actionOpts{action: "remove", noPrompt: true}, gateKube("prod"), gateOwned, gateBase)
 	})
 	if code != 0 || len(q.calls) != 1 {
 		t.Fatalf("exit=%d, calls %+v, want 0 and the listing only", code, q.calls)
@@ -1723,30 +1785,71 @@ func TestRemoveNamespaceDiscountsWhatTheReleaseOwnsByKind(t *testing.T) {
 		strings.Contains(stderr, "pod/") || strings.Contains(stderr, "deployment/") {
 		t.Errorf("only the foreign ConfigMap is an occupant, got:\n%s", stderr)
 	}
+
+	q = &queueRunner{resp: []queuedResp{{list, nil}}}
+	stderr = captureStderr(t, func() {
+		removeNamespace(q, actionOpts{action: "remove", noPrompt: true}, gateKube("prod"), gateOwned[:1], gateBase)
+	})
+	if !strings.Contains(stderr, "still holds 3 resource(s)") || !strings.Contains(stderr, "secret/solmq-connector-credentials") ||
+		!strings.Contains(stderr, "configmap/solmq-connector-config") {
+		t.Errorf("an object the remove did not delete is an occupant, got:\n%s", stderr)
+	}
 }
 
 // TestOwnedObjectsCoverEverythingThisReleaseCreates is the safety net behind the
 // occupancy check. The check runs after the teardown, so these objects are
 // normally gone -- but one that has not finished terminating and carries no
 // deletionTimestamp yet must not be mistaken for someone else's workload and
-// keep the namespace alive forever.
+// keep the namespace alive forever. The list remove discounts is the one it
+// deletes (gen.KubernetesRemoveSet), so a file stating every key that makes an
+// object carries them all, with their kinds, under the names deploy gives them.
 func TestOwnedObjectsCoverEverythingThisReleaseCreates(t *testing.T) {
-	// The retired name keys are set on purpose: what the teardown created and
-	// deletes is the derived name, so that -- not the key -- is what is ours.
-	k := &spec.Kubernetes{
-		Secrets: spec.Secrets{
-			Credentials: &spec.CredentialsSecret{Create: &spec.CredCreate{Name: "solmq-creds"}},
-			Stores:      &spec.StoresSecret{Create: &spec.StoreCreate{Name: "solmq-tls"}},
-			ImagePull:   &spec.ImagePullSecret{Name: "solmq-pull", Create: true},
-		},
-		Libs: &spec.Libs{PVC: &spec.LibsPVC{Create: &spec.PVCCreate{Name: "old-libs"}}},
+	const everything = `
+image:
+  name: img
+  tag: "1"
+  user: svc
+  passEnv: REG_PW
+tls:
+  stores:
+    ts:
+      existing:
+        pkcs12: ./t.p12
+connections:
+  sol:
+    solace:
+      host: tcp://b:55555
+      client-password-env: SOL_PW
+kubernetes:
+  name: solmq-connector
+  namespace: prod
+  service:
+    ports:
+    - port: 8090
+  libs:
+    pvc:
+      create:
+        nfs:
+          server: nfs1
+          path: /libs
+`
+	ownedBy := func(env string) map[nsgate.Object]bool {
+		t.Helper()
+		e, err := spec.ParseEnv([]byte(env))
+		if err != nil {
+			t.Fatalf("ParseEnv: %v", err)
+		}
+		set, err := gen.KubernetesRemoveSet(e)
+		if err != nil {
+			t.Fatalf("KubernetesRemoveSet: %v", err)
+		}
+		owned := map[nsgate.Object]bool{}
+		for _, o := range set.Objects {
+			owned[o] = true
+		}
+		return owned
 	}
-	k.Deployment.Name = "solmq-connector"
-
-	owned := map[nsgate.Object]bool{}
-	for _, o := range k.CreatedNames() {
-		owned[nsgate.Object{Kind: o.Kind, Name: o.Name}] = true
-	}
+	owned := ownedBy(everything)
 	for _, want := range []nsgate.Object{
 		{Kind: "Deployment", Name: "solmq-connector"}, {Kind: "Service", Name: "solmq-connector"},
 		{Kind: "ConfigMap", Name: "solmq-connector-config"}, {Kind: "Secret", Name: "solmq-connector-credentials"},
@@ -1754,33 +1857,25 @@ func TestOwnedObjectsCoverEverythingThisReleaseCreates(t *testing.T) {
 		{Kind: "PersistentVolumeClaim", Name: "solmq-connector-libs"},
 	} {
 		if !owned[want] {
-			t.Errorf("CreatedNames should carry %v, got %v", want, owned)
-		}
-	}
-	for _, retired := range []string{"solmq-creds", "solmq-tls", "solmq-pull", "old-libs"} {
-		for o := range owned {
-			if o.Name == retired {
-				t.Errorf("%q is a retired name key the tool never created, so it is not ours, got %v", retired, owned)
-			}
+			t.Errorf("the remove set should carry %v, got %v", want, owned)
 		}
 	}
 
 	// Referenced-but-not-created objects are NOT ours: the operator manages
 	// them, the teardown does not delete them, and their presence is a real
-	// reason to keep the namespace.
-	k2 := &spec.Kubernetes{
-		Secrets: spec.Secrets{
-			Credentials: &spec.CredentialsSecret{Existing: "their-creds"},
-			Stores:      &spec.StoresSecret{Existing: "their-tls"},
-			ImagePull:   &spec.ImagePullSecret{Name: "their-pull"},
-		},
-		Libs: &spec.Libs{PVC: &spec.LibsPVC{Existing: "their-pvc"}},
-	}
-	k2.Deployment.Name = "solmq-connector"
-	for _, o := range k2.CreatedNames() {
-		for _, no := range []string{"their-creds", "their-tls", "their-pull", "their-pvc"} {
-			if o.Name == no {
-				t.Errorf("%q is referenced, not created, so it is not ours to discount", no)
+	// reason to keep the namespace. That holds for an operator Secret that
+	// carries a derived name too.
+	for _, c := range []struct{ creds, pull string }{
+		{"their-creds", "their-pull"},
+		{"solmq-connector-credentials", "solmq-connector-image-pull"},
+	} {
+		env := strings.Replace(everything, "  libs:\n    pvc:\n      create:\n        nfs:\n          server: nfs1\n          path: /libs\n",
+			"  libs:\n    pvc:\n      existing: their-pvc\n  secrets:\n    credentials:\n      existing: "+c.creds+"\n    imagePull:\n      existing: "+c.pull+"\n", 1)
+		for o := range ownedBy(env) {
+			for _, no := range []string{c.creds, c.pull, "their-pvc"} {
+				if o.Name == no {
+					t.Errorf("%q is the operator's, so it is not ours to delete or discount", no)
+				}
 			}
 		}
 	}
@@ -1794,7 +1889,7 @@ func TestRemoveNamespaceWithoutANamespaceSaysSo(t *testing.T) {
 
 	var code int
 	stderr := captureStderr(t, func() {
-		code = removeNamespace(f, actionOpts{action: "remove"}, gateKube(""), gateBase)
+		code = removeNamespace(f, actionOpts{action: "remove"}, gateKube(""), gateOwned, gateBase)
 	})
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
@@ -1821,7 +1916,7 @@ func TestRemoveNamespaceUnreadableProbeLeavesItAlone(t *testing.T) {
 			q := &queueRunner{resp: []queuedResp{{c.out, nil}}}
 			var code int
 			stderr := captureStderr(t, func() {
-				code = removeNamespace(q, actionOpts{action: "remove", noPrompt: true}, gateKube("prod"), gateBase)
+				code = removeNamespace(q, actionOpts{action: "remove", noPrompt: true}, gateKube("prod"), gateOwned, gateBase)
 			})
 			if code != 0 {
 				t.Fatalf("exit=%d, want 0", code)
@@ -1847,7 +1942,7 @@ func TestRemoveNamespaceNonTTYKeepsItNamingTheFlag(t *testing.T) {
 
 	var code int
 	stderr := captureStderr(t, func() {
-		code = removeNamespace(q, actionOpts{action: "remove", prompter: a.prompter}, gateKube("prod"), gateBase)
+		code = removeNamespace(q, actionOpts{action: "remove", prompter: a.prompter}, gateKube("prod"), gateOwned, gateBase)
 	})
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0 -- the teardown succeeded", code)
@@ -1879,7 +1974,7 @@ func TestRemoveNamespaceAsksThePermissionBeforeTheQuestion(t *testing.T) {
 			out := withPrompter(&a, true, "y\n")
 			var code int
 			stderr := captureStderr(t, func() {
-				code = removeNamespace(q, actionOpts{action: "remove", prompter: a.prompter}, gateKube("prod"), gateBase)
+				code = removeNamespace(q, actionOpts{action: "remove", prompter: a.prompter}, gateKube("prod"), gateOwned, gateBase)
 			})
 			if code != 0 {
 				t.Fatalf("exit=%d, want 0", code)
@@ -1909,7 +2004,7 @@ func TestRemoveNamespaceDeleteOutcome(t *testing.T) {
 	q := &queueRunner{resp: []queuedResp{{nsList(), nil}, {"yes\n", nil}, {"namespace \"prod\" deleted", nil}}}
 	var code int
 	stderr := captureStderr(t, func() {
-		code = removeNamespace(q, actionOpts{action: "remove", noPrompt: true}, gateKube("prod"), gateBase)
+		code = removeNamespace(q, actionOpts{action: "remove", noPrompt: true}, gateKube("prod"), gateOwned, gateBase)
 	})
 	if code != 0 || !strings.Contains(stderr, "ok: remove namespace kubernetes") {
 		t.Errorf("a deleted namespace reports ok, exit %d:\n%s", code, stderr)
@@ -1917,7 +2012,7 @@ func TestRemoveNamespaceDeleteOutcome(t *testing.T) {
 
 	q = &queueRunner{resp: []queuedResp{{nsList(), nil}, {"yes\n", nil}, {"Error from server (Forbidden): namespaces \"prod\" is forbidden", errors.New("exit status 1")}}}
 	stderr = captureStderr(t, func() {
-		code = removeNamespace(q, actionOpts{action: "remove", noPrompt: true}, gateKube("prod"), gateBase)
+		code = removeNamespace(q, actionOpts{action: "remove", noPrompt: true}, gateKube("prod"), gateOwned, gateBase)
 	})
 	if code != 0 {
 		t.Fatalf("a failed namespace delete must not fail the remove: exit %d\n%s", code, stderr)
@@ -1938,7 +2033,9 @@ func TestRemoveNamespaceDeleteOutcome(t *testing.T) {
 func TestRemoveNamespaceProbeArgvIsOneQuery(t *testing.T) {
 	q := &queueRunner{resp: []queuedResp{{nsList(nsItemJSON("Deployment", "other")), nil}}}
 
-	captureStderr(t, func() { removeNamespace(q, actionOpts{action: "remove", noPrompt: true}, gateKube("prod"), gateBase) })
+	captureStderr(t, func() {
+		removeNamespace(q, actionOpts{action: "remove", noPrompt: true}, gateKube("prod"), gateOwned, gateBase)
+	})
 	if len(q.calls) != 1 {
 		t.Fatalf("want 1 probe call, got %d", len(q.calls))
 	}
@@ -1995,7 +2092,7 @@ func TestValidateChecksDockerHost(t *testing.T) {
 }
 
 // validate warns, as deploy does, about each host mount the connector could
-// not read: a 0600 docker truststore owned by another uid than its run-as, and
+// not read: a 0600 docker truststore owned by another uid than its runAs, and
 // a rootless podman libs.dir only its owner may enter. Warnings alone exit 0,
 // and nothing is executed. Linux only, like the deploy check.
 func TestValidateWarnsAboutHostMountsTheConnectorCannotRead(t *testing.T) {
@@ -2022,7 +2119,7 @@ func TestValidateWarnsAboutHostMountsTheConnectorCannotRead(t *testing.T) {
 	}
 	runAs := fmt.Sprintf("%d:%d", os.Getuid()+1, os.Getgid()+1)
 	write(t, dir, "env.yaml", sharedEnv+"\ntls:\n  stores:\n    ts:\n      password: ts\n      existing:\n        pkcs12: ./certs/truststore.p12\n"+
-		dockerEnv+"  run-as: \""+runAs+"\"\n"+podmanEnv()+"  libs:\n    dir: ./libs\n")
+		dockerEnv+"  runAs: \""+runAs+"\"\n"+podmanEnv()+"  libs:\n    dir: ./libs\n")
 	write(t, dir, "10.yaml", tlsWF)
 	var code int
 	stderr := captureStderr(t, func() {
@@ -2727,14 +2824,15 @@ func TestDownloadReadsDeployedImageFromEnv(t *testing.T) {
 
 // ---- generate kubernetes / docker / podman ---------------------------------------
 
-// dockerEnv is a minimal-but-valid docker: section (checkContainerTarget needs a
-// DNS-1123 name, a safe command and in-range ports; the image is a top-level key).
+// dockerEnv is a minimal-but-valid docker: section (the module's check needs a
+// docker cli, a name and ports it can parse; the image is a top-level key).
 const dockerEnv = `
 docker:
-  command: docker
+  cli: docker
   name: solmq-conn
-  ports:
-    - 8090
+  network:
+    ports:
+      - 8090
 `
 
 // testHost is the host a podman test runs on unless it says otherwise: an
@@ -2782,41 +2880,15 @@ func podmanQuadletHome(t *testing.T, a *app) string {
 
 // podmanEnv renders a minimal-but-valid podman: section. It names no directory:
 // the unit's comes from the invoking user (see podmanQuadletHome), and
-// everything else the unit mounts comes from podman's secret store.
+// everything else the unit mounts comes from podman's secret store. It names no
+// program either: podman is always podman.
 func podmanEnv() string {
 	return `
 podman:
-  command: podman
   name: solmq-conn
-  ports:
-    - 8090
-`
-}
-
-// podmanEnvChained mirrors podmanEnv but with a chained `lima podman` command:
-// rejected outright (lima is not on the podman allowlist) unless the caller
-// approves it via --allow-command lima, which is the escape-hatch scenario
-// the flag exists for.
-func podmanEnvChained() string {
-	return `
-podman:
-  command: lima podman
-  name: solmq-conn
-  ports:
-    - 8090
-`
-}
-
-// podmanEnvSudo mirrors podmanEnv but with `sudo podman`: a privilege-escalation
-// wrapper, refused whatever --allow-command says. Run `sudo solmq-conn-util`
-// instead.
-func podmanEnvSudo() string {
-	return `
-podman:
-  command: sudo podman
-  name: solmq-conn
-  ports:
-    - 8090
+  network:
+    ports:
+      - 8090
 `
 }
 
@@ -2848,7 +2920,7 @@ func TestGenerateDockerToFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// dockerEnv sets no project-name, so this is the defaulted value, and it is
+	// dockerEnv sets no projectName, so this is the defaulted value, and it is
 	// the document's first line -- the compose project this stack belongs to.
 	if want := "name: \"" + spec.DefaultComposeProject + "\"\n"; !strings.HasPrefix(string(b), want) {
 		t.Errorf("compose must open with %q:\n%s", want, b)
@@ -3223,11 +3295,10 @@ func TestDeployDockerSeamChildEnvCarriesCredentials(t *testing.T) {
 
 // TestDeployDockerWarnsAboutMountsTheConnectorCannotRead pins the deploy-time
 // readability check on docker: a 0600 truststore and a 0600 jar under libs.dir,
-// owned by a uid and gid other than the run-as ones, are each named on stderr
-// with their mode, and the deploy still goes ahead. Both paths are written with
-// ${VAR}s, so the warning has to name the expanded path the compose file
-// mounts. Linux only: elsewhere Docker Desktop's file sharing does not carry
-// the host's modes into the container, so nothing is checked.
+// owned by a uid and gid other than the runAs ones, are each named on stderr
+// with their mode, and the deploy still goes ahead. Linux only: elsewhere Docker
+// Desktop's file sharing does not carry the host's modes into the container, so
+// nothing is checked.
 func TestDeployDockerWarnsAboutMountsTheConnectorCannotRead(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the mount check runs on Linux only")
@@ -3253,16 +3324,14 @@ func TestDeployDockerWarnsAboutMountsTheConnectorCannotRead(t *testing.T) {
 	jar := filepath.Join(libs, "com.ibm.mq.jakarta.client.jar")
 	writeMode(t, jar, 0o600)
 	runAs := fmt.Sprintf("%d:%d", os.Getuid()+1, os.Getgid()+1)
-	t.Setenv("SOLMQ_TEST_CERTS", filepath.Join(dir, "certs"))
-	t.Setenv("SOLMQ_TEST_LIBS", libs)
 	write(t, dir, "env.yaml", sharedEnv+`
 tls:
   stores:
     ts:
       existing:
-        pkcs12: ${SOLMQ_TEST_CERTS}/truststore.jks
+        pkcs12: `+filepath.ToSlash(truststore)+`
       password: ts
-`+dockerEnv+"  libs:\n    dir: ${SOLMQ_TEST_LIBS}\n  run-as: \""+runAs+"\"\n")
+`+dockerEnv+"  libs:\n    dir: "+filepath.ToSlash(libs)+"\n  runAs: \""+runAs+"\"\n")
 	write(t, dir, "10.yaml", tlsWF)
 
 	var code int
@@ -3310,17 +3379,22 @@ func TestRemoveDockerSeam(t *testing.T) {
 			t.Errorf("call %d argv = %v, want %v", i, f.calls[i].argv, w)
 		}
 	}
+	// down reads a file naming the project and the service alone
+	// (dockergen.Teardown), and the child gets no environment: nothing is
+	// rendered and no credential resolved.
+	const teardown = "name: \"solace-ibmmq-connectors\"\nservices:\n  \"solmq-conn\":\n    image: scratch\n    container_name: \"solmq-conn\"\n"
+	if down := f.calls[1]; down.stdin != teardown || len(down.env) != 0 {
+		t.Errorf("down read %q with env %v, want %q and no environment", down.stdin, down.env, teardown)
+	}
 }
 
 func TestDeployPodmanSeamWritesUnitsAndStarts(t *testing.T) {
 	f := useFakeRunner(t)
 	a := testApp(nil)
 	quadletDir := podmanQuadletHome(t, &a)
-	legacyDir := filepath.Join(t.TempDir(), "old-base-dir")
 	dir := t.TempDir()
 	// A binary truststore -- a real PKCS12, which deploy opens with its
-	// password before loading it -- to show the bytes reach podman unchanged,
-	// and a leftover base-dir, to show it is ignored.
+	// password before loading it -- to show the bytes reach podman unchanged.
 	truststore := string(certfixture.TrustStorePKCS12(t, "ts", certfixture.CA(t, "Root")))
 	if err := os.MkdirAll(filepath.Join(dir, "certs"), 0o755); err != nil {
 		t.Fatal(err)
@@ -3333,7 +3407,7 @@ tls:
       existing:
         pkcs12: ./certs/truststore.p12
       password: ts
-`+podmanEnv()+"  base-dir: "+filepath.ToSlash(legacyDir)+"\n")
+`+podmanEnv())
 	write(t, dir, "10.yaml", tlsWF)
 	// The unit an earlier deploy left, mounting a store this spec no longer
 	// selects: deploy reads it before replacing it and deletes that secret.
@@ -3350,8 +3424,7 @@ tls:
 		t.Fatalf("exit=%d", code)
 	}
 	// The unit is the one file deploy writes, to the quadlet dir the invoking
-	// user resolves to; it carries only secret names, so 0644. Nothing goes to
-	// the old base-dir, which is not even created.
+	// user resolves to; it carries only secret names, so 0644.
 	info, err := os.Stat(filepath.Join(quadletDir, "solmq-conn.container"))
 	if err != nil {
 		t.Fatalf("unit not written to %s: %v", quadletDir, err)
@@ -3362,9 +3435,6 @@ tls:
 	}
 	if ents, _ := os.ReadDir(quadletDir); len(ents) != 1 {
 		t.Errorf("the quadlet dir should hold only the unit, got %d entries", len(ents))
-	}
-	if _, err := os.Stat(legacyDir); !os.IsNotExist(err) {
-		t.Errorf("deploy must not write to podman.base-dir any more: %v", err)
 	}
 	// tlsWF's five credentials (mq user/password, the ts store's literal
 	// password, solace client-username/client-password), then
@@ -3416,10 +3486,10 @@ tls:
 }
 
 // TestDeployPodmanRootlessWarnsAboutAnUnlistableLibsDir pins the deploy-time
-// check on rootless podman: the default run-as 1000:0 maps to no host uid and
+// check on rootless podman: the default runAs 1000:0 maps to no host uid and
 // to the invoking user's own group, so a libs.dir only its owner may enter
-// (0700) is named on stderr -- at its expanded path -- with the remedy, and the
-// deploy still goes ahead. Linux only, like the docker check.
+// (0700) is named on stderr with the remedy, and the deploy still goes ahead.
+// Linux only, like the docker check.
 func TestDeployPodmanRootlessWarnsAboutAnUnlistableLibsDir(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the mount check runs on Linux only")
@@ -3432,8 +3502,7 @@ func TestDeployPodmanRootlessWarnsAboutAnUnlistableLibsDir(t *testing.T) {
 	if err := os.Mkdir(libs, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SOLMQ_TEST_LIBS", libs)
-	write(t, dir, "env.yaml", sharedEnv+podmanEnv()+"  libs:\n    dir: ${SOLMQ_TEST_LIBS}\n")
+	write(t, dir, "env.yaml", sharedEnv+podmanEnv()+"  libs:\n    dir: "+filepath.ToSlash(libs)+"\n")
 	write(t, dir, "10.yaml", validWF)
 
 	var code int
@@ -3443,7 +3512,7 @@ func TestDeployPodmanRootlessWarnsAboutAnUnlistableLibsDir(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d, want the deploy to go ahead:\n%s", code, stderr)
 	}
-	want := "warning: podman mounts libs.dir " + libs + " (mode 0700) is not readable by the connector, which runs as 1000:0 with no capability to bypass file permissions: it would start and then fail when it needs it. Make it listable: chmod o+rx, or give it to group " + fmt.Sprint(os.Getgid()) + " with g+rx -- or change podman.run-as"
+	want := "warning: podman mounts libs.dir " + libs + " (mode 0700) is not readable by the connector, which runs as 1000:0 with no capability to bypass file permissions: it would start and then fail when it needs it. Make it listable: chmod o+rx, or give it to group " + fmt.Sprint(os.Getgid()) + " with g+rx -- or change podman.runAs"
 	if !strings.Contains(stderr, want) {
 		t.Errorf("stderr should carry %q, got:\n%s", want, stderr)
 	}
@@ -3453,42 +3522,54 @@ func TestRemovePodmanSeamStopsRemovesReloads(t *testing.T) {
 	f := useFakeRunner(t)
 	a := testApp(nil)
 	quadletDir := podmanQuadletHome(t, &a)
-	legacyDir := t.TempDir()
 	dir := t.TempDir()
 	// remove asks before it tears down; this test is about the argv that
 	// follows, so it answers yes. The prompt itself is covered in section g.
 	withPrompter(&a, true, "y\n")
-	write(t, dir, "env.yaml", sharedEnv+podmanEnv()+"  base-dir: "+filepath.ToSlash(legacyDir)+"\n")
+	write(t, dir, "env.yaml", sharedEnv+podmanEnv())
 	write(t, dir, "10.yaml", validWF)
-	// Pre-seed the unit a deploy would have written, and the files an older
-	// deploy left under base-dir. The quadlet dir is under a redirected HOME
-	// that does not exist yet, and write() does not create parents -- deploy
-	// gets that for free from runner.WriteFile's MkdirAll.
+	// Pre-seed the unit a deploy would have written. The quadlet dir is under a
+	// redirected HOME that does not exist yet, and write() does not create
+	// parents -- deploy gets that for free from runner.WriteFile's MkdirAll. It
+	// mounts the credentials of an earlier config, a store this spec no longer
+	// names, a secret not named after the container and one name that is not a
+	// safe argv token.
 	if err := os.MkdirAll(quadletDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	write(t, quadletDir, "solmq-conn.container", "[Container]\nSecret=solmq-conn-tls-old-ca,type=mount,target=/app/external/classpath/truststores/old-ca\n")
-	write(t, legacyDir, "solmq-conn-application.yml", "x\n")
-	write(t, legacyDir, "solmq-conn-status", "#!/bin/sh\n")
+	write(t, quadletDir, "solmq-conn.container", `[Container]
+Secret=solmq-conn-_GEN_MQ_CONN_1_USER,type=mount,target=/app/external/var/secrets/_GEN_MQ_CONN_1_USER
+Secret=solmq-conn-_GEN_MQ_CONN_1_PASSWORD,type=mount,target=/app/external/var/secrets/_GEN_MQ_CONN_1_PASSWORD
+Secret=solmq-conn-_GEN_SOL_CONN_1_CLIENT_USERNAME,type=mount,target=/app/external/var/secrets/_GEN_SOL_CONN_1_CLIENT_USERNAME
+Secret=solmq-conn-_GEN_SOL_CONN_1_CLIENT_PASSWORD,type=mount,target=/app/external/var/secrets/_GEN_SOL_CONN_1_CLIENT_PASSWORD
+Secret=solmq-conn-application.yml,type=mount,target=/app/external/spring/config/application.yml
+Secret=solmq-conn-tls-old-ca,type=mount,target=/app/external/classpath/truststores/old-ca
+Secret=solmq-conn-status-script,type=mount,target=/app/external/.status-script
+Secret=billing-db-password,type=mount,target=/app/external/var/secrets/billing
+Secret=solmq-conn-bad;rm,type=mount,target=/app/external/var/secrets/bad
+`)
 
 	if code := dispatch([]string{"remove", "--platform", "podman", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 0 {
 		t.Fatalf("exit=%d", code)
 	}
 	// Secrets are removed from podman's store only AFTER the unit is stopped and
 	// the generator reloaded, mirroring deploy's create-before-start ordering in
-	// reverse: a failure removing them still surfaces (see main.go's
-	// podmanRemove), but the units referencing them are gone first. Every file
-	// secret the instance can own goes too, mounted by this spec or not -- the
-	// stores read from the deployed unit's Secret= lines. Call 0
-	// is the read-only preflight probe, which runs before any of that.
+	// reverse: a failure removing them still surfaces (see remove.go's
+	// removePodman), but the units referencing them are gone first. They are
+	// found by name alone (gen.PodmanRemoveSecrets): those env.yaml names -- here
+	// the two document secrets deploy always loads, since it states no
+	// credential, syslog or store -- then every secret the deployed unit mounts
+	// that is named after the container, in the unit's order, each once. The
+	// workflow's credentials are known only from the unit. Call 0 is the
+	// read-only preflight probe, which runs before any of that.
 	wantCalls := [][]string{
 		{"podman", "info"},
 		{"systemctl", "--user", "stop", "solmq-conn.service"},
 		{"systemctl", "--user", "daemon-reload"},
 		{"podman", "secret", "rm", "--ignore",
+			"solmq-conn-application.yml", "solmq-conn-status-script",
 			"solmq-conn-_GEN_MQ_CONN_1_USER", "solmq-conn-_GEN_MQ_CONN_1_PASSWORD",
 			"solmq-conn-_GEN_SOL_CONN_1_CLIENT_USERNAME", "solmq-conn-_GEN_SOL_CONN_1_CLIENT_PASSWORD",
-			"solmq-conn-application.yml", "solmq-conn-status-script", "solmq-conn-logback-spring.xml",
 			"solmq-conn-tls-old-ca"},
 	}
 	if len(f.calls) != len(wantCalls) {
@@ -3501,13 +3582,6 @@ func TestRemovePodmanSeamStopsRemovesReloads(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(quadletDir, "solmq-conn.container")); !os.IsNotExist(err) {
 		t.Errorf("the unit should be removed by the remove verb")
-	}
-	// What an older deploy left under base-dir is not remove's: validate names
-	// those files for the operator to delete.
-	for _, name := range []string{"solmq-conn-application.yml", "solmq-conn-status"} {
-		if _, err := os.Stat(filepath.Join(legacyDir, name)); err != nil {
-			t.Errorf("%s under the old base-dir must be left alone: %v", name, err)
-		}
 	}
 }
 
@@ -3600,77 +3674,78 @@ func TestAllowCommandFlagRejectedOnGenerateAndValidate(t *testing.T) {
 	}
 }
 
-// TestAllowCommandFlagRepeatableThreadsToRunner is the threading assertion:
-// a chained `lima podman` command: fails before the runner without the flag,
-// and reaches every runner call (preflight, secrets) once --allow-command lima
-// approves it. Passing the flag twice with the same value also covers that it
-// is genuinely repeatable (flag.Value.Set called more than once).
+// TestAllowCommandFlagRepeatableThreadsToRunner is the threading assertion: a
+// chained `lima podman` named by --command fails before the runner without the
+// flag, and reaches every runner call (preflight, the read) once
+// --allow-command lima approves it. Passing the flag twice with the same value
+// also covers that it is genuinely repeatable (flag.Value.Set called more than
+// once). env.yaml cannot name such a program: docker.cli is docker and podman
+// has no client key, so --command is where an extra binary comes from.
 func TestAllowCommandFlagRepeatableThreadsToRunner(t *testing.T) {
-	// The approved run completes a deploy, so the unit directory has to be
-	// redirected away from the developer's real ~/.config.
-	a := testApp(nil)
-	podmanQuadletHome(t, &a)
-	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+podmanEnvChained())
-	write(t, dir, "10.yaml", validWF)
-	envPath := filepath.Join(dir, "env.yaml")
+	base := []string{"logs", "--platform", "podman", "--container", "solmq-conn", "--command", "lima podman"}
 
-	fReject := useFakeRunner(t)
-	if code := dispatch([]string{"deploy", "--platform", "podman", "-e", envPath}, a.withRunner(fReject)); code != 2 {
+	fReject := &streamRunner{}
+	if code := dispatch(base, testApp(fReject)); code != 2 {
 		t.Fatalf("without --allow-command: exit=%d, want 2", code)
 	}
 	if len(fReject.calls) != 0 {
 		t.Fatalf("without --allow-command: runner must not be invoked, got %d calls", len(fReject.calls))
 	}
 
-	fAccept := useFakeRunner(t)
-	args := []string{"deploy", "--platform", "podman", "-e", envPath, "--allow-command", "lima", "--allow-command", "lima"}
-	if code := dispatch(args, a.withRunner(fAccept)); code != 0 {
+	fAccept := &streamRunner{resp: []queuedResp{{"", nil}}, streams: []streamed{{stdout: "line\n"}}}
+	args := append(append([]string(nil), base...), "--allow-command", "lima", "--allow-command", "lima")
+	var code int
+	captureStdout(t, func() { code = dispatch(args, testApp(fAccept)) })
+	if code != 0 {
 		t.Fatalf("with --allow-command lima: exit=%d, want 0", code)
 	}
-	if len(fAccept.calls) == 0 {
-		t.Fatalf("with --allow-command lima: expected the runner to be reached")
+	if len(fAccept.calls) != 2 {
+		t.Fatalf("with --allow-command lima: want the preflight and the read, got %+v", fAccept.calls)
 	}
 	// The preflight probe runs first, resolving argv[0] "lima" via the flag and
-	// "podman" as its own allowlisted chained token.
+	// "podman" as its own allowlisted chained token; the read keeps the prefix.
 	if want := []string{"lima", "podman", "info"}; !reflect.DeepEqual(fAccept.calls[0].argv, want) {
 		t.Errorf("preflight argv = %v, want %v", fAccept.calls[0].argv, want)
 	}
-	foundSecretCall := false
-	for _, c := range fAccept.calls {
-		if len(c.argv) >= 3 && c.argv[0] == "lima" && c.argv[1] == "podman" && c.argv[2] == "secret" {
-			foundSecretCall = true
-			break
-		}
-	}
-	if !foundSecretCall {
-		t.Errorf("expected a podman secret call prefixed with [lima podman secret ...], got %+v", fAccept.calls)
+	if want := []string{"lima", "podman", "logs", "solmq-conn"}; !reflect.DeepEqual(fAccept.calls[1].argv, want) {
+		t.Errorf("log argv = %v, want %v", fAccept.calls[1].argv, want)
 	}
 }
 
 // TestDeployRefusesSudoCommandWhateverIsApproved pins the escalator ban: an env
-// file whose podman.command is `sudo podman` is refused at deploy, exit 2 with
+// file whose docker.cli is `sudo docker` is refused at deploy by the module's
+// check of docker.cli, and at restart -- which reads env.yaml without validating
+// it -- by the command guard, naming the supported alternative. Both exit 2 with
 // the runner never reached, with no approval and with an unrelated one. The only
 // supported way to run elevated is `sudo solmq-conn-util`.
 func TestDeployRefusesSudoCommandWhateverIsApproved(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+podmanEnvSudo())
+	write(t, dir, "env.yaml", sharedEnv+strings.Replace(dockerEnv, "cli: docker", "cli: sudo docker", 1))
 	write(t, dir, "10.yaml", validWF)
 	envPath := filepath.Join(dir, "env.yaml")
-	for _, extra := range [][]string{nil, {"--allow-command", "lima"}} {
-		f := useFakeRunner(t)
-		args := append([]string{"deploy", "--platform", "podman", "-e", envPath}, extra...)
-		var code int
-		stderr := captureStderr(t, func() { code = dispatch(args, testApp(f)) })
-		if code != 2 {
-			t.Errorf("%v: exit=%d, want 2", args, code)
-		}
-		if !strings.Contains(stderr, `podman.command[0] = "sudo" is a privilege-escalation wrapper (sudo), which is never permitted`) ||
-			!strings.Contains(stderr, "run the tool itself under sudo instead") {
-			t.Errorf("%v: stderr should refuse the wrapper and name the alternative, got:\n%s", args, stderr)
-		}
-		if len(f.calls) != 0 {
-			t.Errorf("%v: runner must not be invoked, got %d calls", args, len(f.calls))
+	for _, c := range []struct {
+		verb string
+		want []string
+	}{
+		{"deploy", []string{"docker.cli: must be empty or docker"}},
+		{"restart", []string{`docker.cli = "sudo" is a privilege-escalation wrapper (sudo), which is never permitted`, "run the tool itself under sudo instead"}},
+	} {
+		for _, extra := range [][]string{nil, {"--allow-command", "lima"}} {
+			f := useFakeRunner(t)
+			args := append([]string{c.verb, "--platform", "docker", "-e", envPath}, extra...)
+			var code int
+			stderr := captureStderr(t, func() { code = dispatch(args, testApp(f)) })
+			if code != 2 {
+				t.Errorf("%v: exit=%d, want 2", args, code)
+			}
+			for _, want := range c.want {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("%v: stderr should carry %q, got:\n%s", args, want, stderr)
+				}
+			}
+			if len(f.calls) != 0 {
+				t.Errorf("%v: runner must not be invoked, got %d calls", args, len(f.calls))
+			}
 		}
 	}
 }
@@ -5374,7 +5449,7 @@ func TestStatusJSONOutputIsOneDocument(t *testing.T) {
 func TestStatusImageMismatchIsReportedAtBothLevels(t *testing.T) {
 	dir := t.TempDir()
 	envPath := filepath.Join(dir, "env.yaml")
-	env := "image:\n  name: solace/x\n  tag: \"2.15.0\"\nkubernetes:\n  deployment:\n    name: solmq-connector\n    namespace: prod\n"
+	env := "image:\n  name: solace/x\n  tag: \"2.15.0\"\nkubernetes:\n  name: solmq-connector\n  namespace: prod\n"
 	if err := os.WriteFile(envPath, []byte(env), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -5418,7 +5493,7 @@ func TestStatusImageMismatchIsReportedAtBothLevels(t *testing.T) {
 	})
 
 	t.Run("a matching image says nothing at all", func(t *testing.T) {
-		matching := "image:\n  name: solace/x\n  tag: \"2.14.1\"\nkubernetes:\n  deployment:\n    name: solmq-connector\n"
+		matching := "image:\n  name: solace/x\n  tag: \"2.14.1\"\nkubernetes:\n  name: solmq-connector\n"
 		matchPath := filepath.Join(dir, "match.yaml")
 		if err := os.WriteFile(matchPath, []byte(matching), 0o600); err != nil {
 			t.Fatal(err)
@@ -5438,7 +5513,7 @@ func TestStatusImageMismatchIsReportedAtBothLevels(t *testing.T) {
 }
 
 // TestStatusDockerProjectMismatchIsReported covers the compose-project finding.
-// A stack brought up before docker.project-name existed is labelled with the
+// A stack brought up before docker.projectName existed is labelled with the
 // basename of the directory its compose file was in, so `remove` -- which runs
 // `compose down` against the configured project -- would tear down nothing and
 // still report success. Nothing else in the report would say so, which is why
@@ -5450,7 +5525,7 @@ func TestStatusDockerProjectMismatchIsReported(t *testing.T) {
 	writeEnv := func(t *testing.T, name, project string) string {
 		t.Helper()
 		path := filepath.Join(dir, name)
-		env := "image:\n  name: solace/x\n  tag: \"2.14.1\"\ndocker:\n  command: docker\n  name: solmq-connector\n  project-name: " + project + "\n"
+		env := "image:\n  name: solace/x\n  tag: \"2.14.1\"\ndocker:\n  cli: docker\n  name: solmq-connector\n  projectName: " + project + "\n"
 		if err := os.WriteFile(path, []byte(env), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -5469,7 +5544,7 @@ func TestStatusDockerProjectMismatchIsReported(t *testing.T) {
 		}
 		// The note must name both projects and the way out, so an operator can act
 		// on it without reading the source.
-		for _, want := range []string{"status:", "compose project", "eg", "solace-ibmmq-connectors", "docker.project-name"} {
+		for _, want := range []string{"status:", "compose project", "eg", "solace-ibmmq-connectors", "docker.projectName"} {
 			if !strings.Contains(stdout, want) {
 				t.Errorf("the note should carry %q, got:\n%s", want, stdout)
 			}
@@ -5611,7 +5686,7 @@ func TestStatusManagementPortBounds(t *testing.T) {
 func TestStatusNoPodsFoundNamesTheSelector(t *testing.T) {
 	dir := t.TempDir()
 	envPath := filepath.Join(dir, "env.yaml")
-	if err := os.WriteFile(envPath, []byte("kubernetes:\n  deployment:\n    name: solmq-connector\n    namespace: prod\n"), 0o600); err != nil {
+	if err := os.WriteFile(envPath, []byte("kubernetes:\n  name: solmq-connector\n  namespace: prod\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	q := &queueRunner{resp: []queuedResp{{`{"items":[]}`, nil}}}
@@ -6793,11 +6868,11 @@ func TestLogsNamedPodIsNotPreChecked(t *testing.T) {
 }
 
 // TestLogsUsesTheSectionCommandOverride pins that logs reaches for the binary
-// env.yaml names, not just the platform default -- the same resolution status
-// uses, now shared through instanceCommand.
+// env.yaml names in kubernetes.cli, not just the platform default -- the same
+// resolution status uses, now shared through instanceCommand.
 func TestLogsUsesTheSectionCommandOverride(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+"\nkubernetes:\n  command: oc\n  deployment:\n    name: solmq-connector\n    namespace: prod\n")
+	write(t, dir, "env.yaml", sharedEnv+"\nkubernetes:\n  cli: oc\n  name: solmq-connector\n  namespace: prod\n")
 
 	q := &streamRunner{resp: []queuedResp{{onePodJSON, nil}}}
 	var code int
@@ -6811,7 +6886,7 @@ func TestLogsUsesTheSectionCommandOverride(t *testing.T) {
 	}
 	for i, c := range q.calls {
 		if c.argv[0] != "oc" {
-			t.Errorf("call %d should use the section command oc, got %v", i, c.argv)
+			t.Errorf("call %d should use the section cli oc, got %v", i, c.argv)
 		}
 	}
 }
@@ -6989,10 +7064,9 @@ const unsortedPodsJSON = `{"items":[
 // selector to find pods with, so a bare logs run has something to discover.
 const kubeEnvForLogs = `
 kubernetes:
-  command: kubectl
-  deployment:
-    name: solmq-connector
-    namespace: prod
+  cli: kubectl
+  name: solmq-connector
+  namespace: prod
 `
 
 // TestLogsPickerListsPasteableCommands is the whole point of reading one
@@ -7362,14 +7436,24 @@ func TestLogsPickerCarriesEveryFlagBack(t *testing.T) {
 	}
 }
 
-// TestInstanceCommandResolution covers the three-step binary resolution both
-// verbs share: the --command override, then the section command in env.yaml,
-// then the platform default. The defaults matter because a run can happen with
-// no section at all (explicit targets), where parse-time defaulting never ran.
+// TestInstanceCommandResolution covers the three-step command line resolution
+// both verbs share: the --command override, then the line the section builds
+// from its client keys (the cli, then --kubeconfig and --context on kubernetes
+// and --context on docker; podman is always podman), then the platform default.
+// The defaults matter because a run can happen with no section at all (explicit
+// targets), where parse-time defaulting never ran. Every entry is named, an
+// override's by the --command flag, so a refusal names what the user wrote.
 func TestInstanceCommandResolution(t *testing.T) {
-	withKube := &spec.Env{Kubernetes: &spec.Kubernetes{Command: "oc"}}
-	withDocker := &spec.Env{Docker: &spec.Docker{Command: "podman-compat"}}
-	withPodman := &spec.Env{Podman: &spec.Podman{Command: "podman --remote"}}
+	kube := &spec.Kubernetes{}
+	kube.CLI = "oc"
+	kubeCtx := &spec.Kubernetes{}
+	kubeCtx.ContextFile, kubeCtx.Context = `C:\kube\config`, "prod"
+	docker := &spec.Docker{}
+	docker.Context = "remote"
+	withKube := &spec.Env{Kubernetes: kube}
+	withKubeCtx := &spec.Env{Kubernetes: kubeCtx}
+	withDocker := &spec.Env{Docker: docker}
+	withPodman := &spec.Env{Podman: &spec.Podman{}}
 
 	for _, c := range []struct {
 		name     string
@@ -7380,17 +7464,25 @@ func TestInstanceCommandResolution(t *testing.T) {
 	}{
 		{"override wins", validate.PlatformKubernetes, "kubectl --context prod", withKube, "kubectl --context prod"},
 		{"kube section", validate.PlatformKubernetes, "", withKube, "oc"},
+		{"kube context keys", validate.PlatformKubernetes, "", withKubeCtx, "kubectl --kubeconfig C:/kube/config --context prod"},
 		{"kube default", validate.PlatformKubernetes, "", &spec.Env{}, spec.DefaultKubeCommand},
 		{"kube nil env", validate.PlatformKubernetes, "", nil, spec.DefaultKubeCommand},
-		{"docker section", validate.PlatformDocker, "", withDocker, "podman-compat"},
+		{"docker section", validate.PlatformDocker, "", withDocker, "docker --context remote"},
 		{"docker default", validate.PlatformDocker, "", &spec.Env{}, spec.DefaultDockerCommand},
-		{"podman section", validate.PlatformPodman, "", withPodman, "podman --remote"},
+		{"podman section", validate.PlatformPodman, "", withPodman, spec.DefaultPodmanCommand},
 		{"podman default", validate.PlatformPodman, "", &spec.Env{}, spec.DefaultPodmanCommand},
 		{"unknown platform", "nonsense", "", &spec.Env{}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if got := instanceCommand(c.platform, c.override, c.env); got != c.want {
-				t.Errorf("instanceCommand(%q, %q) = %q, want %q", c.platform, c.override, got, c.want)
+			got := instanceCommand(c.platform, c.override, c.env)
+			if got.String() != c.want {
+				t.Errorf("instanceCommand(%q, %q) = %q, want %q", c.platform, c.override, got.String(), c.want)
+			}
+			if len(got.Keys) != len(got.Argv) {
+				t.Errorf("instanceCommand(%q, %q) names %d of %d entries", c.platform, c.override, len(got.Keys), len(got.Argv))
+			}
+			if c.override != "" && got.Keys[0] != commandFlagName {
+				t.Errorf("an override's entries must be named %s, got %q", commandFlagName, got.Keys)
 			}
 		})
 	}
@@ -7400,7 +7492,7 @@ func TestInstanceCommandResolution(t *testing.T) {
 // including that it stays empty on docker/podman, which have no such concept.
 func TestInstanceNamespaceResolution(t *testing.T) {
 	e := &spec.Env{Kubernetes: &spec.Kubernetes{}}
-	e.Kubernetes.Deployment.Namespace = "prod"
+	e.Kubernetes.Namespace = "prod"
 
 	for _, c := range []struct {
 		name     string
@@ -7436,12 +7528,12 @@ func TestConfiguredInstanceName(t *testing.T) {
 	}{
 		{
 			name: "docker",
-			sess: instanceSession{platform: validate.PlatformDocker, env: &spec.Env{Docker: &spec.Docker{Name: "solmq-dk"}}},
+			sess: instanceSession{platform: validate.PlatformDocker, env: &spec.Env{Docker: &spec.Docker{Docker: envblock.Docker{Name: "solmq-dk"}}}},
 			want: "solmq-dk",
 		},
 		{
 			name: "podman",
-			sess: instanceSession{platform: validate.PlatformPodman, env: &spec.Env{Podman: &spec.Podman{Name: "solmq-pm"}}},
+			sess: instanceSession{platform: validate.PlatformPodman, env: &spec.Env{Podman: &spec.Podman{Podman: envblock.Podman{Name: "solmq-pm"}}}},
 			want: "solmq-pm",
 		},
 		{
@@ -8018,17 +8110,16 @@ func TestDeployDockerRefusesAnImageStartingOtherwise(t *testing.T) {
 	}
 }
 
-// remove tears down with placeholders for the created stores' secrets: their
-// sources may be gone, since down never reads them. The store's password is a
-// credential the compose file declares like any other, so it is resolved as
-// every credential is.
+// remove needs neither a created store's sources nor any credential: down reads
+// a file naming the project and the service alone (dockergen.Teardown), so the
+// store's certificate may be gone and its password-env unset, and the child gets
+// no environment at all.
 func TestRemoveDockerNeedsNoCreatedStoreSources(t *testing.T) {
 	f := useFakeRunner(t)
 	a := testApp(nil)
 	withPrompter(&a, true, "y\n")
 	dir := t.TempDir()
 	createdStoreDockerSpec(t, dir)
-	t.Setenv("SOLMQ_TEST_TS_PW", "store-pass-123")
 	if err := os.Remove(filepath.Join(dir, "ca.pem")); err != nil {
 		t.Fatal(err)
 	}
@@ -8036,17 +8127,19 @@ func TestRemoveDockerNeedsNoCreatedStoreSources(t *testing.T) {
 		t.Fatalf("exit=%d", code)
 	}
 	down := f.calls[len(f.calls)-1]
-	if v, _ := envValue(down.env, "_GEN_TLS_TS_STORE"); v != "-" {
-		t.Errorf("_GEN_TLS_TS_STORE = %q, want the placeholder", v)
+	if len(down.env) != 0 {
+		t.Errorf("down must get no environment, got %v", down.env)
 	}
-	if v, _ := envValue(down.env, "_GEN_TLS_STORES_SHA256"); v != "-" {
-		t.Errorf("_GEN_TLS_STORES_SHA256 = %q, want the placeholder", v)
+	if strings.Contains(down.stdin, "secrets:") || strings.Contains(down.stdin, "_GEN_") {
+		t.Errorf("the teardown file declares no secret, got:\n%s", down.stdin)
 	}
 }
 
 // podman remove deletes a created store's secret even when the unit that
 // mounted it is already gone -- a deploy that failed before writing it, or a
-// unit deleted by hand -- and needs no store source to do so.
+// unit deleted by hand -- and needs no store source to do so: the name comes
+// from the tls.stores key. With no unit to read, the names are env.yaml's
+// alone: the store password's secret, the two document secrets and the store's.
 func TestRemovePodmanDeletesACreatedStoreSecretWithoutTheUnit(t *testing.T) {
 	f := useFakeRunner(t)
 	a := testApp(nil)
@@ -8067,8 +8160,10 @@ tls:
 		t.Fatalf("exit=%d", code)
 	}
 	rm := f.calls[len(f.calls)-1].argv
-	if !slices.Contains(rm, "solmq-conn-tls-ts") || rm[1] != "secret" || rm[2] != "rm" {
-		t.Errorf("last call = %v, want a secret rm naming solmq-conn-tls-ts", rm)
+	want := []string{"podman", "secret", "rm", "--ignore",
+		"solmq-conn-SOLMQ_TEST_TS_PW", "solmq-conn-application.yml", "solmq-conn-status-script", "solmq-conn-tls-ts"}
+	if !reflect.DeepEqual(rm, want) {
+		t.Errorf("last call = %v, want %v", rm, want)
 	}
 }
 

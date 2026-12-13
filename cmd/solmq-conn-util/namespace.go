@@ -29,7 +29,7 @@ import (
 // Deleting is deliberately not part of the manifest delete. Deleting a Namespace
 // cascades to everything inside it, so a manifest carrying one -- piped to
 // `kubectl delete -f -` -- takes workloads this tool never deployed along with its
-// own. remove therefore renders without the Namespace document (deploy.Input.Teardown)
+// own. remove therefore deletes without a Namespace document (deploy.Teardown)
 // and the namespace is settled here instead, in nsgate's order: refused outright for
 // the namespaces no tool should ever delete, and offered only once nothing else is
 // living in it.
@@ -53,7 +53,7 @@ import (
 //     namespace that is not there. Unanswered is an error.
 //
 // ok is false when the deploy must stop, with the exit code to return.
-func ensureNamespace(r gdurunner.Runner, base []string, command, ns string, approvals execguard.Approvals) (code int, ok bool) {
+func ensureNamespace(r gdurunner.Runner, base []string, command spec.Command, ns string, approvals execguard.Approvals) (code int, ok bool) {
 	state := runner.KubernetesNamespaceState(bg(), r, base, ns)
 	if state == kube.NamespaceExists {
 		return exitcode.OK, true
@@ -89,8 +89,13 @@ func ensureNamespace(r gdurunner.Runner, base []string, command, ns string, appr
 // refused), a declined question, a missing terminal and a failed delete. The exit
 // code stays 0 throughout -- the teardown the operator asked for did succeed, and
 // declining to delete a namespace is an outcome, not a failure.
-func removeNamespace(r gdurunner.Runner, o actionOpts, k *spec.Kubernetes, base []string) int {
-	ns := k.Deployment.Namespace
+//
+// owned is what the instance owns: the set the delete went by
+// (gen.KubernetesRemoveSet). An object an earlier deploy built that this file
+// does not name was not deleted, so it is an occupant and keeps the namespace,
+// and so is a Secret the file names as the operator's.
+func removeNamespace(r gdurunner.Runner, o actionOpts, k *spec.Kubernetes, owned []nsgate.Object, base []string) int {
+	ns := k.Namespace
 	if ns == "" {
 		fmt.Fprintf(os.Stderr, "remove: no namespace in env.yaml to remove\n")
 		return exitcode.OK
@@ -106,7 +111,7 @@ func removeNamespace(r gdurunner.Runner, o actionOpts, k *spec.Kubernetes, base 
 		fmt.Fprintf(os.Stderr, "remove: could not check what is in namespace %s, so it was left in place: %v\n", ns, lerr)
 		return exitcode.OK
 	}
-	occupants, perr := nsgate.Occupants(doc, k.CreatedNames())
+	occupants, perr := nsgate.Occupants(doc, owned)
 	if perr != nil {
 		fmt.Fprintf(os.Stderr, "remove: could not check what is in namespace %s, so it was left in place: %v\n", ns, perr)
 		return exitcode.OK

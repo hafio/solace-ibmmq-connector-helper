@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/execguard"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 
@@ -104,7 +105,7 @@ func TestMountChecksLabelEachPathByItsKey(t *testing.T) {
 }
 
 // TestUnreadableMountsNamesWhatTheConnectorCannotRead covers the deploy
-// warning: a store file and a libs directory the run-as identity cannot read,
+// warning: a store file and a libs directory the runAs identity cannot read,
 // and a jar inside a readable directory, are each named with their mode and a
 // remedy that fits what the path holds -- r and x for a directory, r for a
 // truststore or jar, and the reader's group rather than everyone for a private
@@ -144,13 +145,13 @@ func TestUnreadableMountsNamesWhatTheConnectorCannotRead(t *testing.T) {
 	const because = " is not readable by the connector, which runs as "
 	want := []struct{ prefix, suffix string }{
 		{"docker mounts tls.stores.ca.existing.pkcs12 " + trust + " (mode 0600)" + because + ra.String(),
-			"Make it readable: chmod o+r, or give it to group " + g + " with g+r -- or change docker.run-as"},
+			"Make it readable: chmod o+r, or give it to group " + g + " with g+r -- or change docker.runAs"},
 		{"docker mounts tls.stores.client.existing.pkcs12 " + key + " (mode 0600)" + because + ra.String(),
-			"Give it to group " + g + " and chmod g+r rather than opening a private key to everyone, or set docker.run-as to its owner's uid"},
+			"Give it to group " + g + " and chmod g+r rather than opening a private key to everyone, or set docker.runAs to its owner's uid"},
 		{"docker mounts libs.dir jar " + filepath.Join(libs, "shut.jar") + " (mode 0600)",
-			"Make it readable: chmod o+r, or give it to group " + g + " with g+r -- or change docker.run-as"},
+			"Make it readable: chmod o+r, or give it to group " + g + " with g+r -- or change docker.runAs"},
 		{"docker mounts libs.dir " + shutDir + " (mode 0700)",
-			"Make it listable: chmod o+rx, or give it to group " + g + " with g+rx -- or change docker.run-as"},
+			"Make it listable: chmod o+rx, or give it to group " + g + " with g+rx -- or change docker.runAs"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d warnings, want %d: %q", len(got), len(want), got)
@@ -164,7 +165,7 @@ func TestUnreadableMountsNamesWhatTheConnectorCannotRead(t *testing.T) {
 
 // TestUnreadableMountsJudgesRootByTheModeBits pins that root gets no pass: the
 // artifacts drop every capability, so the connector running as uid 0 -- the
-// image's own user under run-as image -- cannot read a 0600 file another uid
+// image's own user under runAs: default -- cannot read a 0600 file another uid
 // owns any more than a non-root uid can. The platform gate checks on Linux
 // only, where the engine sees the host's modes.
 func TestUnreadableMountsJudgesRootByTheModeBits(t *testing.T) {
@@ -184,16 +185,16 @@ func TestUnreadableMountsJudgesRootByTheModeBits(t *testing.T) {
 		ra  spec.RunAsID
 		who string
 	}{
-		{spec.RunAsID{Image: true}, "root, the image's own user (run-as image)"},
+		{spec.RunAsID{Image: true}, "root, the image's own user (runAs: default)"},
 		{spec.RunAsID{UID: 0, GID: 0}, "0:0"},
 	} {
 		got := sharedIDs(c.ra).unreadable("docker", checks)
 		if len(got) != 1 || !strings.Contains(got[0], shut+" (mode 0600) is not readable by the connector, which runs as "+c.who+" with no capability") {
-			t.Errorf("run-as %s: want one warning for the 0600 file naming %q, got %q", c.ra, c.who, got)
+			t.Errorf("runAs %s: want one warning for the 0600 file naming %q, got %q", c.ra, c.who, got)
 		}
 		gated := unreadableMounts(sharedIDs(c.ra), "docker", checks)
 		if (runtime.GOOS == "linux" && len(gated) != 1) || (runtime.GOOS != "linux" && gated != nil) {
-			t.Errorf("run-as %s on %s: unreadableMounts = %q", c.ra, runtime.GOOS, gated)
+			t.Errorf("runAs %s on %s: unreadableMounts = %q", c.ra, runtime.GOOS, gated)
 		}
 	}
 }
@@ -332,15 +333,21 @@ func (l *liveRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ io.Writer
 	return nil
 }
 
+// podmanRes builds a podman.resources block: memory and cpuset are the module's
+// keys, and cpu the tool's own beside them.
+func podmanRes(cpu, cpuset, memory string) spec.ContainerResources {
+	return spec.ContainerResources{Resources: envblock.Resources{Memory: memory, CPUSet: cpuset}, CPU: cpu}
+}
+
 // TestPodmanResourceProblems walks podman.resources against what podman
 // reports of the host. Rootless, each set key needs its controller delegated
 // and the error says how; an empty list is cgroup v1. Either way a quota or
 // core beyond the CPU count is an error, and rootful skips the controllers.
 func TestPodmanResourceProblems(t *testing.T) {
-	all := spec.Resources{CPU: "1.5", CPUSet: "0-3", Memory: "1g"}
+	all := podmanRes("1.5", "0-3", "1g")
 	for _, c := range []struct {
 		name     string
-		res      spec.Resources
+		res      spec.ContainerResources
 		host     runner.PodmanHostInfo
 		rootless bool
 		want     []string // one substring per expected error, in order
@@ -350,23 +357,23 @@ func TestPodmanResourceProblems(t *testing.T) {
 			[]string{"podman.resources.memory needs the memory cgroup controller, which is not delegated to this user (delegated: cpu cpuset pids). Create /etc/systemd/system/user@.service.d/delegate.conf containing [Service] and Delegate=cpu cpuset io memory pids, run systemctl daemon-reload, and log in again; or remove podman.resources.memory"}},
 		{"cpu and cpuset missing", all, runner.PodmanHostInfo{CgroupControllers: []string{"memory", "pids"}, CPUs: 4}, true,
 			[]string{"podman.resources.cpu needs the cpu cgroup controller", "podman.resources.cpuset needs the cpuset cgroup controller"}},
-		{"unset keys need no controller", spec.Resources{Memory: "1g"}, runner.PodmanHostInfo{CgroupControllers: []string{"memory"}, CPUs: 4}, true, nil},
+		{"unset keys need no controller", podmanRes("", "", "1g"), runner.PodmanHostInfo{CgroupControllers: []string{"memory"}, CPUs: 4}, true, nil},
 		{"cgroup v1 names every key set", all, runner.PodmanHostInfo{CPUs: 4}, true,
 			[]string{"podman.resources.memory needs the memory cgroup controller, and this host reports none: it runs cgroup v1", "podman.resources.cpu needs the cpu cgroup controller, and this host reports none", "podman.resources.cpuset needs the cpuset cgroup controller, and this host reports none"}},
-		{"cgroup v1 asks for cgroup v2", spec.Resources{Memory: "1g"}, runner.PodmanHostInfo{CPUs: 4}, true,
+		{"cgroup v1 asks for cgroup v2", podmanRes("", "", "1g"), runner.PodmanHostInfo{CPUs: 4}, true,
 			[]string{"Rootless limits need cgroup v2: switch the host to cgroup v2, or remove podman.resources.memory"}},
 		{"rootful skips the controllers", all, runner.PodmanHostInfo{CPUs: 4}, false, nil},
-		{"cpu above the host", spec.Resources{CPU: "4.5"}, runner.PodmanHostInfo{CgroupControllers: []string{"cpu"}, CPUs: 4}, true,
+		{"cpu above the host", podmanRes("4.5", "", ""), runner.PodmanHostInfo{CgroupControllers: []string{"cpu"}, CPUs: 4}, true,
 			[]string{`podman.resources.cpu "4.5" asks for more CPUs than this host has (4): lower it to at most 4`}},
-		{"cpu equal to the host", spec.Resources{CPU: "4"}, runner.PodmanHostInfo{CgroupControllers: []string{"cpu"}, CPUs: 4}, true, nil},
-		{"cpu above the host, rootful", spec.Resources{CPU: "8"}, runner.PodmanHostInfo{CPUs: 4}, false,
+		{"cpu equal to the host", podmanRes("4", "", ""), runner.PodmanHostInfo{CgroupControllers: []string{"cpu"}, CPUs: 4}, true, nil},
+		{"cpu above the host, rootful", podmanRes("8", "", ""), runner.PodmanHostInfo{CPUs: 4}, false,
 			[]string{`podman.resources.cpu "8" asks for more CPUs than this host has (4)`}},
-		{"cpuset range past the host", spec.Resources{CPUSet: "0-4"}, runner.PodmanHostInfo{CgroupControllers: []string{"cpuset"}, CPUs: 4}, true,
+		{"cpuset range past the host", podmanRes("", "0-4", ""), runner.PodmanHostInfo{CgroupControllers: []string{"cpuset"}, CPUs: 4}, true,
 			[]string{`podman.resources.cpuset "0-4" names CPU 4, but this host has CPUs 0-3: use only those`}},
-		{"cpuset single core past the host", spec.Resources{CPUSet: "0,9"}, runner.PodmanHostInfo{CPUs: 4}, false,
+		{"cpuset single core past the host", podmanRes("", "0,9", ""), runner.PodmanHostInfo{CPUs: 4}, false,
 			[]string{`podman.resources.cpuset "0,9" names CPU 9, but this host has CPUs 0-3`}},
-		{"cpuset last core of the host", spec.Resources{CPUSet: "3"}, runner.PodmanHostInfo{CPUs: 4}, false, nil},
-		{"unknown cpu count skips the range checks", spec.Resources{CPU: "64", CPUSet: "63"}, runner.PodmanHostInfo{}, false, nil},
+		{"cpuset last core of the host", podmanRes("", "3", ""), runner.PodmanHostInfo{CPUs: 4}, false, nil},
+		{"unknown cpu count skips the range checks", podmanRes("64", "63", ""), runner.PodmanHostInfo{}, false, nil},
 	} {
 		errs := podmanResourceProblems(c.res, c.host, c.rootless)
 		if len(errs) != len(c.want) {
@@ -406,14 +413,14 @@ func TestPodmanLiveChecks(t *testing.T) {
 
 	t.Run("nothing asked, nothing run", func(t *testing.T) {
 		l := &liveRunner{}
-		errs, warns := podmanLiveChecks(l, &spec.Podman{Command: "podman"}, []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"mq1"}}}, rootless, execguard.Approvals{})
+		errs, warns := podmanLiveChecks(l, &spec.Podman{}, []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"mq1"}}}, rootless, execguard.Approvals{})
 		if len(errs)+len(warns) != 0 || len(l.calls) != 0 {
 			t.Errorf("errs=%v warns=%v calls=%v", errs, warns, l.calls)
 		}
 	})
 	t.Run("resources run one info", func(t *testing.T) {
 		l := &liveRunner{host: hostInfoJSON(4, "cpu", "memory")}
-		p := &spec.Podman{Command: "podman", Resources: spec.Resources{CPU: "1", CPUSet: "0", Memory: "1g"}}
+		p := &spec.Podman{Resources: podmanRes("1", "0", "1g")}
 		errs, warns := podmanLiveChecks(l, p, nil, rootless, execguard.Approvals{})
 		if len(warns) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "podman.resources.cpuset needs the cpuset cgroup controller") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
@@ -424,31 +431,23 @@ func TestPodmanLiveChecks(t *testing.T) {
 	})
 	t.Run("rootful skips the controllers", func(t *testing.T) {
 		l := &liveRunner{host: hostInfoJSON(4)}
-		p := &spec.Podman{Command: "podman", Resources: spec.Resources{Memory: "1g"}}
+		p := &spec.Podman{Resources: podmanRes("", "", "1g")}
 		if errs, warns := podmanLiveChecks(l, p, nil, runner.QuadletScope{}, execguard.Approvals{}); len(errs)+len(warns) != 0 {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
 	})
 	t.Run("an unreadable host is a warning", func(t *testing.T) {
 		l := &liveRunner{hostErr: fmt.Errorf("exit status 125")}
-		p := &spec.Podman{Command: "podman", Resources: spec.Resources{Memory: "1g"}}
+		p := &spec.Podman{Resources: podmanRes("", "", "1g")}
 		errs, warns := podmanLiveChecks(l, p, nil, rootless, execguard.Approvals{})
 		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "podman.resources was not checked against this host: podman info: exit status 125") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
 	})
-	t.Run("an unsafe command is a warning and runs nothing", func(t *testing.T) {
-		l := &liveRunner{}
-		p := &spec.Podman{Command: "podman; rm -rf /", Resources: spec.Resources{Memory: "1g"}}
-		errs, warns := podmanLiveChecks(l, p, nil, rootless, execguard.Approvals{})
-		if len(errs) != 0 || len(warns) != 1 || len(l.calls) != 0 {
-			t.Errorf("errs=%v warns=%v calls=%v", errs, warns, l.calls)
-		}
-	})
 	t.Run("host-gateway below 4.7 is an error", func(t *testing.T) {
 		l := &liveRunner{version: "4.6.2"}
-		errs, warns := podmanLiveChecks(l, &spec.Podman{Command: "podman"}, gateway, rootless, execguard.Approvals{})
-		if len(warns) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), `extra-hosts[1].ip "host-gateway" needs podman 4.7 or newer, and this host has 4.6.2`) || !strings.Contains(errs[0].Error(), "Upgrade podman, or give the host's IP address") {
+		errs, warns := podmanLiveChecks(l, &spec.Podman{}, gateway, rootless, execguard.Approvals{})
+		if len(warns) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), `extraHosts[1].ip "host-gateway" needs podman 4.7 or newer, and this host has 4.6.2`) || !strings.Contains(errs[0].Error(), "Upgrade podman, or give the host's IP address") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
 		if len(l.calls) != 1 || !slices.Equal(l.calls[0], []string{"podman", "version", "--format", "{{.Client.Version}}"}) {
@@ -457,13 +456,13 @@ func TestPodmanLiveChecks(t *testing.T) {
 	})
 	t.Run("host-gateway from 4.7 passes", func(t *testing.T) {
 		l := &liveRunner{version: "4.7.0"}
-		if errs, warns := podmanLiveChecks(l, &spec.Podman{Command: "podman"}, gateway, rootless, execguard.Approvals{}); len(errs)+len(warns) != 0 {
+		if errs, warns := podmanLiveChecks(l, &spec.Podman{}, gateway, rootless, execguard.Approvals{}); len(errs)+len(warns) != 0 {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
 	})
 	t.Run("an unreadable version is a warning", func(t *testing.T) {
 		l := &liveRunner{versionErr: fmt.Errorf("exit status 1")}
-		errs, warns := podmanLiveChecks(l, &spec.Podman{Command: "podman"}, gateway, rootless, execguard.Approvals{})
+		errs, warns := podmanLiveChecks(l, &spec.Podman{}, gateway, rootless, execguard.Approvals{})
 		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "host-gateway was not checked against this host's podman: podman version: exit status 1") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
@@ -495,9 +494,9 @@ func TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite(t *testing.T) 
 		{"memory controller missing", "", "  resources:\n    memory: 1g\n",
 			&liveRunner{host: hostInfoJSON(4, "cpu", "pids")},
 			"podman.resources.memory needs the memory cgroup controller", []string{"podman", "info", "--format", "{{json .Host}}"}},
-		{"host-gateway on an old podman", "extra-hosts:\n  - ip: host-gateway\n    hostnames: [host.docker.internal]\n", "",
+		{"host-gateway on an old podman", "extraHosts:\n  - ip: host-gateway\n    hostnames:\n      - host.docker.internal\n", "",
 			&liveRunner{version: "4.6.2"},
-			"extra-hosts[0].ip \"host-gateway\" needs podman 4.7 or newer", []string{"podman", "version", "--format", "{{.Client.Version}}"}},
+			"extraHosts[0].ip \"host-gateway\" needs podman 4.7 or newer", []string{"podman", "version", "--format", "{{.Client.Version}}"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			a := testApp(nil)
@@ -527,7 +526,7 @@ func TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite(t *testing.T) 
 func TestValidateReportsPodmanHostProblems(t *testing.T) {
 	a := testApp(nil)
 	podmanQuadletHome(t, &a)
-	envPath := podmanLiveEnv(t, "extra-hosts:\n  - ip: host-gateway\n    hostnames: [host.docker.internal]\n",
+	envPath := podmanLiveEnv(t, "extraHosts:\n  - ip: host-gateway\n    hostnames:\n      - host.docker.internal\n",
 		"  resources:\n    memory: 1g\n    cpuset: \"0-9\"\n")
 	l := &liveRunner{host: hostInfoJSON(4, "cpu", "pids"), version: "4.6.2"}
 	var code int
@@ -539,7 +538,7 @@ func TestValidateReportsPodmanHostProblems(t *testing.T) {
 		"podman.resources.memory needs the memory cgroup controller",
 		"podman.resources.cpuset needs the cpuset cgroup controller",
 		`podman.resources.cpuset "0-9" names CPU 9, but this host has CPUs 0-3`,
-		`extra-hosts[0].ip "host-gateway" needs podman 4.7 or newer, and this host has 4.6.2`,
+		`extraHosts[0].ip "host-gateway" needs podman 4.7 or newer, and this host has 4.6.2`,
 	} {
 		if !strings.Contains(stderr, "error: env.yaml: "+want) {
 			t.Errorf("validate does not report %q:\n%s", want, stderr)

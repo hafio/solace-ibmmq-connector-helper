@@ -26,12 +26,12 @@ type Instance struct {
 	StatusScript string // the rendered status script, inlined as a second compose config
 	LeaderMode   string // effective leader-election mode; empty means standalone (normalized in the renderer)
 
-	// JavaOptions is the top-level java-options: block, nil when absent. It is
+	// JavaOptions is the top-level javaOptions: block, nil when absent. It is
 	// merged with the MQTLS flag by spec.JavaEnv, as on every platform.
 	JavaOptions *spec.JavaOptions
-	// ExtraHosts is the top-level extra-hosts: list, nil when absent.
+	// ExtraHosts is the top-level extraHosts: list, nil when absent.
 	ExtraHosts []spec.ExtraHost
-	// RunAs is the identity the container runs as, from docker.run-as. Its
+	// RunAs is the identity the container runs as, from docker.runAs. Its
 	// zero value is root, so the caller always sets it.
 	RunAs spec.RunAsID
 }
@@ -128,6 +128,29 @@ func Render(in Input) string {
 	return w.String()
 }
 
+// teardownImage is the image Teardown's one service names. compose takes no
+// service without an image, and `down` never pulls, runs or reads it.
+const teardownImage = "scratch"
+
+// Teardown is the compose file remove hands `docker compose down`: the project
+// and its one service by name alone -- docker.projectName and docker.name -- so
+// it is built from those two keys and needs nothing else of the env file. down
+// finds the container by its project and service and removes it with the
+// project's network; the configs and secrets the deployed file declares are
+// content and environment, which leave nothing on the engine to remove, so this
+// file declares none and down reads no credential.
+func Teardown(d *spec.Docker) string {
+	w := &yw{}
+	if d.ProjectName != "" {
+		w.Line(0, "name: "+compose.Quote(d.ProjectName))
+	}
+	w.Line(0, "services:")
+	w.Line(2, compose.Quote(d.Name)+":")
+	w.Line(4, "image: "+teardownImage)
+	w.Line(4, "container_name: "+compose.Quote(d.Name))
+	return w.String()
+}
+
 // secretList is the service's secrets in the order both the service block and
 // the top-level map list them: the credentials, each mounted at
 // spec.SecretsMountPath/<name> where the connector's configtree import reads it
@@ -187,7 +210,7 @@ func renderService(w *yw, in Input, inst Instance) {
 	}
 	// Identity and privileges are stated, never inherited. The image declares
 	// no USER, so without user: the connector would run as root -- host root,
-	// since docker runs it without a user namespace. run-as: image leaves out
+	// since docker runs it without a user namespace. runAs: default leaves out
 	// the user: line alone; the rest of the posture holds either way, and the
 	// connector needs no capability (it binds an unprivileged port).
 	if !inst.RunAs.Image {
@@ -206,10 +229,10 @@ func renderService(w *yw, in Input, inst Instance) {
 	if d.Resources.CPUSet != "" {
 		w.Line(4, "cpuset: "+compose.Quote(d.Resources.CPUSet))
 	}
-	if len(d.Ports) > 0 {
+	if len(d.Network.Ports) > 0 {
 		w.Line(4, "ports:")
-		for _, p := range d.Ports {
-			w.Line(6, "- "+compose.Quote(p.String()))
+		for _, p := range d.Network.Ports {
+			w.Line(6, "- "+compose.Quote(spec.PortText(p)))
 		}
 	}
 	// One host:ip item per hostname. The first colon is the separator, so a bare
@@ -224,7 +247,7 @@ func renderService(w *yw, in Input, inst Instance) {
 		}
 	}
 	// environment: TZ only when set, each JVM options variable only when it has
-	// something in it -- the MQ TLS flag, the operator's java-options, or both.
+	// something in it -- the MQ TLS flag, the operator's javaOptions, or both.
 	// Omit the whole key when nothing applies.
 	tool, jdk := spec.JavaEnv(inst.MQTLS, inst.JavaOptions)
 	if inst.Timezone != "" || tool != "" || jdk != "" || in.Syslog != nil {

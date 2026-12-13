@@ -68,6 +68,8 @@ block when stdin is not a terminal.
   validate, deploy, check, tear down.
 - [docs/configuration.md](docs/configuration.md): every `env.yaml` and
   workflow key.
+- [docs/migration.md](docs/migration.md): moving an `env.yaml` from the
+  previous release, key by key.
 - [docs/operations.md](docs/operations.md): every verb, flag, exit code and
   what gets generated.
 - [docs/troubleshooting.md](docs/troubleshooting.md): known pitfalls and

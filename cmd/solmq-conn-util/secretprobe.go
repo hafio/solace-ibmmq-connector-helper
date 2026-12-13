@@ -27,11 +27,11 @@ import (
 // too, naming what kubectl said; the preflight probe has already shown the
 // cluster is reachable.
 func probeOperatorSecrets(r gdurunner.Runner, k *spec.Kubernetes, probes []gen.SecretProbe, approvals execguard.Approvals) (errs []error, warns []string) {
-	argv, err := runner.ParseCommand(validate.PlatformKubernetes, k.Command, approvals)
+	argv, err := runner.ParseCommand(validate.PlatformKubernetes, k.CommandLine(), approvals)
 	if err != nil {
 		return []error{err}, nil
 	}
-	ns := k.Deployment.Namespace
+	ns := k.Namespace
 	for _, p := range probes {
 		doc, gerr := runner.KubernetesGetJSON(bg(), r, argv, ns, "secret", p.Name)
 		if gerr != nil {

@@ -32,8 +32,8 @@ const StoreFormat = "PKCS12"
 // `password-env` cannot be reached by yaml.v3's default
 // lowercase-the-field-name mapping.
 type Store struct {
-	Password    string         `yaml:"password" expand:"no"`     // credential: out of scope (rule 5)
-	PasswordEnv string         `yaml:"password-env" expand:"no"` // names a host var; expanding it would defeat the -env indirection
+	Password    string         `yaml:"password"`
+	PasswordEnv string         `yaml:"password-env"`
 	Create      *StoreSources  `yaml:"create"`
 	Existing    *StoreExisting `yaml:"existing"`
 }
@@ -60,12 +60,14 @@ type CertSources struct {
 // CertSource is one create.certs entry. Name is the alias a mapping gives it,
 // empty in a list.
 type CertSource struct {
-	Name string `expand:"no"` // an alias, not a path
+	Name string
 	File string
 }
 
 // UnmarshalYAML reads a list of files or a mapping of alias: file.
-// rawTLS.UnmarshalYAML has already checked the shape, naming the store.
+// rawTLS.UnmarshalYAML has already checked the shape and the aliases (the
+// block's own keys, which the strict decode does not reach below a custom
+// unmarshaler), naming the store.
 func (c *CertSources) UnmarshalYAML(node *yaml.Node) error {
 	node = deref(node)
 	switch node.Kind {
@@ -197,14 +199,13 @@ func (c TLSConfig) StoreNames() []string {
 //
 // Roles are the connector's own authority names, passed through verbatim. An
 // empty list is the connector's read-only default (GET only); "admin" is what
-// grants GET+POST, the only way to reach /actuator/workflows. Deliberately not
-// expand:"no" -- a role is an identity like Name, so ${VAR} resolves in it.
+// grants GET+POST, the only way to reach /actuator/workflows.
 // The tool never adds a role itself: the reserved status account it injects
 // carries none, which is exactly what keeps that account read-only.
 type User struct {
 	Name        string   `yaml:"name"`
-	Password    string   `yaml:"password" expand:"no"`     // credential: out of scope (rule 5)
-	PasswordEnv string   `yaml:"password-env" expand:"no"` // names a host var; expanding it would defeat the -env indirection
+	Password    string   `yaml:"password"`
+	PasswordEnv string   `yaml:"password-env"`
 	Roles       []string `yaml:"roles"`
 }
 
@@ -286,34 +287,29 @@ const LabelStoresDigestKey = "solace-connector/stores-sha256"
 const LabelDeployDigestKey = "solace-connector/deploy-sha256"
 
 // Security mirrors solace.connector.security. Management security is always
-// on now (see StatusUserName), so there is no enabled/disabled toggle to
-// model here; Enabled only carries a parsed security.enabled value through
-// to validate so a stale key is rejected instead of silently ignored.
+// on (see StatusUserName), so there is no enabled/disabled toggle to model
+// here; the retired security.enabled is an unknown key like any other.
 type Security struct {
-	Users   []User
-	Enabled *bool // removed; non-nil is a validation error
+	Users []User
 }
 
 // Management mirrors the Spring actuator settings. The block is always
-// emitted now, so there is nothing conditional left in this struct; Exposure
-// only carries a parsed management.exposure value through to validate so a
-// stale key is rejected instead of silently ignored.
+// emitted, so there is nothing conditional left in this struct; the retired
+// management.exposure is an unknown key like any other.
 type Management struct {
 	Port              int
-	Exposure          *string // removed; non-nil is a validation error
 	HealthShowDetails string
 }
 
 // LeaderElection captures solace.connector.management.leader-election plus the
 // management queue and Solace session used by active_active / active_standby.
 type LeaderElection struct {
-	Present   bool
-	Mode      string
-	Queue     string
-	ConnRef   string     // solace connection for the session (OR inline Session)
-	Session   *Side      // inline management session (alternative to ConnRef)
-	SolaceKey bool       // solace: was renamed to session:; true is a validation error
-	FailOver  *yaml.Node // verbatim leader-election.fail-over mapping
+	Present  bool
+	Mode     string
+	Queue    string
+	ConnRef  string     // solace connection for the session (OR inline Session)
+	Session  *Side      // inline management session (alternative to ConnRef)
+	FailOver *yaml.Node // verbatim leaderElection.fail-over mapping
 }
 
 // EffectiveMode returns le.Mode, defaulting to LeaderStandalone: an absent or
@@ -364,16 +360,19 @@ func (d *Defaults) Resolve(s Side) Side {
 	return r
 }
 
+// rawDefaults is the connector half of env.yaml's top level. Only the
+// top-level names are camelCase; the keys inside each block keep the spelling
+// of the connector property they land in.
 type rawDefaults struct {
 	TLS            *rawTLS            `yaml:"tls"`
 	Logging        *rawLogging        `yaml:"logging"`
 	Management     *rawManagement     `yaml:"management"`
 	Security       *rawSecurity       `yaml:"security"`
-	LeaderElection *rawLeader         `yaml:"leader-election"`
+	LeaderElection *rawLeader         `yaml:"leaderElection"`
 	Connections    map[string]rawSide `yaml:"connections"`
 	// yaml.Node value (not *yaml.Node) so the subtree is actually captured.
-	SolaceDefaults yaml.Node `yaml:"solace-defaults"`
-	MQDefaults     yaml.Node `yaml:"mq-defaults"`
+	SolaceDefaults yaml.Node `yaml:"solaceDefaults"`
+	MQDefaults     yaml.Node `yaml:"mqDefaults"`
 }
 
 type rawTLS struct {
@@ -416,11 +415,11 @@ func sortedKeys(m map[string]bool) []string {
 }
 
 // UnmarshalYAML accepts only tls.stores, a mapping of store names to store
-// blocks, and only the known keys at every level below it. ParseEnv decodes
-// without KnownFields, so without this the retired tls.truststore or a store's
-// retired file:, or a misspelled key (passwrd-env, cert:), would be dropped in
-// silence and the connection would trust the JVM default store, or present no
-// certificate, while env.yaml says otherwise.
+// blocks, and only the known keys at every level below it. ParseEnv's strict
+// decode stops at a custom unmarshaler, so without this a misspelled key
+// (passwrd-env, cert:) would be dropped in silence and the connection would
+// trust the JVM default store, or present no certificate, while env.yaml says
+// otherwise.
 func (r *rawTLS) UnmarshalYAML(node *yaml.Node) error {
 	if node.Kind != yaml.MappingNode {
 		return fmt.Errorf("tls must be a mapping holding stores:, got a %s", YAMLKind(node))
@@ -429,8 +428,6 @@ func (r *rawTLS) UnmarshalYAML(node *yaml.Node) error {
 		k, v := node.Content[i], deref(node.Content[i+1])
 		switch k.Value {
 		case "stores":
-		case "truststore", "keystore":
-			return fmt.Errorf("tls.%s is no longer read: define each store under tls.stores.<name> and select it on the connection with truststore: <name> or keystore: <name>", k.Value)
 		default:
 			return fmt.Errorf("tls.%s is not a key: tls takes only stores:, a mapping of store names to {password | password-env, create and/or existing}", k.Value)
 		}
@@ -462,8 +459,6 @@ func checkStoreBlock(name string, block *yaml.Node) error {
 	for n := 0; n+1 < len(block.Content); n += 2 {
 		key, val := block.Content[n].Value, deref(block.Content[n+1])
 		switch {
-		case key == "file" || key == "type":
-			return fmt.Errorf("tls.stores.%s.%s is no longer read: name a PKCS12 you provide with existing: {pkcs12: <file>}, or one a kubernetes Secret holds with existing: {secret: {name: <Secret>}}, or have the tool build one with create:", name, key)
 		case !storeKeys[key]:
 			return fmt.Errorf("tls.stores.%s.%s is not a store key: a store takes password or password-env, and create: and/or existing:", name, key)
 		case isNull(val):
@@ -524,6 +519,9 @@ func checkCreateBlock(name string, block *yaml.Node) error {
 			if val.Kind != yaml.SequenceNode && val.Kind != yaml.MappingNode {
 				return fmt.Errorf("tls.stores.%s.create.certs must be a list of files or a mapping of alias: file, got a %s", name, YAMLKind(val))
 			}
+			if err := checkCertAliases(name, val); err != nil {
+				return err
+			}
 		case "keys":
 			if val.Kind != yaml.SequenceNode {
 				return fmt.Errorf("tls.stores.%s.create.keys must be a list of {cert, chain, key} entries, got a %s", name, YAMLKind(val))
@@ -534,6 +532,28 @@ func checkCreateBlock(name string, block *yaml.Node) error {
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// checkCertAliases holds the keys of a create.certs mapping -- the aliases,
+// CertSources' own keys -- to a plain, non-empty name each, listed once: the
+// PKCS12 writer keys its entries by alias, so a second one would replace the
+// first. A list has no keys.
+func checkCertAliases(name string, certs *yaml.Node) error {
+	if certs.Kind != yaml.MappingNode {
+		return nil
+	}
+	seen := map[string]bool{}
+	for i := 0; i+1 < len(certs.Content); i += 2 {
+		k := deref(certs.Content[i])
+		switch {
+		case k.Kind != yaml.ScalarNode || k.Value == "":
+			return fmt.Errorf("tls.stores.%s.create.certs has an alias that is not a plain name (a %s): write each entry as <alias>: <file>", name, YAMLKind(k))
+		case seen[k.Value]:
+			return fmt.Errorf("tls.stores.%s.create.certs lists the alias %q twice: give each certificate its own alias", name, k.Value)
+		}
+		seen[k.Value] = true
 	}
 	return nil
 }
@@ -566,46 +586,51 @@ type rawLogging struct {
 }
 
 type rawManagement struct {
-	Port              int     `yaml:"port"`
-	Exposure          *string `yaml:"exposure"`
-	HealthShowDetails string  `yaml:"health-show-details"`
+	Port              int    `yaml:"port"`
+	HealthShowDetails string `yaml:"health-show-details"`
 }
 
 type rawSecurity struct {
-	Enabled *bool  `yaml:"enabled"`
-	Users   []User `yaml:"users"`
+	Users []User `yaml:"users"`
 }
 
 type rawLeader struct {
-	Mode    string     `yaml:"mode"`
-	Queue   string     `yaml:"queue"`
-	ConnRef string     `yaml:"conn-ref"`
-	Session *rawSolace `yaml:"session"` // inline management session (alternative to conn-ref)
-	// solace: is the retired spelling of session:. Captured as a bare node rather
-	// than a *rawSolace so ANY shape written under it parses -- a scalar, a list, a
-	// half-migrated block -- and reaches validate as the rename error, instead of
-	// failing here as a yaml type error that names neither key.
-	Solace   yaml.Node `yaml:"solace"`
-	FailOver yaml.Node `yaml:"fail-over"` // verbatim
+	Mode     string     `yaml:"mode"`
+	Queue    string     `yaml:"queue"`
+	ConnRef  string     `yaml:"conn-ref"`
+	Session  *rawSolace `yaml:"session"`   // inline management session (alternative to conn-ref)
+	FailOver yaml.Node  `yaml:"fail-over"` // verbatim
 }
 
-// ParseDefaults decodes a standalone defaults document. An empty/absent file
-// yields a zero Defaults. The unified env.yaml reuses defaultsFromRaw directly
-// (see ParseEnv) so both paths apply identical mapping and defaulting.
+// ParseDefaults decodes a standalone defaults document, as strictly as
+// ParseEnv. An empty/absent file yields a zero Defaults. The unified env.yaml
+// reuses defaultsFromRaw directly (see ParseEnv) so both paths apply identical
+// mapping and defaulting.
 func ParseDefaults(data []byte) (*Defaults, error) {
 	var raw rawDefaults
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("env.yaml: %v", err)
+	if err := decodeEnv(data, &raw); err != nil {
+		return nil, envDecodeError(err, data)
 	}
 	d := defaultsFromRaw(raw)
 	d.MisplacedTransforms = envTransforms(data)
 	return d, nil
 }
 
-// envTransforms decodes env.yaml a second time, into the generic tree, to find
-// the transform keys no struct has a field for. It cannot fail where the typed
-// decode it follows succeeded.
+// envTransforms lists the paths of the transform keys a decoded env.yaml holds
+// where no struct reads them -- inside a solace:, mq: or session block, since
+// the strict decode refuses one anywhere else -- for validate to refuse.
 func envTransforms(data []byte) []string {
+	var out []string
+	for _, k := range envTransformKeys(data) {
+		out = append(out, k.path)
+	}
+	return out
+}
+
+// envTransformKeys decodes env.yaml a second time, into the generic tree, to
+// find every transform key with its line. It finds none in a document that does
+// not parse.
+func envTransformKeys(data []byte) []transformKey {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return nil
@@ -631,21 +656,19 @@ func defaultsFromRaw(raw rawDefaults) *Defaults {
 	if raw.Management != nil {
 		d.Management = Management{
 			Port:              raw.Management.Port,
-			Exposure:          raw.Management.Exposure,
 			HealthShowDetails: raw.Management.HealthShowDetails,
 		}
 	}
 	if raw.Security != nil {
-		d.Security = Security{Enabled: raw.Security.Enabled, Users: raw.Security.Users}
+		d.Security = Security{Users: raw.Security.Users}
 	}
 	if raw.LeaderElection != nil {
 		le := LeaderElection{
-			Present:   true,
-			Mode:      raw.LeaderElection.Mode,
-			Queue:     raw.LeaderElection.Queue,
-			ConnRef:   raw.LeaderElection.ConnRef,
-			SolaceKey: nodePtr(raw.LeaderElection.Solace) != nil,
-			FailOver:  nodePtr(raw.LeaderElection.FailOver),
+			Present:  true,
+			Mode:     raw.LeaderElection.Mode,
+			Queue:    raw.LeaderElection.Queue,
+			ConnRef:  raw.LeaderElection.ConnRef,
+			FailOver: nodePtr(raw.LeaderElection.FailOver),
 		}
 		if raw.LeaderElection.Session != nil {
 			rs := rawSide{Solace: raw.LeaderElection.Session}

@@ -109,7 +109,7 @@ func TestMergePropNestedValues(t *testing.T) {
 
 // TestBuildCarriesExtraKeysOntoBothBinders pins the whole path for an inline
 // side: its other keys reach its own binder -- an MQ one as Extras, a Solace
-// one laid over solace-defaults with the connection winning in place.
+// one laid over solaceDefaults with the connection winning in place.
 func TestBuildCarriesExtraKeysOntoBothBinders(t *testing.T) {
 	d := &spec.Defaults{SolaceDefaults: propsNode(t, "connect-retries: -1\nreconnect-retries: -1\n")}
 	src := withExtra(t, mqSide("QM", "IN", spec.DestQueue, false), "user-authentication-mqcsp: false\npool:\n  max-connections: 5\n")
@@ -215,7 +215,7 @@ func TestBuildDropsExtraKeysTheToolManages(t *testing.T) {
 }
 
 // TestBuildLeaderElectionSessionCarriesExtraKeys pins the session's share of
-// this: its connection's other keys lay over solace-defaults exactly as a
+// this: its connection's other keys lay over solaceDefaults exactly as a
 // binder's do, and a managed-key spelling is dropped under the session's own
 // label.
 func TestBuildLeaderElectionSessionCarriesExtraKeys(t *testing.T) {
@@ -236,12 +236,12 @@ func TestBuildLeaderElectionSessionCarriesExtraKeys(t *testing.T) {
 	if !reflect.DeepEqual(le.Session.Extras, want) {
 		t.Errorf("session Extras = %v, want %v", le.Session.Extras, want)
 	}
-	if len(warns) != 1 || warns[0] != `leader-election session: passthrough overrides tool-managed key "msgVpn"; tool value kept` {
+	if len(warns) != 1 || warns[0] != `leaderElection session: passthrough overrides tool-managed key "msgVpn"; tool value kept` {
 		t.Errorf("warns = %v", warns)
 	}
 }
 
-// TestBuildMQDefaultsOverriddenByConnection pins mq-defaults: every MQ binder
+// TestBuildMQDefaultsOverriddenByConnection pins mqDefaults: every MQ binder
 // gets the block, a connection's own key replaces a default in place, and a
 // managed key in the block is dropped once, not once per binder.
 func TestBuildMQDefaultsOverriddenByConnection(t *testing.T) {
@@ -249,8 +249,8 @@ func TestBuildMQDefaultsOverriddenByConnection(t *testing.T) {
 	a := extraWF("0.yaml", withExtra(t, mqSide("QM1", "IN-0", spec.DestQueue, false), "applicationName: mine\n"), solaceSide("v", "OUT-0", spec.DestQueue, ""))
 	b := extraWF("1.yaml", mqSide("QM2", "IN-1", spec.DestQueue, false), solaceSide("v", "OUT-1", spec.DestQueue, ""))
 	m, warns := Build([]spec.Workflow{a, b}, d, Opts{})
-	if len(warns) != 1 || warns[0] != `mq-defaults: passthrough overrides tool-managed key "channel"; tool value kept` {
-		t.Errorf("warns = %v, want the one mq-defaults warning", warns)
+	if len(warns) != 1 || warns[0] != `mqDefaults: passthrough overrides tool-managed key "channel"; tool value kept` {
+		t.Errorf("warns = %v, want the one mqDefaults warning", warns)
 	}
 	var qm1, qm2 *MQBinder
 	for _, bd := range m.Binders {

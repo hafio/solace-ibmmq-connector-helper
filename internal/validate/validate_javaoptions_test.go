@@ -8,7 +8,7 @@ import (
 )
 
 // javaCtx is a docker run that is otherwise clean, carrying j as its
-// java-options: block -- so any error it returns is the block's.
+// javaOptions: block -- so any error it returns is the block's.
 func javaCtx(j *spec.JavaOptions) Context {
 	return Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: dockerOK(), CheckDocker: true, JavaOptions: j}
 }
@@ -32,7 +32,7 @@ func TestJavaOptionsAcceptsJVMSyntax(t *testing.T) {
 	} {
 		for _, j := range []*spec.JavaOptions{{Tool: v}, {JDK: v}} {
 			if errs, _ := Run(javaCtx(j)); len(errs) != 0 {
-				t.Errorf("java-options %+v should pass, got %v", *j, errs)
+				t.Errorf("javaOptions %+v should pass, got %v", *j, errs)
 			}
 		}
 	}
@@ -47,8 +47,8 @@ func TestJavaOptionsRejectsWhatThePlatformsReadDifferently(t *testing.T) {
 		name, value string
 		want        []string
 	}{
-		// What an unset ${VAR} with no default leaves behind after expansion.
-		{"a leftover variable reference", "-Xmx${HEAP}", []string{"contains '$'", "unset variable", ":default"}},
+		// A ${VAR} is passed on as written, never expanded, so it is refused here.
+		{"a variable reference", "-Xmx${HEAP}", []string{"contains '$'", "passes a ${VAR} on as written, never expanding it", "Write the value itself"}},
 		{"a double quote", `-Dgreeting="hi there"`, []string{`contains '"'`, "no quoting is needed"}},
 		{"a single quote", "-Dgreeting='hi'", []string{`contains '\''`, "no quoting is needed"}},
 		{"a backslash", `-Dpath=C:\temp`, []string{`contains '\\'`, "no quoting is needed"}},
@@ -58,7 +58,7 @@ func TestJavaOptionsRejectsWhatThePlatformsReadDifferently(t *testing.T) {
 		{"an invisible formatting character", "-Dx=a\u200bb", []string{"invisible formatting character U+200B", "remove it"}},
 		{"invalid UTF-8", "-Dx=a\xffb", []string{"not valid UTF-8", "Re-save the env file as UTF-8"}},
 		// What a trailing comment inside a >- block leaves in the value.
-		{"a comment inside a block", "-Xms512m # initial heap\n-Xmx1g", []string{"reads as a comment", "above the java-options: key"}},
+		{"a comment inside a block", "-Xms512m # initial heap\n-Xmx1g", []string{"reads as a comment", "above the javaOptions: key"}},
 		{"a block that opens with a comment", "# heap\n-Xmx1g", []string{"reads as a comment"}},
 	}
 	for _, c := range cases {
@@ -67,8 +67,8 @@ func TestJavaOptionsRejectsWhatThePlatformsReadDifferently(t *testing.T) {
 				key, envVar string
 				j           *spec.JavaOptions
 			}{
-				{"java-options.tool", "JAVA_TOOL_OPTIONS", &spec.JavaOptions{Tool: c.value}},
-				{"java-options.jdk", "JDK_JAVA_OPTIONS", &spec.JavaOptions{JDK: c.value}},
+				{"javaOptions.tool", "JAVA_TOOL_OPTIONS", &spec.JavaOptions{Tool: c.value}},
+				{"javaOptions.jdk", "JDK_JAVA_OPTIONS", &spec.JavaOptions{JDK: c.value}},
 			} {
 				errs, _ := Run(javaCtx(sub.j))
 				if len(errs) != 1 {
@@ -91,16 +91,16 @@ func TestJavaOptionsRejectsWhatThePlatformsReadDifferently(t *testing.T) {
 func TestJavaOptionsCheckedOnlyWhenAPlatformIsInPlay(t *testing.T) {
 	bad := &spec.JavaOptions{Tool: `-Dx="y"`}
 	errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, JavaOptions: bad})
-	if hasErr(errs, "java-options") {
-		t.Errorf("a config-only run must not check java-options, got %v", errs)
+	if hasErr(errs, "javaOptions") {
+		t.Errorf("a config-only run must not check javaOptions, got %v", errs)
 	}
 	for name, ctx := range map[string]Context{
 		"kubernetes": {Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), CheckKubernetes: true, JavaOptions: bad},
 		"docker":     {Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), CheckDocker: true, JavaOptions: bad},
 		"podman":     {Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), CheckPodman: true, JavaOptions: bad},
 	} {
-		if errs, _ := Run(ctx); !hasErr(errs, "java-options.tool (JAVA_TOOL_OPTIONS)") {
-			t.Errorf("%s: java-options must be checked, got %v", name, errs)
+		if errs, _ := Run(ctx); !hasErr(errs, "javaOptions.tool (JAVA_TOOL_OPTIONS)") {
+			t.Errorf("%s: javaOptions must be checked, got %v", name, errs)
 		}
 	}
 }

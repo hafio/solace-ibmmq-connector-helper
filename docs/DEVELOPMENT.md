@@ -104,7 +104,8 @@ and the durable-name derivation, so it can lint a spec and preview the
   `spec`, so a key added to `rawSolace`/`rawMQ` fails the build until the page
   lists it.
 - The port covers the static rules only. Store reading and building, and the
-  kubernetes `tolerations`/`affinity` checks, are left to the CLI.
+  kubernetes `placement.tolerations`/`placement.affinity` checks, are left to
+  the CLI.
 
 The script can be syntax-checked outside a browser:
 

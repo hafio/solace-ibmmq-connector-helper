@@ -4,12 +4,18 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
 
+// res is a docker or podman resources: block: memory, cpuset and cpu.
+func res(memory, cpuset, cpu string) spec.ContainerResources {
+	return spec.ContainerResources{Resources: envblock.Resources{Memory: memory, CPUSet: cpuset}, CPU: cpu}
+}
+
 // resourcesCtx is a docker or podman run that is otherwise clean, carrying r
 // as its resources: block -- so any error it returns is the block's.
-func resourcesCtx(platform string, r spec.Resources) Context {
+func resourcesCtx(platform string, r spec.ContainerResources) Context {
 	ctx := Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK()}
 	if platform == PlatformPodman {
 		p := podmanOK()
@@ -24,19 +30,19 @@ func resourcesCtx(platform string, r spec.Resources) Context {
 }
 
 // TestContainerResourcesAccepted pins what docker and podman may carry: a
-// decimal cpu quota, a cpuset list of cores and ranges, and a memory size in
-// the engines' own grammar with its units in either case.
+// decimal cpu count, a cpuset list of cores and ranges beside it, and a memory
+// size in the engines' own grammar with its units in either case.
 func TestContainerResourcesAccepted(t *testing.T) {
 	for _, platform := range []string{PlatformDocker, PlatformPodman} {
-		for _, r := range []spec.Resources{
+		for _, r := range []spec.ContainerResources{
 			{},
-			{CPU: "1", CPUSet: "0", Memory: "1g"},
-			{CPU: "1.5", CPUSet: "0-1", Memory: "512m"},
-			{CPU: "0.25", CPUSet: "0-3,5,7-9", Memory: "6m"},
-			{CPU: "000002", Memory: "8192K"},
-			{Memory: "6291456"},
-			{Memory: "100G"},
-			{Memory: "999999999999999999g"}, // too large to multiply; far above the floor
+			res("1g", "0", "1"),
+			res("512m", "0-1", "1.5"),
+			res("6m", "0-3,5,7-9", "0.25"),
+			res("8192K", "", ""),
+			res("6291456", "", ""),
+			res("100G", "", ""),
+			res("999999999999999999g", "", ""), // too large to multiply; far above the floor
 		} {
 			if errs, _ := Run(resourcesCtx(platform, r)); len(errs) != 0 {
 				t.Errorf("%s resources %+v should pass, got %v", platform, r, errs)
@@ -45,92 +51,97 @@ func TestContainerResourcesAccepted(t *testing.T) {
 	}
 }
 
-// TestContainerResourcesRejected covers every value the gate refuses, on both
-// platforms. Each message names the field path, quotes the value and says
-// what to write instead, and the newline cases would otherwise add a key to
-// the compose file or a directive to the unit.
+// TestContainerResourcesRejected covers every value refused, on both
+// platforms: the grammar is the module's (Shared, the value not shown), the 6m
+// floor the tool's own, after it. The newline cases would otherwise add a key
+// to the compose file or a directive to the unit, and a ${...} is refused like
+// any other character outside the grammar.
 func TestContainerResourcesRejected(t *testing.T) {
 	cases := []struct {
-		name string
-		r    spec.Resources
-		want []string
+		name   string
+		r      spec.ContainerResources
+		shared bool
+		want   []string
 	}{
-		{"cpu zero", spec.Resources{CPU: "0"}, []string{`resources.cpu "0" is zero`, "above 0"}},
-		{"cpu zero decimal", spec.Resources{CPU: "0.0"}, []string{`resources.cpu "0.0" is zero`}},
-		{"cpu millicpu", spec.Resources{CPU: "500m"}, []string{`resources.cpu "500m" is not a number of CPUs`, "not a Kubernetes quantity"}},
-		{"cpu negative", spec.Resources{CPU: "-1"}, []string{`resources.cpu "-1" is not a number of CPUs`}},
-		{"cpu too many digits", spec.Resources{CPU: "1234567"}, []string{"is not a number of CPUs"}},
-		{"cpu newline injection", spec.Resources{CPU: "1\nprivileged: true"}, []string{`resources.cpu "1\nprivileged: true" is not a number of CPUs`}},
-		{"cpu leftover variable", spec.Resources{CPU: "${CPUS}"}, []string{`resources.cpu "${CPUS}" still holds a ${...} reference`, ":default"}},
-		{"cpuset descending range", spec.Resources{CPUSet: "3-1"}, []string{`resources.cpuset "3-1" is not a CPU list`, "low to high"}},
-		{"cpuset empty item", spec.Resources{CPUSet: "0,,1"}, []string{"is not a CPU list"}},
-		{"cpuset trailing comma", spec.Resources{CPUSet: "0,"}, []string{"is not a CPU list"}},
-		{"cpuset space", spec.Resources{CPUSet: "0, 1"}, []string{"is not a CPU list"}},
-		{"cpuset open range", spec.Resources{CPUSet: "0-"}, []string{"is not a CPU list"}},
-		{"cpuset too many digits", spec.Resources{CPUSet: "0-1234567"}, []string{"is not a CPU list"}},
-		{"cpuset newline injection", spec.Resources{CPUSet: "0\nprivileged: true"}, []string{`resources.cpuset "0\nprivileged: true" is not a CPU list`}},
-		{"cpuset leftover variable", spec.Resources{CPUSet: "${SET}"}, []string{`resources.cpuset "${SET}" still holds a ${...} reference`}},
-		{"memory kubernetes quantity", spec.Resources{Memory: "1Gi"}, []string{`resources.memory "1Gi" is not a container memory size`, "such as 512m or 1g"}},
-		{"memory no digits", spec.Resources{Memory: "g"}, []string{"is not a container memory size"}},
-		{"memory fraction", spec.Resources{Memory: "1.5g"}, []string{"is not a container memory size"}},
-		{"memory too many digits", spec.Resources{Memory: "1234567890123456789"}, []string{"is not a container memory size"}},
-		{"memory newline injection", spec.Resources{Memory: "1g\nprivileged: true"}, []string{`resources.memory "1g\nprivileged: true" is not a container memory size`}},
-		{"memory leftover variable", spec.Resources{Memory: "${MEM}"}, []string{`resources.memory "${MEM}" still holds a ${...} reference`}},
-		{"memory below floor in m", spec.Resources{Memory: "5m"}, []string{`resources.memory "5m" is below 6m`, "at least 6m"}},
-		{"memory below floor in bytes", spec.Resources{Memory: "6291455"}, []string{"is below 6m"}},
-		{"memory below floor in k", spec.Resources{Memory: "6143k"}, []string{"is below 6m"}},
-		{"memory zero", spec.Resources{Memory: "0"}, []string{"is below 6m"}},
+		{"cpu zero", res("", "", "0"), true, []string{"resources.cpu: is zero"}},
+		{"cpu zero decimal", res("", "", "0.0"), true, []string{"resources.cpu: is zero"}},
+		{"cpu millicpu", res("", "", "500m"), true, []string{"resources.cpu: must be a number of CPUs", "a Kubernetes quantity such as 500m is not taken here"}},
+		{"cpu negative", res("", "", "-1"), true, []string{"resources.cpu: must be a number of CPUs"}},
+		{"cpu leading zero", res("", "", "000002"), true, []string{"resources.cpu: must be a number of CPUs"}},
+		{"cpu too many digits", res("", "", "1234567"), true, []string{"resources.cpu: must be a number of CPUs"}},
+		{"cpu newline injection", res("", "", "1\nprivileged: true"), true, []string{"resources.cpu: must be a number of CPUs"}},
+		{"cpu variable reference", res("", "", "${CPUS}"), true, []string{"resources.cpu: must be a number of CPUs"}},
+		{"cpuset descending range", res("", "3-1", ""), true, []string{"resources.cpuset: must be a list of CPU numbers and ranges", "low to high"}},
+		{"cpuset empty item", res("", "0,,1", ""), true, []string{"resources.cpuset: must be a list of CPU numbers"}},
+		{"cpuset trailing comma", res("", "0,", ""), true, []string{"resources.cpuset: must be a list of CPU numbers"}},
+		{"cpuset space", res("", "0, 1", ""), true, []string{"resources.cpuset: must be a list of CPU numbers"}},
+		{"cpuset open range", res("", "0-", ""), true, []string{"resources.cpuset: must be a list of CPU numbers"}},
+		{"cpuset too many digits", res("", "0-1234567", ""), true, []string{"resources.cpuset: must be a list of CPU numbers"}},
+		{"cpuset newline injection", res("", "0\nprivileged: true", ""), true, []string{"resources.cpuset: must be a list of CPU numbers"}},
+		{"cpuset variable reference", res("", "${SET}", ""), true, []string{"resources.cpuset: must be a list of CPU numbers"}},
+		{"memory kubernetes quantity", res("1Gi", "", ""), true, []string{"resources.memory: must be a number with an optional unit b, k, m or g", "such as 512m or 8g"}},
+		{"memory no digits", res("g", "", ""), true, []string{"resources.memory: must be a number with an optional unit"}},
+		{"memory fraction", res("1.5g", "", ""), true, []string{"resources.memory: must be a number with an optional unit"}},
+		{"memory too many digits", res("1234567890123456789", "", ""), true, []string{"resources.memory: must be a number with an optional unit"}},
+		{"memory newline injection", res("1g\nprivileged: true", "", ""), true, []string{"resources.memory: must be a number with an optional unit"}},
+		{"memory variable reference", res("${MEM}", "", ""), true, []string{"resources.memory: must be a number with an optional unit"}},
+		{"memory below floor in m", res("5m", "", ""), false, []string{`resources.memory "5m" is below 6m`, "at least 6m"}},
+		{"memory below floor in bytes", res("6291455", "", ""), false, []string{"is below 6m"}},
+		{"memory below floor in k", res("6143k", "", ""), false, []string{"is below 6m"}},
+		{"memory zero", res("0", "", ""), false, []string{"is below 6m"}},
 	}
 	for _, platform := range []string{PlatformDocker, PlatformPodman} {
 		for _, c := range cases {
 			errs, _ := Run(resourcesCtx(platform, c.r))
-			for _, w := range append([]string{platform + ".resources."}, c.want...) {
+			if len(errs) != 1 {
+				t.Errorf("%s %s: want exactly one error, got %v", platform, c.name, errs)
+				continue
+			}
+			for _, w := range append([]string{"env.yaml: " + platform + ".resources."}, c.want...) {
 				if !hasErr(errs, w) {
 					t.Errorf("%s %s: want %q in %v", platform, c.name, w, errs)
 				}
 			}
-			if len(errs) != 1 {
-				t.Errorf("%s %s: want exactly one error, got %v", platform, c.name, errs)
+			if errs[0].Shared != c.shared {
+				t.Errorf("%s %s: Shared = %v, want %v", platform, c.name, errs[0].Shared, c.shared)
 			}
 		}
 	}
 }
 
-// kubeResources is a kubernetes section that is otherwise clean, carrying r as
-// its deployment resources.
-func kubeResources(r spec.Resources) *spec.Kubernetes {
-	dep := baseKubeDeploy()
-	dep.Resources = r
-	return &spec.Kubernetes{Deployment: dep, Command: spec.DefaultKubeCommand, Service: baseKubeService(), Secrets: credsCreated()}
-}
-
-// kubeResourcesErrs runs validate over kubeResources(r), returning the errors.
-func kubeResourcesErrs(r spec.Resources) []Issue {
-	errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: kubeResources(r), CheckKubernetes: true})
-	return errs
-}
-
-// TestKubernetesResourcesRefuseCPUSet pins that cpuset is a docker and podman
-// key: kubernetes has no field for it, so it is an error rather than ignored.
-// The cpu and memory beside it keep their Kubernetes quantity grammar.
-func TestKubernetesResourcesRefuseCPUSet(t *testing.T) {
-	errs := kubeResourcesErrs(spec.Resources{CPU: "500m", CPUSet: "0-1", Memory: "1Gi"})
-	if len(errs) != 1 || !hasErr(errs, `kubernetes.deployment.resources.cpuset "0-1" is not supported`) || !hasErr(errs, "Remove kubernetes.deployment.resources.cpuset") {
-		t.Errorf("want one cpuset refusal, got %v", errs)
+// TestKubernetesResources pins the kubernetes resources: block: memory is the
+// module's Kubernetes quantity and cpu the tool's key handed to the module's
+// check, so both are refused there; cpuset is no kubernetes key (a pod spec
+// has no field for it), which the strict decode refuses at load.
+func TestKubernetesResources(t *testing.T) {
+	run := func(memory, cpu string) []Issue {
+		k := kubeOK()
+		k.Resources.Memory, k.Resources.CPU = memory, cpu
+		errs, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Kube: k, CheckKubernetes: true})
+		return errs
 	}
-	if errs := kubeResourcesErrs(spec.Resources{CPU: "1", Memory: "1Gi"}); len(errs) != 0 {
-		t.Errorf("a kubernetes quantity without cpuset must pass, got %v", errs)
+	for _, c := range []struct{ memory, cpu, want string }{
+		{"1g", "", "kubernetes.resources.memory: must be a number with an optional fraction"},
+		{"512m", "", "kubernetes.resources.memory: is a milli, micro or nano quantity"},
+		{"", "1.5x", "kubernetes.resources.cpu: must be a number with an optional fraction, then nothing or m"},
+		{"", "0m", "kubernetes.resources.cpu: is zero"},
+	} {
+		if errs := run(c.memory, c.cpu); len(errs) != 1 || !errs[0].Shared || !hasErr(errs, c.want) {
+			t.Errorf("memory %q cpu %q: want the module's one error %q, got %v", c.memory, c.cpu, c.want, errs)
+		}
+	}
+	if errs := run("1Gi", "500m"); len(errs) != 0 {
+		t.Errorf("Kubernetes quantities must pass, got %v", errs)
 	}
 }
 
-// extraHostsCtx is a docker run (or a kubernetes one) that is otherwise clean,
-// carrying hosts as its extra-hosts: list.
+// extraHostsCtx is a run of one platform that is otherwise clean, carrying
+// hosts as its extraHosts: list.
 func extraHostsCtx(platform string, hosts []spec.ExtraHost) Context {
 	ctx := Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), ExtraHosts: hosts}
 	switch platform {
 	case PlatformKubernetes:
-		ctx.Kube = kubeResources(spec.Resources{})
-		ctx.CheckKubernetes = true
+		ctx.Kube, ctx.CheckKubernetes = kubeOK(), true
 	case PlatformPodman:
 		ctx.Podman, ctx.CheckPodman = podmanOK(), true
 	default:
@@ -164,8 +175,9 @@ func TestExtraHostsAccepted(t *testing.T) {
 	}
 }
 
-// TestExtraHostsRejected covers every refusal. Each message names the entry,
-// quotes the value and says what to write instead.
+// TestExtraHostsRejected covers every refusal, now the module's: each message
+// names the entry and the part, shows no address or refused name, and says
+// what to write instead; a name listed twice names the entry it repeats.
 func TestExtraHostsRejected(t *testing.T) {
 	long := strings.Repeat("a", 64)
 	cases := []struct {
@@ -173,21 +185,22 @@ func TestExtraHostsRejected(t *testing.T) {
 		hosts []spec.ExtraHost
 		want  []string
 	}{
-		{"missing ip", []spec.ExtraHost{{Hostnames: []string{"a"}}}, []string{"extra-hosts[0].ip is required"}},
-		{"bad ip", []spec.ExtraHost{{IP: "10.0.0.300", Hostnames: []string{"a"}}}, []string{`extra-hosts[0].ip "10.0.0.300" is not an IP address`, "host-gateway"}},
-		{"ip is a name", []spec.ExtraHost{{IP: "mq1.internal", Hostnames: []string{"a"}}}, []string{"is not an IP address"}},
-		{"ip newline injection", []spec.ExtraHost{{IP: "10.0.0.5\nprivileged: true", Hostnames: []string{"a"}}}, []string{`extra-hosts[0].ip "10.0.0.5\nprivileged: true" is not an IP address`}},
-		{"ip zone", []spec.ExtraHost{{IP: "fe80::1%eth0", Hostnames: []string{"a"}}}, []string{`extra-hosts[0].ip "fe80::1%eth0" carries a zone`, "remove the %eth0 suffix"}},
-		{"no hostnames", []spec.ExtraHost{{IP: "10.0.0.5"}}, []string{`extra-hosts[0].hostnames is required`, `"10.0.0.5"`}},
-		{"empty hostname", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{""}}}, []string{`extra-hosts[0].hostnames[0] "" is not a valid DNS-1123 hostname`}},
-		{"uppercase hostname", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"MQ1"}}}, []string{`extra-hosts[0].hostnames[0] "MQ1" is not a valid DNS-1123 hostname`, "lowercase"}},
-		{"underscore hostname", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"mq_1"}}}, []string{"is not a valid DNS-1123 hostname"}},
-		{"hostname with colon", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"a:b"}}}, []string{"is not a valid DNS-1123 hostname"}},
-		{"hostname newline injection", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"a\nprivileged: true"}}}, []string{`hostnames[0] "a\nprivileged: true" is not a valid DNS-1123 hostname`}},
-		{"hostname label too long", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{long + ".internal"}}}, []string{"is not a valid DNS-1123 hostname"}},
-		{"hostname too long", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{strings.Repeat("a.", 127) + "a"}}}, []string{"is not a valid DNS-1123 hostname"}},
-		{"duplicate across entries", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"mq1"}}, {IP: "10.0.0.6", Hostnames: []string{"mq1"}}}, []string{`extra-hosts[1].hostnames[0] "mq1" is already listed in extra-hosts[0].hostnames[0]`, "under one entry"}},
-		{"duplicate within an entry", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"mq1", "mq1"}}}, []string{`extra-hosts[0].hostnames[1] "mq1" is already listed in extra-hosts[0].hostnames[0]`}},
+		{"missing ip", []spec.ExtraHost{{Hostnames: []string{"a"}}}, []string{"extraHosts[0].ip: is empty"}},
+		{"bad ip", []spec.ExtraHost{{IP: "10.0.0.300", Hostnames: []string{"a"}}}, []string{"extraHosts[0].ip: is not an IPv4 or IPv6 address", "host-gateway"}},
+		{"ip is a name", []spec.ExtraHost{{IP: "mq1.internal", Hostnames: []string{"a"}}}, []string{"is not an IPv4 or IPv6 address"}},
+		{"ip newline injection", []spec.ExtraHost{{IP: "10.0.0.5\nprivileged: true", Hostnames: []string{"a"}}}, []string{"extraHosts[0].ip: is not an IPv4 or IPv6 address"}},
+		{"ip zone", []spec.ExtraHost{{IP: "fe80::1%eth0", Hostnames: []string{"a"}}}, []string{"extraHosts[0].ip: carries a zone", "remove the zone"}},
+		{"no hostnames", []spec.ExtraHost{{IP: "10.0.0.5"}}, []string{"extraHosts[0].hostnames: is empty"}},
+		{"empty hostname", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{""}}}, []string{"extraHosts[0].hostnames[0]: must be a DNS-1123 host name"}},
+		{"uppercase hostname", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"MQ1"}}}, []string{"extraHosts[0].hostnames[0]: must be a DNS-1123 host name", "lower-case"}},
+		{"underscore hostname", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"mq_1"}}}, []string{"must be a DNS-1123 host name"}},
+		{"hostname with colon", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"a:b"}}}, []string{"must be a DNS-1123 host name"}},
+		{"hostname newline injection", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"a\nprivileged: true"}}}, []string{"hostnames[0]: must be a DNS-1123 host name"}},
+		{"hostname label too long", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{long + ".internal"}}}, []string{"must be a DNS-1123 host name"}},
+		{"hostname too long", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{strings.Repeat("a.", 127) + "a"}}}, []string{"must be a DNS-1123 host name"}},
+		{"duplicate across entries", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"mq1"}}, {IP: "10.0.0.6", Hostnames: []string{"mq1"}}}, []string{`extraHosts[1].hostnames[0] "mq1": is already listed at extraHosts[0].hostnames[0]`, "under one entry"}},
+		{"duplicate within an entry", []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"mq1", "mq1"}}}, []string{`extraHosts[0].hostnames[1] "mq1": is already listed at extraHosts[0].hostnames[0]`}},
+		{"a variable reference", []spec.ExtraHost{{IP: "${MQ_IP}", Hostnames: []string{"mq1"}}}, []string{"extraHosts[0].ip: is not an IPv4 or IPv6 address"}},
 	}
 	for _, platform := range []string{PlatformKubernetes, PlatformDocker, PlatformPodman} {
 		for _, c := range cases {
@@ -197,27 +210,40 @@ func TestExtraHostsRejected(t *testing.T) {
 					t.Errorf("%s %s: want %q in %v", platform, c.name, w, errs)
 				}
 			}
-			if len(errs) != 1 {
-				t.Errorf("%s %s: want exactly one error, got %v", platform, c.name, errs)
+			if len(errs) != 1 || !errs[0].Shared {
+				t.Errorf("%s %s: want exactly one Shared error, got %v", platform, c.name, errs)
 			}
 		}
 	}
 }
 
-// TestExtraHostsHostGatewayWarnsOnKubernetes pins that the value only docker
-// and podman resolve is a warning, one per entry, where a pod spec takes an
-// address alone, and that the message says to give one.
-func TestExtraHostsHostGatewayWarnsOnKubernetes(t *testing.T) {
+// TestExtraHostsHostGatewayOnKubernetesIsAValidateError pins the value only
+// docker and podman resolve, on kubernetes: the module leaves the entry out of
+// the pod (KubernetesEnv.Unwritten), which validate alone (Lint) reports as an
+// error, one per entry, naming it; generate and deploy leave it out without a
+// word.
+func TestExtraHostsHostGatewayOnKubernetesIsAValidateError(t *testing.T) {
 	hosts := []spec.ExtraHost{
 		{IP: "10.0.0.5", Hostnames: []string{"mq1"}},
 		{IP: spec.HostGateway, Hostnames: []string{"host.docker.internal"}},
 	}
-	errs, warns := Run(extraHostsCtx(PlatformKubernetes, hosts))
-	if len(errs) != 0 {
-		t.Errorf("host-gateway must not be an error on kubernetes, got %v", errs)
+	ctx := extraHostsCtx(PlatformKubernetes, hosts)
+	errs, warns := Run(ctx)
+	if len(errs) != 0 || hasErr(warns, "extraHosts") {
+		t.Errorf("outside validate host-gateway is left out without a word, got errs %v, warns %v", errs, warns)
 	}
-	if len(warns) != 1 || !hasErr(warns, `extra-hosts[1].ip "host-gateway" is left out of the kubernetes Deployment`) || !hasErr(warns, "Give the node's IP") {
-		t.Errorf("want one host-gateway warning naming entry 1, got %v", warns)
+	ctx.Lint = true
+	errs, _ = Run(ctx)
+	if len(errs) != 1 || !errs[0].Shared || !hasErr(errs, `env.yaml: extraHosts[1].ip "host-gateway": has no form on Kubernetes`) || !hasErr(errs, "write the host's address") {
+		t.Errorf("validate must report the one host-gateway entry, got %v", errs)
+	}
+	// On docker and podman the entry is written, under validate too.
+	for _, platform := range []string{PlatformDocker, PlatformPodman} {
+		c := extraHostsCtx(platform, hosts)
+		c.Lint = true
+		if errs, _ := Run(c); len(errs) != 0 {
+			t.Errorf("%s: host-gateway is written, got %v", platform, errs)
+		}
 	}
 }
 
@@ -226,7 +252,7 @@ func TestExtraHostsHostGatewayWarnsOnKubernetes(t *testing.T) {
 func TestExtraHostsCheckedOnlyWhenAPlatformIsInPlay(t *testing.T) {
 	ctx := extraHostsCtx(PlatformDocker, []spec.ExtraHost{{IP: "nope"}})
 	ctx.Docker, ctx.CheckDocker = nil, false
-	if errs, _ := Run(ctx); hasErr(errs, "extra-hosts") {
-		t.Errorf("no platform in play, so no extra-hosts check: %v", errs)
+	if errs, _ := Run(ctx); hasErr(errs, "extraHosts") {
+		t.Errorf("no platform in play, so no extraHosts check: %v", errs)
 	}
 }

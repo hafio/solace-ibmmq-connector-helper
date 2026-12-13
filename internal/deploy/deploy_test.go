@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"gopkg.in/yaml.v3"
@@ -15,13 +16,27 @@ import (
 )
 
 func baseKube() *spec.Kubernetes {
+	replicas := 1
 	return &spec.Kubernetes{
-		Deployment: spec.Deployment{
-			Name: "solmq", Namespace: "ns", Replicas: 1,
-			Resources: spec.Resources{CPU: "1", Memory: "1Gi"},
-		},
-		Service: spec.Service{Enabled: true, Port: spec.Port{Host: 8090, Container: 8090}},
+		Kubernetes: envblock.Kubernetes{Name: "solmq", Namespace: "ns"},
+		Replicas:   &replicas,
+		Resources:  spec.KubeResources{KubeResources: envblock.KubeResources{Memory: "1Gi"}, CPU: "1"},
+		Service:    envblock.Service{Ports: []envblock.ServicePort{{Name: "management", Port: 8090, TargetPort: 8090}}},
 	}
+}
+
+// credentialRef is one credential the config references, as the consolidated
+// model lists it: what makes the tool build, mount and remove its own
+// credentials Secret.
+var credentialRef = consolidate.SecretRef{Stable: "SOL_PASSWORD", EnvVar: "SOL_PASSWORD"}
+
+// pullAccount is a top-level image block stating a registry account, the
+// material the tool builds the image-pull Secret from.
+func pullAccount() *spec.Image {
+	img := &spec.Image{}
+	img.Name, img.Tag = "solace/solace-pubsub-connector-ibmmq", "2.13.0"
+	img.User, img.PassEnv = "svc-puller", "REGISTRY_PASSWORD"
+	return img
 }
 
 // one builds a connector instance (the common test-fixture case), running as
@@ -31,17 +46,16 @@ func one(name, appYAML string, m *consolidate.Model) Instance {
 }
 
 // fullFixtureInput builds the everything-on fixture shared by TestRenderFull
-// and TestRenderFull_ExactDocument so the two cannot drift.
+// and TestRenderFull_ExactDocument so the two cannot drift. The resolved
+// credential is what makes the tool build its credentials Secret: no existing
+// one is named.
 func fullFixtureInput() Input {
 	k := baseKube()
-	k.Secrets = spec.Secrets{
-		Credentials: &spec.CredentialsSecret{Create: &spec.CredCreate{}},
-	}
 	return Input{
 		Kube: k, Defaults: &spec.Defaults{},
 		CredKVs:  []KV{{Key: "A", Val: `sec"ret`}},
 		Stores:   []StoreFile{{Name: "mq-ca", Base64: "QUJD"}},
-		Instance: one(k.Deployment.Name, "spring:\n  x: 1\n\n  y: 2\n", &consolidate.Model{MQTLS: true, Stores: []consolidate.StoreUse{{Name: "mq-ca", File: "./mq-ca.p12", Trusted: true}}}),
+		Instance: one(k.Name, "spring:\n  x: 1\n\n  y: 2\n", &consolidate.Model{MQTLS: true, Stores: []consolidate.StoreUse{{Name: "mq-ca", File: "./mq-ca.p12", Trusted: true}}}),
 	}
 }
 
@@ -247,8 +261,8 @@ spec:
 // YAML would read as anything but a string quoted. None set writes none.
 func TestRenderDeploymentNodeSelector(t *testing.T) {
 	k := baseKube()
-	k.Deployment.NodeSelector = map[string]string{"zone": "a", "kubernetes.io/os": "linux", "gpu": "true", "spare": "", "2": "x"}
-	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})})
+	k.Placement.NodeSelector = map[string]string{"zone": "a", "kubernetes.io/os": "linux", "gpu": "true", "spare": "", "2": "x"}
+	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
 	want := "      automountServiceAccountToken: false\n" +
 		"      nodeSelector:\n" +
 		"        \"2\": x\n" +
@@ -260,8 +274,8 @@ func TestRenderDeploymentNodeSelector(t *testing.T) {
 	if !strings.Contains(out, want) {
 		t.Errorf("want the sorted, quoted nodeSelector in the pod spec\n%s\n---\n%s", want, out)
 	}
-	k.Deployment.NodeSelector = nil
-	if out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})}); strings.Contains(out, "nodeSelector") {
+	k.Placement.NodeSelector = nil
+	if out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})}); strings.Contains(out, "nodeSelector") {
 		t.Errorf("no node selector set, so none may be written\n%s", out)
 	}
 }
@@ -271,11 +285,11 @@ func TestRenderDeploymentNodeSelector(t *testing.T) {
 func TestRenderDeploymentTolerations(t *testing.T) {
 	k := baseKube()
 	secs := int64(300)
-	k.Deployment.Tolerations = []spec.Toleration{
+	k.Placement.Tolerations = []spec.Toleration{
 		{Key: "dedicated", Operator: "Equal", Value: "true", Effect: "NoSchedule"},
 		{Operator: "Exists", Effect: "NoExecute", TolerationSeconds: &secs},
 	}
-	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})})
+	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
 	want := "      tolerations:\n" +
 		"        - key: dedicated\n" +
 		"          operator: Equal\n" +
@@ -300,11 +314,11 @@ func TestRenderDeploymentAffinityAndSpread(t *testing.T) {
 	}
 	render := func(spread string, aff *yaml.Node) string {
 		k := baseKube()
-		k.Deployment.Spread = spread
+		k.Placement.Spread = spread
 		if aff != nil {
-			k.Deployment.Affinity = *aff
+			k.Placement.Affinity = *aff
 		}
-		return mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})})
+		return mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
 	}
 	verbatim := "      affinity:\n" +
 		"        nodeAffinity:\n" +
@@ -349,7 +363,7 @@ func TestRenderDeploymentAffinityAndSpread(t *testing.T) {
 // status script under its own key, alongside application.yml.
 func TestRenderConfigMapStatusScript(t *testing.T) {
 	k := baseKube()
-	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})})
+	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
 	for _, want := range []string{"status: |", "    #!/bin/sh", "    echo status"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q\n---\n%s", want, out)
@@ -383,8 +397,8 @@ func lineDiff(want, got string) string {
 
 func TestRenderNoSecretsNoServiceNoTLS(t *testing.T) {
 	k := baseKube()
-	k.Service.Enabled = false
-	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{MQTLS: false})})
+	k.Service.Ports = nil
+	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{MQTLS: false})})
 	for _, no := range []string{
 		"JAVA_TOOL_OPTIONS", "- name: secrets", "mountPath: " + SecretsMountPath, "kind: Secret", "kind: Service", "- name: stores",
 		"logback-spring.xml", "LOGGING_SYSLOG_HOST", "- name: libs", "initContainers:",
@@ -395,13 +409,13 @@ func TestRenderNoSecretsNoServiceNoTLS(t *testing.T) {
 	}
 }
 
-// TestRenderJavaOptionsEnv covers the java-options: block on kubernetes: both
+// TestRenderJavaOptionsEnv covers the javaOptions: block on kubernetes: both
 // variables become container env entries, the MQ TLS flag stays first in
 // JAVA_TOOL_OPTIONS, and the operator's options alone are enough to open the
 // env: list when there is no timezone, TLS or syslog to put in it.
 func TestRenderJavaOptionsEnv(t *testing.T) {
 	k := baseKube()
-	inst := one(k.Deployment.Name, "x: 1\n", &consolidate.Model{MQTLS: true})
+	inst := one(k.Name, "x: 1\n", &consolidate.Model{MQTLS: true})
 	inst.JavaOptions = &spec.JavaOptions{Tool: "-Xms512m\n-Xmx1g", JDK: "-Duser.language=en"}
 	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: inst})
 	want := "            - name: JAVA_TOOL_OPTIONS\n" +
@@ -412,19 +426,19 @@ func TestRenderJavaOptionsEnv(t *testing.T) {
 		t.Errorf("env entries missing or wrong, want:\n%s\ngot:\n%s", want, out)
 	}
 
-	bare := one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})
+	bare := one(k.Name, "x: 1\n", &consolidate.Model{})
 	bare.Timezone = ""
 	bare.JavaOptions = &spec.JavaOptions{JDK: "-Duser.language=en"}
 	out = mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: bare})
 	if !strings.Contains(out, "          env:\n            - name: JDK_JAVA_OPTIONS\n") {
-		t.Errorf("java-options alone must open the env: list:\n%s", out)
+		t.Errorf("javaOptions alone must open the env: list:\n%s", out)
 	}
 	if strings.Contains(out, "JAVA_TOOL_OPTIONS") {
 		t.Errorf("JAVA_TOOL_OPTIONS must be absent with no TLS and no tool options:\n%s", out)
 	}
 }
 
-// TestEnvValueQuoteEscapes pins the render-side half of the java-options gate:
+// TestEnvValueQuoteEscapes pins the render-side half of the javaOptions gate:
 // validate refuses these characters, but a value that reached the renderer
 // anyway must still reach the container as written -- '$' doubled, since
 // kubernetes expands $(VAR) inside env values and reads $$ as one '$', and
@@ -445,7 +459,7 @@ func TestEnvValueQuoteEscapes(t *testing.T) {
 func TestRenderSyslogUDP(t *testing.T) {
 	k := baseKube()
 	sys := &spec.Syslog{Host: "sys.host", Port: 514, Protocol: spec.SyslogUDP}
-	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Syslog: sys, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})})
+	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Syslog: sys, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
 	for _, want := range []string{
 		"logback-spring.xml: |", "ch.qos.logback.classic.net.SyslogAppender",
 		"- name: LOGGING_SYSLOG_APPNAME", "value: solmq",
@@ -465,7 +479,7 @@ func TestRenderSyslogUDP(t *testing.T) {
 func TestRenderSyslogTCP(t *testing.T) {
 	k := baseKube()
 	sys := &spec.Syslog{Host: "sys.host", Port: 6514, Protocol: spec.SyslogTCP}
-	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Syslog: sys, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})})
+	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Syslog: sys, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
 	for _, want := range []string{"LogstashTcpSocketAppender", "<destination>${SYSLOG_HOST}:${SYSLOG_PORT}</destination>"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q", want)
@@ -481,7 +495,7 @@ func TestRenderSyslogTCP(t *testing.T) {
 func TestRenderLibsPVCExisting(t *testing.T) {
 	k := baseKube()
 	k.Libs = &spec.Libs{PVC: &spec.LibsPVC{Existing: "my-pvc"}}
-	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})})
+	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
 	for _, want := range []string{"claimName: my-pvc", "mountPath: /app/external/libs"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q\n%s", want, out)
@@ -495,22 +509,17 @@ func TestRenderLibsPVCExisting(t *testing.T) {
 }
 
 // TestCreatedSecretsTakeDerivedNames pins the fix for two instances sharing
-// one namespace: every Secret the tool builds is named after deployment.name,
+// one namespace: every Secret the tool builds is named after kubernetes.name,
 // so neither instance's deploy can overwrite the other's credentials and
-// neither one's remove can delete them. The retired create.name keys an old
-// env.yaml still carries are ignored rather than rejected, so that file keeps
-// deploying; only validate reports them.
+// neither one's remove can delete them. There is no key to name them otherwise:
+// the retired create.name keys are unknown keys, refused at load.
 func TestCreatedSecretsTakeDerivedNames(t *testing.T) {
 	k := baseKube()
-	k.Secrets = spec.Secrets{
-		Credentials: &spec.CredentialsSecret{Create: &spec.CredCreate{Name: "shared-creds"}},
-		Stores:      &spec.StoresSecret{Create: &spec.StoreCreate{Name: "shared-tls"}},
-	}
 	out := mustRender(t, Input{
 		Kube: k, Defaults: &spec.Defaults{},
 		CredKVs:  []KV{{Key: "A", Val: "x"}},
 		Stores:   []StoreFile{{Name: "mq-ca", Base64: "QUJD"}},
-		Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{Stores: []consolidate.StoreUse{{Name: "mq-ca", File: "./t.p12"}}}),
+		Instance: one(k.Name, "x: 1\n", &consolidate.Model{Stores: []consolidate.StoreUse{{Name: "mq-ca", File: "./t.p12"}}}),
 	})
 	for _, want := range []string{
 		"  name: solmq" + spec.CredentialsSecretSuffix + "\n",
@@ -522,38 +531,29 @@ func TestCreatedSecretsTakeDerivedNames(t *testing.T) {
 			t.Errorf("missing %q:\n%s", want, out)
 		}
 	}
-	for _, retired := range []string{"shared-creds", "shared-tls"} {
-		if strings.Contains(out, retired) {
-			t.Errorf("the retired name %q must be ignored, but it reached the manifest:\n%s", retired, out)
-		}
-	}
 }
 
 func TestRenderLibsPVCCreate(t *testing.T) {
 	k := baseKube()
-	// Name is the retired key: it must not reach the manifest at all.
 	k.Libs = &spec.Libs{PVC: &spec.LibsPVC{Create: &spec.PVCCreate{
-		Name: "jar-libs", Storage: "2Gi", NFS: spec.NFS{Server: "nfs1", Path: "/libs"},
+		Storage: "2Gi", NFS: spec.NFS{Server: "nfs1", Path: "/libs"},
 	}}}
-	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})})
-	claim := k.Deployment.Name + spec.LibsPVCSuffix
+	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
+	claim := k.Name + spec.LibsPVCSuffix
 	for _, want := range []string{
 		// The claim is named after the deployment, so no other instance in the
 		// namespace can share it; the PV name carries the namespace on top,
 		// because the PV is cluster-scoped. Both must agree on volumeName.
-		"kind: PersistentVolume", "name: " + spec.LibsPVName(k.Deployment.Namespace, claim),
+		"kind: PersistentVolume", "name: " + spec.LibsPVName(k.Namespace, claim),
 		"persistentVolumeReclaimPolicy: Retain",
 		"server: nfs1", "path: /libs", "readOnly: true",
 		"kind: PersistentVolumeClaim", "name: " + claim + "\n", `storageClassName: ""`,
-		"volumeName: " + spec.LibsPVName(k.Deployment.Namespace, claim),
+		"volumeName: " + spec.LibsPVName(k.Namespace, claim),
 		"storage: 2Gi", "claimName: " + claim,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q\n%s", want, out)
 		}
-	}
-	if strings.Contains(out, "jar-libs") {
-		t.Errorf("the retired libs.pvc.create.name must be ignored, but it reached the manifest:\n%s", out)
 	}
 	if strings.Index(out, "kind: PersistentVolume") > strings.Index(out, "kind: Deployment") {
 		t.Error("PV/PVC must precede the Deployment")
@@ -563,9 +563,9 @@ func TestRenderLibsPVCCreate(t *testing.T) {
 func TestRenderLibsDownload(t *testing.T) {
 	k := baseKube()
 	k.Libs = &spec.Libs{Download: &spec.LibsDownload{
-		URLs: []string{"https://repo/a.jar", "https://repo/b.jar"}, Image: "busybox:1.37",
+		URLs: []string{"https://repo/a.jar", "https://repo/b.jar"}, Image: envblock.ImageRef{Name: "busybox", Tag: "1.37"},
 	}}
-	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})})
+	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
 	for _, want := range []string{
 		"initContainers:", "- name: libs-download", "image: busybox:1.37",
 		`wget -O '/libs/a.jar' 'https://repo/a.jar' && wget -O '/libs/b.jar' 'https://repo/b.jar'`,
@@ -577,9 +577,21 @@ func TestRenderLibsDownload(t *testing.T) {
 	}
 	// download into an existing PVC instead of emptyDir
 	k.Libs.Download.PVC = "dl-pvc"
-	out = mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})})
+	out = mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
 	if !strings.Contains(out, "claimName: dl-pvc") || strings.Contains(out, "emptyDir: {}") {
 		t.Errorf("download pvc volume wrong:\n%s", out)
+	}
+	// The image block's three keys make one reference: the registry joins the
+	// name, and none stated is the default download image.
+	k.Libs.Download.Image = envblock.ImageRef{Registry: "registry.internal:5000", Name: "tools/busybox", Tag: "1.36"}
+	out = mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
+	if !strings.Contains(out, "          image: registry.internal:5000/tools/busybox:1.36\n") {
+		t.Errorf("want the download image with its registry:\n%s", out)
+	}
+	k.Libs.Download.Image = envblock.ImageRef{}
+	out = mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
+	if !strings.Contains(out, "          image: busybox:1.37\n") {
+		t.Errorf("no download image stated, want the default busybox:1.37:\n%s", out)
 	}
 }
 
@@ -589,7 +601,7 @@ func TestRenderLibsDownload(t *testing.T) {
 func TestRenderStatusScriptMountAfterLibs(t *testing.T) {
 	k := baseKube()
 	k.Libs = &spec.Libs{PVC: &spec.LibsPVC{Existing: "my-pvc"}}
-	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})})
+	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
 	libsIdx := strings.Index(out, "mountPath: /app/external/libs\n")
 	statusIdx := strings.Index(out, "mountPath: /app/external/.status-script")
 	if libsIdx == -1 || statusIdx == -1 || statusIdx < libsIdx {
@@ -602,7 +614,7 @@ func TestRenderStatusScriptMountAfterLibs(t *testing.T) {
 
 func TestRenderNamespaceAlwaysFirst(t *testing.T) {
 	k := baseKube()
-	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})})
+	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
 	// The Namespace doc is always emitted first, before the ConfigMap, and names
 	// the deployment namespace.
 	nsDoc := "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ns\n"
@@ -616,11 +628,12 @@ func TestRenderNamespaceAlwaysFirst(t *testing.T) {
 
 func TestRenderExistingSecrets(t *testing.T) {
 	k := baseKube()
-	k.Secrets = spec.Secrets{
-		Credentials: &spec.CredentialsSecret{Existing: "my-creds"},
+	k.Secrets = envblock.Secrets{Credentials: envblock.Existing{Existing: "my-creds"}}
+	m := &consolidate.Model{
+		Secrets: []consolidate.SecretRef{credentialRef},
+		Stores:  []consolidate.StoreUse{{Name: "mq-ca", Secret: &spec.StoreSecret{Name: "my-tls"}}},
 	}
-	m := &consolidate.Model{Stores: []consolidate.StoreUse{{Name: "mq-ca", Secret: &spec.StoreSecret{Name: "my-tls"}}}}
-	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", m)})
+	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", m)})
 	if strings.Contains(out, "kind: Secret") {
 		t.Error("existing secrets must not emit Secret docs")
 	}
@@ -662,7 +675,7 @@ func TestStoresVolumeProjectsEverySource(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			k := baseKube()
-			out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{Stores: c.uses})})
+			out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{Stores: c.uses})})
 			if c.sources == "" {
 				if strings.Contains(out, "- name: stores") {
 					t.Errorf("no store selected, no stores volume:\n%s", out)
@@ -749,10 +762,8 @@ func TestProbesSplitLivenessFromReadiness(t *testing.T) {
 }
 
 // TestManagementPort pins that ManagementPort is exactly
-// Defaults.EffectiveManagementPort: Kube.Service.Port is a targetPort mapping,
-// not a management-port fallback (spec resolves an unset service.port to the
-// management port itself, before Render/ManagementPort ever see it -- see
-// internal/spec's TestPortDefaultsFollowManagementPort).
+// Defaults.EffectiveManagementPort: kubernetes.service.ports plays no part, as
+// an entry's targetPort is not necessarily the management port.
 func TestManagementPort(t *testing.T) {
 	if got := ManagementPort(Input{Kube: baseKube(), Defaults: &spec.Defaults{Management: spec.Management{Port: 9999}}}); got != 9999 {
 		t.Errorf("mgmt = %d want 9999", got)
@@ -800,7 +811,7 @@ func TestRenderLeaderModeLabels(t *testing.T) {
 func TestRenderSelectorMatchLabelsAppOnly(t *testing.T) {
 	k := baseKube()
 	defs := &spec.Defaults{LeaderElection: spec.LeaderElection{Present: true, Mode: spec.LeaderActiveActive}}
-	out := mustRender(t, Input{Kube: k, Defaults: defs, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})})
+	out := mustRender(t, Input{Kube: k, Defaults: defs, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
 	want := "  selector:\n    matchLabels:\n      app: solmq\n  template:"
 	if !strings.Contains(out, want) {
 		t.Errorf("selector must be app-only:\n%s", out)
@@ -815,74 +826,99 @@ func TestQuoteRes(t *testing.T) {
 
 func TestRenderNoResources(t *testing.T) {
 	k := baseKube()
-	k.Deployment.Resources = spec.Resources{}
-	if strings.Contains(mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x\n", &consolidate.Model{})}), "resources:") {
+	k.Resources = spec.KubeResources{}
+	if strings.Contains(mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x\n", &consolidate.Model{})}), "resources:") {
 		t.Error("no resources block expected when all empty")
 	}
 }
 
-// TestRenderServicePort pins that Render renders whatever spec.Port it is
-// given verbatim (port: Host, targetPort: Container), with no fallback logic
-// of its own. An unset service.port is resolved by spec.applyKubeDefaults
-// before Render ever sees it (mgmtPort:mgmtPort, including a non-default
-// management.port), so that resolution is exercised here as an
-// already-resolved Port, matching what production wiring (internal/gen builds
-// Input from spec.Env.Kubernetes/Defaults) actually passes in.
+// TestRenderServicePort pins the Service's ports: one entry per
+// kubernetes.service.ports entry, in order, each with its port and its
+// targetPort as written, with no fallback to the management port. An entry with
+// no name is called management, as the one port of the Service always was, and
+// one with no targetPort targets its port. The type and the protocol are
+// checked now and written from step 2 of the adoption round, so neither
+// reaches the Service yet. No ports, no Service: TestRenderNoSecretsNoServiceNoTLS.
 func TestRenderServicePort(t *testing.T) {
-	render := func(port spec.Port, defs *spec.Defaults) string {
-		k := baseKube()
-		k.Service = spec.Service{Enabled: true, Port: port}
-		return mustRender(t, Input{Kube: k, Defaults: defs, Instance: one("solmq", "spring: {}\n", &consolidate.Model{})})
-	}
-	// The Service block is the only place both keys appear together, so matching
-	// the pair pins the service port rather than the container/probe ports.
-	svcBlock := func(port spec.Port) string {
-		return "      port: " + strconv.Itoa(port.Host) + "\n      targetPort: " + strconv.Itoa(port.Container) + "\n"
+	entry := func(name string, port, target int) string {
+		return "    - name: " + name + "\n      port: " + strconv.Itoa(port) + "\n      targetPort: " + strconv.Itoa(target) + "\n"
 	}
 	cases := []struct {
-		name string
-		port spec.Port
-		defs *spec.Defaults
+		name  string
+		svc   envblock.Service
+		ports string // the Service's ports: block, which ends the manifest
 	}{
-		{"host:container distinct ports", spec.Port{Host: 8081, Container: 9000}, &spec.Defaults{}},
-		{"resolved to the default management port", spec.Port{Host: 8090, Container: 8090}, &spec.Defaults{}},
-		{"resolved to a non-default management port", spec.Port{Host: 9500, Container: 9500}, &spec.Defaults{Management: spec.Management{Port: 9500}}},
+		{"distinct port and targetPort",
+			envblock.Service{Ports: []envblock.ServicePort{{Name: "management", Port: 8081, TargetPort: 9000}}},
+			entry("management", 8081, 9000)},
+		{"an unnamed single port is called management",
+			envblock.Service{Ports: []envblock.ServicePort{{Port: 8090, TargetPort: 8090}}},
+			entry("management", 8090, 8090)},
+		{"no targetPort targets the port",
+			envblock.Service{Ports: []envblock.ServicePort{{Name: "mgmt", Port: 9500}}},
+			entry("mgmt", 9500, 9500)},
+		{"two named ports in order",
+			envblock.Service{Ports: []envblock.ServicePort{
+				{Name: "management", Port: 8090, TargetPort: 8090},
+				{Name: "metrics", Port: 9100, TargetPort: 9404, Protocol: "TCP"},
+			}},
+			entry("management", 8090, 8090) + entry("metrics", 9100, 9404)},
+		{"a stated type is checked only",
+			envblock.Service{Type: "NodePort", Ports: []envblock.ServicePort{{Name: "management", Port: 8090, TargetPort: 8090}}},
+			entry("management", 8090, 8090)},
 	}
 	for _, c := range cases {
-		out := render(c.port, c.defs)
-		if want := svcBlock(c.port); !strings.Contains(out, want) {
-			t.Errorf("%s: want\n%s\ngot\n%s", c.name, want, out)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			k := baseKube()
+			k.Service = c.svc
+			out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one("solmq", "spring: {}\n", &consolidate.Model{})})
+			_, svc, ok := strings.Cut(out, "kind: Service\n")
+			if !ok {
+				t.Fatalf("no Service rendered:\n%s", out)
+			}
+			if want := "  ports:\n" + c.ports; !strings.HasSuffix(svc, want) {
+				t.Errorf("want the Service ports\n%s\ngot\n%s", want, svc)
+			}
+			for _, no := range []string{"type:", "protocol:", "NodePort"} {
+				if strings.Contains(svc, no) {
+					t.Errorf("%q is not written until step 2:\n%s", no, svc)
+				}
+			}
+		})
 	}
 }
 
-// TestTeardownDropsTheNamespaceDocument pins half the reason Input.Teardown
-// exists. A manifest carrying a Namespace, piped to `kubectl delete -f -`,
-// deletes the namespace and cascades to every object inside it -- including
+// TestTeardownDropsTheNamespaceDocument pins what remove hands `kubectl delete
+// -f -`: each object it is given, by kind and name alone, in the namespace and
+// the order given -- and no Namespace. A manifest carrying one, piped to delete,
+// deletes the namespace and cascades to every object inside it, including
 // workloads this tool never deployed. apply needs the document; delete must not
 // have it.
 func TestTeardownDropsTheNamespaceDocument(t *testing.T) {
 	k := baseKube()
-	inst := one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})
-
-	applyManifest := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: inst})
+	applyManifest := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
 	if !strings.Contains(applyManifest, "kind: Namespace") {
 		t.Errorf("apply still needs the Namespace document, got:\n%s", applyManifest)
 	}
 
-	deleteManifest := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: inst, Teardown: true})
-	if strings.Contains(deleteManifest, "kind: Namespace") {
-		t.Fatalf("a teardown manifest must carry no Namespace, got:\n%s", deleteManifest)
+	doc := func(api, kind, name string) string {
+		return "apiVersion: " + api + "\nkind: " + kind + "\nmetadata:\n  name: " + name + "\n  namespace: ns\n"
 	}
-	// Everything else is still there, and the document that was first is now the
-	// ConfigMap -- so dropping doc 0 must not leave a leading separator.
-	if strings.HasPrefix(deleteManifest, "---") {
-		t.Errorf("omitting the first document must not leave a leading separator, got:\n%s", deleteManifest)
+	objects := []nsgate.Object{
+		{Kind: "Service", Name: "solmq"}, {Kind: "Deployment", Name: "solmq"},
+		{Kind: "Secret", Name: "solmq-credentials"}, {Kind: "ConfigMap", Name: "solmq-config"},
 	}
-	for _, want := range []string{"kind: ConfigMap", "kind: Deployment"} {
-		if !strings.Contains(deleteManifest, want) {
-			t.Errorf("teardown manifest is missing %q, got:\n%s", want, deleteManifest)
-		}
+	want := strings.Join([]string{
+		doc("v1", "Service", "solmq"),
+		doc("apps/v1", "Deployment", "solmq"),
+		doc("v1", "Secret", "solmq-credentials"),
+		doc("v1", "ConfigMap", "solmq-config"),
+	}, "---\n")
+	if got := Teardown("ns", objects, ""); got != want {
+		t.Errorf("Teardown =\n%s\nwant:\n%s", got, want)
+	}
+	if got := Teardown("ns", nil, ""); got != "" {
+		t.Errorf("nothing to delete renders nothing, got:\n%s", got)
 	}
 }
 
@@ -891,10 +927,10 @@ func TestTeardownDropsTheNamespaceDocument(t *testing.T) {
 // on its own, then a separator, so the two cannot drift.
 func TestNamespaceManifestMatchesWhatRenderEmits(t *testing.T) {
 	k := baseKube()
-	full := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})})
-	shared, err := kube.NamespaceManifest(k.Deployment.Namespace)
+	full := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
+	shared, err := kube.NamespaceManifest(k.Namespace)
 	if err != nil {
-		t.Fatalf("kube.NamespaceManifest(%q): %v", k.Deployment.Namespace, err)
+		t.Fatalf("kube.NamespaceManifest(%q): %v", k.Namespace, err)
 	}
 	if want := string(shared) + "---\n"; !strings.HasPrefix(full, want) {
 		t.Errorf("Render should start with exactly kube.NamespaceManifest, got:\n%s\nwant prefix:\n%s", full, want)
@@ -906,8 +942,8 @@ func TestNamespaceManifestMatchesWhatRenderEmits(t *testing.T) {
 // refuses it too: no manifest, and an error naming the namespace.
 func TestRenderRefusesANamespaceThatIsNotALabel(t *testing.T) {
 	k := baseKube()
-	k.Deployment.Namespace = "Bad_NS"
-	out, err := Render(Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})})
+	k.Namespace = "Bad_NS"
+	out, err := Render(Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})})
 	if err == nil || out != "" || !strings.Contains(err.Error(), `"Bad_NS"`) {
 		t.Fatalf("Render = %q, %v, want no manifest and an error naming the namespace", out, err)
 	}
@@ -919,7 +955,7 @@ func TestRenderRefusesANamespaceThatIsNotALabel(t *testing.T) {
 // keeps the Namespace first.
 func TestOmitNamespaceDropsOnlyTheNamespace(t *testing.T) {
 	k := baseKube()
-	in := Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})}
+	in := Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Name, "x: 1\n", &consolidate.Model{})}
 	withNS := mustRender(t, in)
 	in.OmitNamespace = true
 	out := mustRender(t, in)
@@ -934,11 +970,12 @@ func TestOmitNamespaceDropsOnlyTheNamespace(t *testing.T) {
 	}
 }
 
-// TestWrittenIsWhatTheRenderEmits: the permission probes are asked about the kinds
-// one render writes, which is CreatedNames narrowed by the same conditions Render
-// uses -- the Service only when enabled, the stores Secret only when a store is
-// carried in it (always for a teardown, which deletes by name), the image-pull
-// Secret only when its pull secret is built.
+// TestWrittenIsWhatTheRenderEmits: a deploy's permission probes are asked about
+// the kinds one render writes, which is CreatedNames narrowed by the same
+// conditions Render uses -- the Service only when service.ports lists a port, the
+// credentials Secret only when the config references a credential, the stores
+// Secret only when a store is carried in it, the image-pull Secret only when its
+// pull secret is built.
 func TestWrittenIsWhatTheRenderEmits(t *testing.T) {
 	kinds := func(os []nsgate.Object) string {
 		var parts []string
@@ -948,12 +985,9 @@ func TestWrittenIsWhatTheRenderEmits(t *testing.T) {
 		return strings.Join(parts, " ")
 	}
 	k := baseKube()
-	k.Secrets = spec.Secrets{
-		Credentials: &spec.CredentialsSecret{Create: &spec.CredCreate{}},
-		ImagePull:   &spec.ImagePullSecret{Create: true},
-	}
 	k.Libs = &spec.Libs{PVC: &spec.LibsPVC{Create: &spec.PVCCreate{Storage: "1Gi", NFS: spec.NFS{Server: "nfs1", Path: "/libs"}}}}
-	in := Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})}
+	in := Input{Kube: k, Image: pullAccount(), Defaults: &spec.Defaults{},
+		Instance: one(k.Name, "x: 1\n", &consolidate.Model{Secrets: []consolidate.SecretRef{credentialRef}})}
 
 	if got, want := kinds(Written(in)), "Deployment/solmq Service/solmq ConfigMap/solmq-config Secret/solmq-credentials PersistentVolumeClaim/solmq-libs"; got != want {
 		t.Errorf("a deploy with no store and no pull secret written = %s, want %s", got, want)
@@ -963,100 +997,97 @@ func TestWrittenIsWhatTheRenderEmits(t *testing.T) {
 	if got, want := kinds(Written(in)), "Deployment/solmq Service/solmq ConfigMap/solmq-config Secret/solmq-credentials Secret/solmq-stores Secret/solmq-image-pull PersistentVolumeClaim/solmq-libs"; got != want {
 		t.Errorf("a deploy carrying a store and a pull secret written = %s, want %s", got, want)
 	}
-	in.Teardown = true
-	in.Stores, in.ImagePull = nil, &PullSecret{Name: "solmq-image-pull"}
-	if got, want := kinds(Written(in)), "Deployment/solmq Service/solmq ConfigMap/solmq-config Secret/solmq-credentials Secret/solmq-stores Secret/solmq-image-pull PersistentVolumeClaim/solmq-libs"; got != want {
-		t.Errorf("a teardown deletes the stores and pull Secrets by name, written = %s, want %s", got, want)
-	}
-	in.Kube.Service.Enabled = false
+	in.Kube.Service.Ports = nil
 	if got := kinds(Written(in)); strings.Contains(got, "Service") {
-		t.Errorf("a disabled Service is not written, got %s", got)
+		t.Errorf("no service.ports, so no Service is written, got %s", got)
+	}
+	// A config referencing no credential has no credentials Secret to write, and
+	// an image block with no account no pull Secret; the store still carried
+	// keeps the stores Secret.
+	in.Instance.Model, in.Image, in.ImagePull = &consolidate.Model{}, nil, nil
+	if got, want := kinds(Written(in)), "Deployment/solmq ConfigMap/solmq-config Secret/solmq-stores PersistentVolumeClaim/solmq-libs"; got != want {
+		t.Errorf("a deploy with no credential and no registry account written = %s, want %s", got, want)
 	}
 }
 
-// TestTeardownReversesTheDocumentOrder pins the other half of Input.Teardown,
-// and the bug behind it: kubectl deletes documents in file order and waits for
-// each one to actually go. In creation order the PVC is emitted before the
-// Deployment, so a teardown blocks forever -- kubernetes.io/pvc-protection
-// holds the claim while a pod still mounts it, and the Deployment that owns
-// that pod is queued behind it. Reversed, the workload goes first.
-func TestTeardownReversesTheDocumentOrder(t *testing.T) {
-	k := baseKube()
-	k.Libs = &spec.Libs{PVC: &spec.LibsPVC{Create: &spec.PVCCreate{
-		Storage: "2Gi", NFS: spec.NFS{Server: "nfs1", Path: "/libs"},
-	}}}
-	inst := one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})
-
-	apply := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: inst})
-	if !before(apply, "kind: PersistentVolumeClaim", "kind: Deployment") {
-		t.Fatalf("apply must create the claim before the workload that mounts it:\n%s", apply)
+// TestTeardownPutsTheVolumeAfterItsClaim: the libs PersistentVolume,
+// cluster-scoped, is written right after its claim and with no namespace, and
+// only when one is given -- an instance that made none is never asked the
+// cluster-wide permission deleting it needs.
+func TestTeardownPutsTheVolumeAfterItsClaim(t *testing.T) {
+	objects := []nsgate.Object{
+		{Kind: "Deployment", Name: "solmq"}, {Kind: "PersistentVolumeClaim", Name: "solmq-libs"}, {Kind: "ConfigMap", Name: "solmq-config"},
 	}
-
-	del := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: inst, Teardown: true})
-	if !before(del, "kind: Deployment", "kind: PersistentVolumeClaim") {
-		t.Errorf("a teardown must delete the workload before the claim it holds:\n%s", del)
+	pv := spec.LibsPVName("ns", "solmq-libs")
+	del := Teardown("ns", objects, pv)
+	want := "  name: solmq-libs\n  namespace: ns\n---\napiVersion: v1\nkind: PersistentVolume\nmetadata:\n  name: " + pv + "\n---\napiVersion: v1\nkind: ConfigMap\n"
+	if !strings.Contains(del, want) {
+		t.Errorf("the PersistentVolume follows its claim, with no namespace:\n%s", del)
 	}
-	// The whole set is reversed, not just those two: the ConfigMap led the apply
-	// and must trail the teardown.
-	if !before(del, "kind: Service", "kind: ConfigMap") {
-		t.Errorf("the teardown set must be fully reversed:\n%s", del)
+	if !before(del, "kind: Deployment", "kind: PersistentVolumeClaim") || strings.Count(del, "---\n") != 3 {
+		t.Errorf("the order given is kept, one separator between documents:\n%s", del)
 	}
-	// Reversing must not disturb the separators.
-	if strings.HasPrefix(del, "---") || strings.Contains(del, "------") {
-		t.Errorf("document separators are malformed:\n%s", del)
-	}
-	// Minus the dropped Namespace, plus the stores Secret a teardown always
-	// names (this apply selects no store, so it renders none).
-	if got, want := strings.Count(del, "\n---\n"), strings.Count(apply, "\n---\n"); got != want {
-		t.Errorf("separator count = %d, want %d (apply minus the Namespace, plus the stores Secret)", got, want)
+	if del = Teardown("ns", objects, ""); strings.Contains(del, "kind: PersistentVolume\n") {
+		t.Errorf("no volume given, so none is written:\n%s", del)
 	}
 }
 
-// TestTeardownNamesSecretsOnly pins what remove hands kubectl delete for the
-// Secrets: each one the tool owns by kind and name alone -- delete needs
-// nothing else, so remove resolves no credential and opens no store -- the
-// stores Secret always, since its name is the instance's and an earlier deploy
-// may have left one, and never a Secret the operator manages.
+// TestTeardownNamesSecretsOnly pins that a teardown carries names and nothing
+// else: every line is an apiVersion, a kind, the metadata key, a name, a
+// namespace or a separator -- no type, no data, no spec -- so remove resolves no
+// credential and opens no store to write one.
 func TestTeardownNamesSecretsOnly(t *testing.T) {
-	nameOnly := func(name string) string {
-		return "apiVersion: v1\nkind: Secret\nmetadata:\n  name: " + name + "\n  namespace: ns\n---"
+	objects := []nsgate.Object{
+		{Kind: "Deployment", Name: "solmq"}, {Kind: "PersistentVolumeClaim", Name: "solmq-libs"},
+		{Kind: "Secret", Name: "solmq-image-pull"}, {Kind: "Secret", Name: "solmq-stores"}, {Kind: "Secret", Name: "solmq-credentials"},
+		{Kind: "ConfigMap", Name: "solmq-config"},
 	}
-	m := &consolidate.Model{Stores: []consolidate.StoreUse{{Name: "mq-ca", File: "./m.p12"}}}
+	del := Teardown("ns", objects, spec.LibsPVName("ns", "solmq-libs"))
+	for _, ln := range strings.Split(strings.TrimSuffix(del, "\n"), "\n") {
+		switch {
+		case ln == "---", ln == "metadata:",
+			strings.HasPrefix(ln, "apiVersion: "), strings.HasPrefix(ln, "kind: "),
+			strings.HasPrefix(ln, "  name: "), strings.HasPrefix(ln, "  namespace: "):
+		default:
+			t.Errorf("a teardown carries names only, found %q in:\n%s", ln, del)
+		}
+	}
+	for _, own := range []string{"solmq-image-pull", "solmq-stores", "solmq-credentials"} {
+		if !strings.Contains(del, "kind: Secret\nmetadata:\n  name: "+own+"\n  namespace: ns\n") {
+			t.Errorf("teardown missing the name-only Secret %s:\n%s", own, del)
+		}
+	}
+}
 
+// TestCredentialsSecretFollowsTheConfig pins when the tool's credentials
+// Secret exists: it is built and mounted only when the config references a
+// credential, and a Secret the operator names is mounted whatever the config
+// holds, and never rendered.
+func TestCredentialsSecretFollowsTheConfig(t *testing.T) {
+	render := func(k *spec.Kubernetes, kvs []KV, m *consolidate.Model) string {
+		return mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, CredKVs: kvs, Instance: one(k.Name, "x: 1\n", m)})
+	}
+	refs := &consolidate.Model{Secrets: []consolidate.SecretRef{credentialRef}}
+	const secretDoc = "kind: Secret\nmetadata:\n  name: solmq-credentials\n"
+	const volume = "secretName: solmq-credentials\n"
+
+	out := render(baseKube(), []KV{{Key: "SOL_PASSWORD", Val: "x"}}, refs)
+	for _, want := range []string{secretDoc + "  namespace: ns\ntype: Opaque\nstringData:\n  SOL_PASSWORD: \"x\"\n", volume, "mountPath: " + SecretsMountPath} {
+		if !strings.Contains(out, want) {
+			t.Errorf("a referenced credential builds and mounts the Secret, missing %q:\n%s", want, out)
+		}
+	}
+	out = render(baseKube(), nil, &consolidate.Model{})
+	for _, no := range []string{"solmq-credentials", "- name: secrets", "mountPath: " + SecretsMountPath} {
+		if strings.Contains(out, no) {
+			t.Errorf("no credential referenced, so no credentials Secret and no mount, found %q:\n%s", no, out)
+		}
+	}
 	k := baseKube()
-	k.Secrets = spec.Secrets{
-		Credentials: &spec.CredentialsSecret{Create: &spec.CredCreate{}},
-		ImagePull:   &spec.ImagePullSecret{Create: true},
-	}
-	del := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", m), Teardown: true,
-		ImagePull: &PullSecret{Name: "solmq-image-pull"}})
-	for _, want := range []string{nameOnly("solmq-credentials"), nameOnly("solmq-stores"), nameOnly("solmq-image-pull")} {
-		if !strings.Contains(del+"---", want) {
-			t.Errorf("teardown missing the name-only Secret\n%s\nin:\n%s", want, del)
-		}
-	}
-	for _, payload := range []string{"stringData:", "data:\n  mq-ca", ".dockerconfigjson", "type: Opaque"} {
-		if strings.Contains(del, payload) {
-			t.Errorf("a teardown carries no Secret payload, found %q:\n%s", payload, del)
-		}
-	}
-
-	// Secrets the operator manages are never named for delete.
-	k = baseKube()
-	k.Secrets = spec.Secrets{
-		Credentials: &spec.CredentialsSecret{Existing: "their-creds"},
-		ImagePull:   &spec.ImagePullSecret{Name: "regcred"},
-	}
-	opm := &consolidate.Model{Stores: []consolidate.StoreUse{{Name: "cm-id", Secret: &spec.StoreSecret{Name: "broker-cert"}}}}
-	del = mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: one(k.Deployment.Name, "x: 1\n", opm), Teardown: true,
-		ImagePull: &PullSecret{Name: "regcred"}})
-	for _, theirs := range []string{"  name: their-creds\n", "  name: regcred\n", "  name: broker-cert\n  namespace"} {
-		if strings.Contains(del, theirs) {
-			t.Errorf("a teardown must not name an operator Secret (%q):\n%s", theirs, del)
-		}
-	}
-	if !strings.Contains(del+"---", nameOnly("solmq-stores")) {
-		t.Errorf("the stores Secret is named even when this spec renders none:\n%s", del)
+	k.Secrets.Credentials.Existing = "my-creds"
+	out = render(k, nil, &consolidate.Model{})
+	if !strings.Contains(out, "secretName: my-creds\n") || strings.Contains(out, "kind: Secret") {
+		t.Errorf("an operator's Secret is mounted and never rendered:\n%s", out)
 	}
 }
 
@@ -1091,8 +1122,8 @@ func TestLibsPVNameIsNamespaced(t *testing.T) {
 // secrets and before the node selector, and absent when unset.
 func TestRenderDeploymentHostAliases(t *testing.T) {
 	k := baseKube()
-	k.Deployment.NodeSelector = map[string]string{"zone": "a"}
-	inst := one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})
+	k.Placement.NodeSelector = map[string]string{"zone": "a"}
+	inst := one(k.Name, "x: 1\n", &consolidate.Model{})
 	inst.ExtraHosts = []spec.ExtraHost{
 		{IP: "10.0.0.5", Hostnames: []string{"mq1.internal", "mq1"}},
 		{IP: "2001:db8::5", Hostnames: []string{"mq2"}},
@@ -1121,7 +1152,7 @@ func TestRenderDeploymentHostAliases(t *testing.T) {
 // host-gateway: that entry is left out while the address entries still render.
 func TestRenderDeploymentHostAliasesSkipsHostGateway(t *testing.T) {
 	k := baseKube()
-	inst := one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})
+	inst := one(k.Name, "x: 1\n", &consolidate.Model{})
 	inst.ExtraHosts = []spec.ExtraHost{
 		{IP: spec.HostGateway, Hostnames: []string{"host.docker.internal"}},
 		{IP: "10.0.0.5", Hostnames: []string{"mq1"}},
@@ -1139,7 +1170,7 @@ func TestRenderDeploymentHostAliasesSkipsHostGateway(t *testing.T) {
 // host-gateway entries writes no hostAliases block at all.
 func TestRenderDeploymentHostAliasesOnlyHostGateway(t *testing.T) {
 	k := baseKube()
-	inst := one(k.Deployment.Name, "x: 1\n", &consolidate.Model{})
+	inst := one(k.Name, "x: 1\n", &consolidate.Model{})
 	inst.ExtraHosts = []spec.ExtraHost{{IP: spec.HostGateway, Hostnames: []string{"host.docker.internal"}}}
 	if out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: inst}); strings.Contains(out, "hostAliases") {
 		t.Errorf("only host-gateway entries, so no hostAliases may be written:\n%s", out)

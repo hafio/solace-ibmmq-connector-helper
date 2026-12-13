@@ -16,11 +16,11 @@ func renderWithPull(t *testing.T, ps *PullSecret) string {
 	k := baseKube()
 	return mustRender(t, Input{
 		Kube: k, Defaults: &spec.Defaults{}, ImagePull: ps,
-		Instance: one(k.Deployment.Name, "x: 1\n", &consolidate.Model{}),
+		Instance: one(k.Name, "x: 1\n", &consolidate.Model{}),
 	})
 }
 
-// TestImagePullSecretStates covers all three shapes of the block, and the
+// TestImagePullSecretStates covers all three shapes of the wiring, and the
 // middle one is the one that matters most: naming a Secret must render the
 // reference and nothing else. Creating one anyway would overwrite the Secret
 // the operator built with `kubectl create secret docker-registry`, and the
@@ -93,7 +93,7 @@ func TestImagePullSecretPayloadIsOpaqueToDeploy(t *testing.T) {
 // list, which is not what the pod spec means.
 func TestEnvBlockOmittedWhenEmpty(t *testing.T) {
 	k := baseKube()
-	inst := one(k.Deployment.Name, "x: 1\n", &consolidate.Model{MQTLS: false})
+	inst := one(k.Name, "x: 1\n", &consolidate.Model{MQTLS: false})
 	inst.Timezone = ""
 	out := mustRender(t, Input{Kube: k, Defaults: &spec.Defaults{}, Instance: inst})
 	if strings.Contains(out, "env:") {

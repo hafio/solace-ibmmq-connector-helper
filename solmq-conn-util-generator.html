@@ -231,7 +231,7 @@ details[open]>summary::before{content:"- "}
         </div>
         <div class="f"><label>Key Alias</label><input id="i-le-alias" placeholder="solace-client"></div>
         <div class="f"><label>api-properties</label><textarea id="i-le-props" rows="2" placeholder="REAPPLY_SUBSCRIPTIONS: true"></textarea><div class="h">Emitted verbatim after the tool-managed TLS keys. One "key: value" per line.</div></div>
-        <div class="f"><label>Other connection properties</label><textarea id="i-le-extra" rows="2" placeholder="connect-retries-per-host: 3"></textarea><div class="h">Any other session property, one "key: value" per line, copied through verbatim after solace-defaults.</div></div>
+        <div class="f"><label>Other connection properties</label><textarea id="i-le-extra" rows="2" placeholder="connect-retries-per-host: 3"></textarea><div class="h">Any other session property, one "key: value" per line, copied through verbatim after solaceDefaults.</div></div>
       </div>
       <div class="f"><label>fail-over</label><textarea id="i-le-fo" rows="3" placeholder="max-attempts: 5"></textarea><div class="h">Emitted verbatim. One "key: value" per line.</div></div>
     </div>
@@ -239,13 +239,13 @@ details[open]>summary::before{content:"- "}
 
   <!-- Solace defaults -->
   <div class="sec" id="s-soldef"><h3>Connector Defaults</h3>
-    <div class="f"><label>solace-defaults</label><textarea id="i-soldef" rows="3" placeholder="connect-retries: -1"></textarea><div class="h">Merged into every Solace binder's solace.java.* block and into the leader-election session. A connection's own other properties win over these.</div></div>
-    <div class="f"><label>mq-defaults</label><textarea id="i-mqdef" rows="3" placeholder="use-authentication-mqcsp: false"></textarea><div class="h">Merged into every MQ binder's ibm.mq.* block. A connection's own other properties win over these.</div></div>
+    <div class="f"><label>solaceDefaults</label><textarea id="i-soldef" rows="3" placeholder="connect-retries: -1"></textarea><div class="h">Merged into every Solace binder's solace.java.* block and into the leaderElection session. A connection's own other properties win over these.</div></div>
+    <div class="f"><label>mqDefaults</label><textarea id="i-mqdef" rows="3" placeholder="use-authentication-mqcsp: false"></textarea><div class="h">Merged into every MQ binder's ibm.mq.* block. A connection's own other properties win over these.</div></div>
   </div>
 
   <!-- Image, timezone and JVM options (shared by every platform) -->
   <div class="sec"><h3>Image, Timezone &amp; JVM Options</h3>
-    <div class="h">One declaration, used by every platform. Repo is the registry
+    <div class="h">One declaration, used by every platform. Registry is the registry
     HOST only -- a Docker Hub namespace such as "solace/" is part of the
     repository path and belongs in Name.</div>
     <div class="fr">
@@ -254,24 +254,24 @@ details[open]>summary::before{content:"- "}
       <div class="f"><label>Tag</label><input id="i-img-tag" placeholder="2.13.0"><div class="h">Required. A sha256: digest pins exactly.</div></div>
     </div>
     <div class="fr">
-      <div class="f"><label>Registry User</label><input id="i-img-user" placeholder="(only to create a pull secret)"><label class="h" style="display:flex;align-items:center;gap:.3rem;font-style:normal;cursor:pointer"><input type="checkbox" id="i-img-user-env" checked> env var (uncheck for a literal value)</label></div>
+      <div class="f"><label>Registry User</label><input id="i-img-user" placeholder="(only to build a pull secret)"><label class="h" style="display:flex;align-items:center;gap:.3rem;font-style:normal;cursor:pointer"><input type="checkbox" id="i-img-user-env" checked> env var (uncheck for a literal value)</label></div>
       <div class="f"><label>Registry Pass</label><input id="i-img-pass" placeholder="REGISTRY_PASSWORD"><label class="h" style="display:flex;align-items:center;gap:.3rem;font-style:normal;cursor:pointer"><input type="checkbox" id="i-img-pass-env" checked> env var (uncheck for a literal value)</label></div>
     </div>
     <div class="f"><label>Timezone</label><input id="i-tz" placeholder="Asia/Singapore"><div class="h">Optional; sets the container TZ. Blank leaves the image default.</div></div>
     <div class="fr">
-      <div class="f"><label>java-options.tool (JAVA_TOOL_OPTIONS)</label><textarea id="i-jto" rows="2" placeholder="-Xms512m -Xmx1g"></textarea><div class="h">Optional. Read by every JVM in the container; JVM options only. Line breaks become spaces. With MQ TLS, appended after the tool's own cipher-mapping flag.</div></div>
-      <div class="f"><label>java-options.jdk (JDK_JAVA_OPTIONS)</label><textarea id="i-jjo" rows="2" placeholder="--add-opens=java.base/java.lang=ALL-UNNAMED"></textarea><div class="h">Optional. Read by the java launcher only, so it also takes launcher options such as --add-opens.</div></div>
+      <div class="f"><label>javaOptions.tool (JAVA_TOOL_OPTIONS)</label><textarea id="i-jto" rows="2" placeholder="-Xms512m -Xmx1g"></textarea><div class="h">Optional. Read by every JVM in the container; JVM options only. Line breaks become spaces. With MQ TLS, appended after the tool's own cipher-mapping flag. A '$' is refused: the tool never expands a ${VAR}.</div></div>
+      <div class="f"><label>javaOptions.jdk (JDK_JAVA_OPTIONS)</label><textarea id="i-jjo" rows="2" placeholder="--add-opens=java.base/java.lang=ALL-UNNAMED"></textarea><div class="h">Optional. Read by the java launcher only, so it also takes launcher options such as --add-opens.</div></div>
     </div>
-    <div class="f"><label>extra-hosts</label><textarea id="i-xh" rows="3" placeholder="10.0.0.5 mq1.internal mq1&#10;host-gateway host.docker.internal"></textarea><div class="h">Optional. Static /etc/hosts entries on every platform, one line per address: the address, then its hostnames separated by spaces. host-gateway (the host itself) works on docker and podman; Kubernetes leaves it out.</div></div>
+    <div class="f"><label>extraHosts</label><textarea id="i-xh" rows="3" placeholder="10.0.0.5 mq1.internal mq1&#10;host-gateway host.docker.internal"></textarea><div class="h">Optional. Static /etc/hosts entries on every platform, one line per address: the address, then its hostnames separated by spaces. host-gateway (the host itself) works on docker and podman only: a pod's hostAliases takes an IP address, so validate refuses it once the kubernetes section is on.</div></div>
   </div>
 
   <!-- Kubernetes -->
   <div class="sec sec-t" id="s-k8s"><h3>Kubernetes</h3>
     <div class="tgl"><input type="checkbox" id="i-k8s-on" onchange="togOpt('i-k8s-on','k8s-fields')"><label for="i-k8s-on">Include the kubernetes section</label></div>
     <div class="opt-fields" id="k8s-fields">
-      <div class="f"><label>Deploy Command</label><input id="i-k8s-cmd" value="kubectl"><div class="h">e.g. "oc", or "kubectl --context prod".</div></div>
+      <div class="f"><label>CLI</label><input id="i-k8s-cmd" value="kubectl"><div class="h">kubectl or oc.</div></div>
       <div class="fr">
-        <div class="f"><label>Deployment Name</label><input id="i-k8s-name" placeholder="solmq-connector"></div>
+        <div class="f"><label>Name</label><input id="i-k8s-name" placeholder="solmq-connector"><div class="h">Names the Deployment and every object the tool builds for it.</div></div>
         <div class="f"><label>Namespace</label><input id="i-k8s-ns" placeholder="solace-connectors"></div>
       </div>
       <div class="fr">
@@ -279,7 +279,7 @@ details[open]>summary::before{content:"- "}
         <div class="f"><label>CPU</label><input id="i-k8s-cpu" placeholder="1"></div>
         <div class="f"><label>Memory</label><input id="i-k8s-mem" placeholder="1Gi"></div>
       </div>
-      <div class="f"><label>Run As</label><input id="i-k8s-runas" placeholder="1000:0"><div class="h">uid[:gid] the connector runs as. Empty means the non-root default 1000:0; a bare uid runs with gid 0. "image" keeps the image's own user, which is root -- use it on OpenShift, where the SCC assigns the ids. The gid is also the pod's fsGroup.</div></div>
+      <div class="f"><label>Run As</label><input id="i-k8s-runas" placeholder="1000:0"><div class="h">uid[:gid] the connector container runs as, written as containerSecurity runAsUser and runAsGroup. Empty means the non-root default 1000:0; a bare uid runs with gid 0. "default" keeps the image's own user, which is root -- use it on OpenShift, where the SCC assigns the ids. The gid is also the pod's fsGroup.</div></div>
       <div class="f"><label>Node Selector</label><textarea id="i-k8s-nodesel" rows="2" placeholder="kubernetes.io/os: linux"></textarea><div class="h">The node labels the pod's node must carry, one key: value per line (the pod's nodeSelector). Empty lets the pod run on any node.</div></div>
       <div class="f"><label>Spread</label><select id="i-k8s-spread">
         <option value="">none</option>
@@ -289,7 +289,7 @@ details[open]>summary::before{content:"- "}
       <div class="f"><label>Tolerations</label><textarea id="i-k8s-tol" rows="3" placeholder="- key: dedicated&#10;  operator: Equal&#10;  value: solace&#10;  effect: NoSchedule"></textarea><div class="h">The pod's tolerations as a YAML list, in Kubernetes' own shape; written into env.yaml as entered. solmq-conn-util validate checks them.</div></div>
       <div class="f"><label>Affinity</label><textarea id="i-k8s-aff" rows="3" placeholder="nodeAffinity:&#10;  requiredDuringSchedulingIgnoredDuringExecution:&#10;    ..."></textarea><div class="h">The pod's affinity block (nodeAffinity, podAffinity, podAntiAffinity) as YAML, written into the Deployment as it stands. A podAntiAffinity here and a Spread both is an error. solmq-conn-util validate checks its outline; Kubernetes checks the rest at deploy.</div></div>
       <div class="tgl"><input type="checkbox" id="i-k8s-svc"><label for="i-k8s-svc">Create a Service</label></div>
-      <div class="f"><label>Service Port</label><input id="i-k8s-svcport" type="number" min="1" max="65535" value="8090"></div>
+      <div class="f"><label>Service Port</label><input id="i-k8s-svcport" type="number" min="1" max="65535" value="8090"><div class="h">Written as one service.ports entry named management; its targetPort is the same port.</div></div>
 
       <div class="sub-h">IBM MQ Libraries</div>
       <div class="f"><label>Mode</label><select id="i-k8s-libs" onchange="syncK8s()">
@@ -300,7 +300,7 @@ details[open]>summary::before{content:"- "}
       </select></div>
       <div class="opt-fields" id="k8s-libs-pe"><div class="f"><label>Existing PVC</label><input id="i-k8s-libs-existing" placeholder="jar-libs-pvc"></div></div>
       <div class="opt-fields" id="k8s-libs-pc">
-        <div class="h">The claim is named after the deployment -- &lt;name&gt;-libs, its PV &lt;namespace&gt;-&lt;name&gt;-libs-pv -- so no other instance can share it and hang its remove. To share one claim on purpose, create it yourself and use pvc: existing.</div>
+        <div class="h">The claim is named after kubernetes.name -- &lt;name&gt;-libs, its PV &lt;namespace&gt;-&lt;name&gt;-libs-pv -- so no other instance can share it and hang its remove. To share one claim on purpose, create it yourself and use pvc: existing.</div>
         <div class="fr">
           <div class="f"><label>Storage</label><input id="i-k8s-libs-storage" placeholder="1Gi"></div>
         </div>
@@ -319,20 +319,15 @@ details[open]>summary::before{content:"- "}
 
       <div class="sub-h">Secrets</div>
       <div class="f"><label>Credentials Secret</label><select id="i-k8s-cred" onchange="syncK8s()">
-        <option value="">(none)</option>
-        <option value="create">create</option>
+        <option value="">built by the tool</option>
         <option value="existing">existing</option>
-      </select><div class="h">Keys come from the credential fields above -- each *-env name is its own key. <b>create</b> builds the Secret and fills those keys from your environment; <b>existing</b> leaves your Secret alone, so it must already carry them. Required once any credential field is set: without it nothing is mounted and every ${...} stays unresolved.</div></div>
-      <div class="opt-fields" id="k8s-cred-c">
-        <div class="h">The Secret is named &lt;deployment name&gt;-credentials, so two instances in one namespace never share it.</div>
-      </div>
+      </select><div class="h">Keys come from the credential fields above -- each *-env name is its own key. By default the tool builds &lt;name&gt;-credentials whenever the config references a credential, filling those keys from your environment, so two instances in one namespace never share it; <b>existing</b> names a Secret you manage instead, which must already carry them.</div></div>
       <div class="opt-fields" id="k8s-cred-e"><div class="f"><label>Existing Secret</label><input id="i-k8s-cred-existing" placeholder="my-credentials"></div></div>
-      <div class="h">The TLS stores need nothing here: &lt;deployment name&gt;-stores carries every selected store the tool holds -- an existing one's PKCS12, a created one built at deploy -- and a store kept in a Secret you manage names that Secret on the store itself.</div>
+      <div class="h">The TLS stores need nothing here: &lt;name&gt;-stores carries every selected store the tool holds -- an existing one's PKCS12, a created one built at deploy -- and a store kept in a Secret you manage names that Secret on the store itself.</div>
       <div class="f"><label>Image Pull Secret</label><select id="i-k8s-ipull" onchange="syncK8s()">
-        <option value="">(none)</option>
-        <option value="reference">reference an existing Secret</option>
-        <option value="create">create it from the image credentials</option>
-      </select><div class="h">Reference leaves your Secret untouched; create builds &lt;deployment name&gt;-image-pull from the registry username/password variable above.</div></div>
+        <option value="">built from the image account, when one is set</option>
+        <option value="reference">an existing Secret</option>
+      </select><div class="h">With a registry account on the image above, the tool builds &lt;name&gt;-image-pull from it; name a Secret you manage here to use it instead, untouched.</div></div>
       <div class="opt-fields" id="k8s-ipull-f"><div class="f"><label>Secret Name</label><input id="i-k8s-ipull-name" placeholder="regcred"></div></div>
     </div>
   </div>
@@ -342,14 +337,14 @@ details[open]>summary::before{content:"- "}
     <div class="tgl"><input type="checkbox" id="i-dk-on" onchange="togOpt('i-dk-on','dk-fields')"><label for="i-dk-on">Include the docker section</label></div>
     <div class="opt-fields" id="dk-fields">
       <div class="fr">
-        <div class="f"><label>Deploy Command</label><input id="i-dk-cmd" value="docker"></div>
+        <div class="f"><label>CLI</label><input id="i-dk-cmd" value="docker"><div class="h">docker, or empty for docker.</div></div>
         <div class="f"><label>Container Name</label><input id="i-dk-name" value="connector"></div>
       </div>
       <div class="fr">
         <div class="f"><label>Compose Project Name</label><input id="i-dk-project" value="solace-ibmmq-connectors"></div>
         <div class="f"><label>Restart Policy</label><input id="i-dk-restart" value="unless-stopped"><div class="h">Compose's words: no, always, on-failure, on-failure:&lt;retries&gt;, unless-stopped.</div></div>
       </div>
-      <div class="f"><label>Run As</label><input id="i-dk-runas" placeholder="1000:0"><div class="h">uid[:gid] the connector runs as. Empty means the non-root default 1000:0; a bare uid runs with gid 0. "image" keeps the image's own user, which is root. The TLS store files and libs jars it mounts must be readable by that uid or group.</div></div>
+      <div class="f"><label>Run As</label><input id="i-dk-runas" placeholder="1000:0"><div class="h">uid[:gid] the connector runs as. Empty means the non-root default 1000:0; a bare uid runs with gid 0. "default" keeps the image's own user, which is root. The TLS store files and libs jars it mounts must be readable by that uid or group.</div></div>
       <div class="sub-h">Resources</div>
       <div class="fr">
         <div class="f"><label>CPU</label><input id="i-dk-cpu" placeholder="1.5"><div class="h">A quota: a plain number of CPUs, not a Kubernetes quantity such as 500m.</div></div>
@@ -373,14 +368,13 @@ details[open]>summary::before{content:"- "}
     <div class="tgl"><input type="checkbox" id="i-pd-on" onchange="togOpt('i-pd-on','pd-fields')"><label for="i-pd-on">Include the podman section</label></div>
     <div class="opt-fields" id="pd-fields">
       <div class="fr">
-        <div class="f"><label>Deploy Command</label><input id="i-pd-cmd" value="podman"></div>
         <div class="f"><label>Container Name</label><input id="i-pd-name" value="connector"></div>
       </div>
       <div class="h">Nothing here names a host directory: deploy loads application.yml, the status script, the logback config and the TLS stores into podman's secret store (by default a file under the deploying user's container storage), and the .container unit goes to the directory systemd loads for whoever runs the tool -- root system-wide, anyone else their own home.</div>
       <div class="fr">
         <div class="f"><label>Restart Policy</label><input id="i-pd-restart" value="always"><div class="h">systemd's Restart= words, not compose's: no, always, on-success, on-failure, on-abnormal, on-abort, on-watchdog. always already spares a unit you stopped.</div></div>
       </div>
-      <div class="f"><label>Run As</label><input id="i-pd-runas" placeholder="1000:0"><div class="h">uid[:gid] the connector runs as. Empty means the non-root default 1000:0; a bare uid runs with gid 0. "image" keeps the image's own user, which is root. Deployed rootless, the ids map into your subuid and subgid ranges (65536 ids by default).</div></div>
+      <div class="f"><label>Run As</label><input id="i-pd-runas" placeholder="1000:0"><div class="h">uid[:gid] the connector runs as. Empty means the non-root default 1000:0; a bare uid runs with gid 0. "default" keeps the image's own user, which is root. Deployed rootless, the ids map into your subuid and subgid ranges (65536 ids by default).</div></div>
       <div class="sub-h">Resources</div>
       <div class="fr">
         <div class="f"><label>CPU</label><input id="i-pd-cpu" placeholder="1.5"><div class="h">A quota: a plain number of CPUs, not a Kubernetes quantity such as 500m.</div></div>
@@ -687,18 +681,19 @@ function ctOptions(){
 function kv(k, v, ind){ return v ? `${ind}${k}: ${yq(v)}\n` : ''; }
 function knum(k, v, ind){ return (v !== '' && v != null) ? `${ind}${k}: ${v}\n` : ''; }
 function kbool(k, v, ind){ return `${ind}${k}: ${v ? 'true' : 'false'}\n`; }
+// klist writes a block list with its dashes at the key's own indent.
 function klist(k, arr, ind){
   if(!arr || !arr.length) return '';
   let o = `${ind}${k}:\n`;
-  arr.forEach(v => { o += `${ind}  - ${yq(v)}\n`; });
+  arr.forEach(v => { o += `${ind}- ${yq(v)}\n`; });
   return o;
 }
 // kcred is the YAML emitter counterpart to kv/knum/kbool/klist for a credential
-// pair: emits key-env when .env is set, key when .literal is set, nothing when
-// both are empty.
-function kcred(key, cred, ind){
+// pair: emits envKey (key-env unless given) when .env is set, key when .literal
+// is set, nothing when both are empty.
+function kcred(key, cred, ind, envKey){
   if(!cred) return '';
-  return cred.env ? kv(key + '-env', cred.env, ind) : kv(key, cred.literal, ind);
+  return cred.env ? kv(envKey || key + '-env', cred.env, ind) : kv(key, cred.literal, ind);
 }
 function blk(name, body, ind){ return body ? `${ind}${name}:\n${body}` : ''; }
 // emitCreate writes a store's create: block at ind: certs as a list, or as a
@@ -709,13 +704,13 @@ function emitCreate(c, ind){
   let b = '';
   if(c.certs.items.length){
     b += `${ind}  certs:\n`;
-    c.certs.items.forEach(i => { b += c.certs.named ? `${ind}    ${yq(i.name)}: ${yq(i.file)}\n` : `${ind}    - ${yq(i.file)}\n`; });
+    c.certs.items.forEach(i => { b += c.certs.named ? `${ind}    ${yq(i.name)}: ${yq(i.file)}\n` : `${ind}  - ${yq(i.file)}\n`; });
   }
   if(c.keys.length){
     b += `${ind}  keys:\n`;
     c.keys.forEach(k => {
-      const e = kv('cert', k.cert, ind + '      ') + klist('chain', k.chain, ind + '      ') + kv('key', k.key, ind + '      ');
-      b += e ? ind + '    - ' + e.slice(ind.length + 6) : `${ind}    - {}\n`;
+      const e = kv('cert', k.cert, ind + '    ') + klist('chain', k.chain, ind + '    ') + kv('key', k.key, ind + '    ');
+      b += e ? ind + '  - ' + e.slice(ind.length + 4) : `${ind}  - {}\n`;
     });
   }
   b += kv('jks', c.jks, ind + '  ');
@@ -724,7 +719,7 @@ function emitCreate(c, ind){
 
 // ===== Ordered passthrough blocks =====
 // Textareas holding api-properties / additional-properties / consumer / producer /
-// logging.level / solace-defaults / fail-over parse into an ordered node list:
+// logging.level / solaceDefaults / fail-over parse into an ordered node list:
 //   {key, val}      scalar
 //   {key, children} nested mapping or sequence (indented, or "- " lines at the
 //                   key's own indent, as YAML allows)
@@ -1096,12 +1091,11 @@ function syncK8s(){
   show('k8s-libs-pc', lb === 'pvc-create');
   show('k8s-libs-dl', lb === 'download');
   const cr = V('i-k8s-cred');
-  show('k8s-cred-c', cr === 'create');
   show('k8s-cred-e', cr === 'existing');
   show('k8s-cred-vars', V('i-k8s-cred-src') === 'env');
   show('k8s-cred-vf', V('i-k8s-cred-src') === 'file');
-  // Only a reference needs a name: a created pull secret is named after the
-  // deployment.
+  // Only an existing Secret needs a name: the pull secret the tool builds from
+  // the image account is named after kubernetes.name.
   show('k8s-ipull-f', V('i-k8s-ipull') === 'reference');
   gen();
 }
@@ -1322,12 +1316,13 @@ function readModel(){
     runAs: V('i-k8s-runas'),
     libs: readLibs(),
     cred: readCred('k8s'),
-    imagePull: V('i-k8s-ipull') === 'create' ? { name: '', create: true }
-             : V('i-k8s-ipull') === 'reference' ? { name: V('i-k8s-ipull-name'), create: false } : null
+    // Only the operator's Secret is written: the tool builds its own from the
+    // image block's registry account whenever one is set and none is named.
+    imagePull: V('i-k8s-ipull') === 'reference' ? { name: V('i-k8s-ipull-name') } : null
   } : null;
 
-  // project-name is docker-only, so it extends readCtr here rather than living
-  // in it. Podman has no key of its own (base-dir is ignored by the CLI).
+  // projectName is docker-only, so it extends readCtr here rather than living
+  // in it. Podman has no key of its own.
   m.docker = C('i-dk-on') ? Object.assign(readCtr('dk', 'docker'), {
     projectName: V('i-dk-project') || 'solace-ibmmq-connectors'
   }) : null;
@@ -1335,7 +1330,7 @@ function readModel(){
   return m;
 }
 
-// readExtraHosts reads the extra-hosts box: one line per entry, the address
+// readExtraHosts reads the extraHosts box: one line per entry, the address
 // first and its hostnames after, split on whitespace like an /etc/hosts line.
 function readExtraHosts(text){
   return text.split('\n').map(l => l.trim().split(/\s+/).filter(Boolean)).filter(w => w.length)
@@ -1350,16 +1345,17 @@ function readLibs(){
     default: return null;
   }
 }
+// readCred reads a credentials Secret choice: an existing Secret's name, or
+// null when the tool builds its own (kubernetes) or there is no such key.
 function readCred(p){
-  const mode = V('i-' + p + '-cred');
-  if(mode === 'existing') return { existing: V('i-' + p + '-cred-existing') };
-  if(mode !== 'create') return null;
-  return { create: {} };
+  if(V('i-' + p + '-cred') === 'existing') return { existing: V('i-' + p + '-cred-existing') };
+  return null;
 }
 function readCtr(p, section){
   return {
     section: section,
-    command: V('i-' + p + '-cmd') || section,
+    // Docker's cli key; podman has none.
+    command: section === 'docker' ? (V('i-dk-cmd') || 'docker') : '',
     name: V('i-' + p + '-name') || 'connector',
     restart: V('i-' + p + '-restart') || (section === 'podman' ? 'always' : 'unless-stopped'),
     ports: Array.from(document.querySelectorAll('#' + p + '-ports .p-val')).map(i => i.value.trim()).filter(Boolean),
@@ -1450,44 +1446,44 @@ function emitEnv(m){
   if(m.security.present && m.security.users.length){
     y += '\nsecurity:\n  users:\n';
     m.security.users.forEach(u => {
-      y += `    - name: ${yq(u.name)}\n` + kcred('password', u.password, '      ');
+      y += `  - name: ${yq(u.name)}\n` + kcred('password', u.password, '    ');
       // Block style, never flow [ ]: an omitted list is the connector's
       // read-only default, so only emit the key when a role was given.
       if((u.roles || []).length){
-        y += '      roles:\n';
-        u.roles.forEach(r => { y += `        - ${yq(r)}\n`; });
+        y += '    roles:\n';
+        u.roles.forEach(r => { y += `    - ${yq(r)}\n`; });
       }
     });
   }
 
   if(m.leader.present){
-    y += '\nleader-election:\n' + kv('mode', m.leader.mode, '  ') + kv('queue', m.leader.queue, '  ');
+    y += '\nleaderElection:\n' + kv('mode', m.leader.mode, '  ') + kv('queue', m.leader.queue, '  ');
     if(m.leader.connRef) y += kv('conn-ref', m.leader.connRef, '  ');
     else if(m.leader.session) y += '  session:\n' + sideBody(m.leader.session, '    ', false);
     if(m.leader.failOver.length) y += '  fail-over:\n' + emitProps(m.leader.failOver, '    ');
   }
 
-  if(m.solaceDefaults.length) y += '\nsolace-defaults:\n' + emitProps(m.solaceDefaults, '  ');
-  if(keyedProps(m.mqDefaults).length) y += '\nmq-defaults:\n' + emitProps(keyedProps(m.mqDefaults), '  ');
+  if(m.solaceDefaults.length) y += '\nsolaceDefaults:\n' + emitProps(m.solaceDefaults, '  ');
+  if(keyedProps(m.mqDefaults).length) y += '\nmqDefaults:\n' + emitProps(keyedProps(m.mqDefaults), '  ');
 
   // Shared by every platform, so emitted once above the target sections.
   const img = m.image || {};
   const hasAcct = c => c && (c.literal || c.env);
   if(img.repo || img.name || img.tag || hasAcct(img.user) || hasAcct(img.pass)){
     y += '\n# ---- image (one declaration, every platform) ----\nimage:\n'
-       + kv('repo', img.repo, '  ') + kv('name', img.name, '  ') + kv('tag', img.tag, '  ')
-       + kcred('user', img.user, '  ') + kcred('pass', img.pass, '  ');
+       + kv('registry', img.repo, '  ') + kv('name', img.name, '  ') + kv('tag', img.tag, '  ')
+       + kcred('user', img.user, '  ', 'userEnv') + kcred('pass', img.pass, '  ', 'passEnv');
   }
   if(m.timezone) y += '\n' + kv('timezone', m.timezone, '');
   const jo = m.javaOptions || {};
   if(jo.tool || jo.jdk){
-    y += '\n# ---- JVM options (one declaration, every platform) ----\njava-options:\n'
+    y += '\n# ---- JVM options (one declaration, every platform) ----\njavaOptions:\n'
        + kv('tool', jo.tool, '  ') + kv('jdk', jo.jdk, '  ');
   }
 
   if((m.extraHosts || []).length){
-    y += '\n# ---- extra hosts (one declaration, every platform) ----\nextra-hosts:\n';
-    m.extraHosts.forEach(h => { y += `  - ip: ${yq(h.ip)}\n` + klist('hostnames', h.hostnames, '    '); });
+    y += '\n# ---- extra hosts (one declaration, every platform) ----\nextraHosts:\n';
+    m.extraHosts.forEach(h => { y += `- ip: ${yq(h.ip)}\n` + klist('hostnames', h.hostnames, '  '); });
   }
 
   if(m.kube) y += '\n' + emitKube(m.kube);
@@ -1496,9 +1492,10 @@ function emitEnv(m){
   return y;
 }
 
+// emitCred writes the operator's credentials Secret; without one nothing is
+// written, and the tool builds its own when the config references a credential.
 function emitCred(cred, ind){
-  if(!cred) return '';
-  if(cred.create) return `${ind}credentials:\n${ind}  create: true\n`;
+  if(!cred || !cred.existing) return '';
   return `${ind}credentials:\n` + kv('existing', cred.existing, ind + '  ');
 }
 
@@ -1508,19 +1505,62 @@ function emitCred(cred, ind){
 function indentLines(text, ind){
   return String(text).replace(/\r/g, '').split('\n').filter(l => l.trim()).map(l => ind + l.replace(/\s+$/, '') + '\n').join('');
 }
+// splitImageRef splits an image reference written as one string into the
+// registry, name and tag keys of an image block, as the libs download image
+// takes them: a digest after '@' is split off first and is the tag key (the
+// block's tag holds a tag or a sha256: digest; beside a tag the digest wins, as
+// it pins the image), the first path part is the registry when it holds a '.'
+// or a ':' or is localhost, and a tag follows the last ':' after the last '/'.
+function splitImageRef(ref){
+  let rest = String(ref || ''), registry = '', tag = '';
+  const digest = rest.indexOf('@');
+  if(digest >= 0){
+    tag = rest.slice(digest + 1);
+    rest = rest.slice(0, digest);
+  }
+  const slash = rest.indexOf('/');
+  if(slash > 0){
+    const first = rest.slice(0, slash);
+    if(first.indexOf('.') >= 0 || first.indexOf(':') >= 0 || first === 'localhost'){
+      registry = first;
+      rest = rest.slice(slash + 1);
+    }
+  }
+  const at = rest.lastIndexOf(':');
+  if(at > rest.lastIndexOf('/')){
+    if(!tag) tag = rest.slice(at + 1);
+    rest = rest.slice(0, at);
+  }
+  return { registry: registry, name: rest, tag: tag };
+}
+// runAsPair splits the page's one uid[:gid] box into kubernetes'
+// containerSecurity pair: a bare uid runs with gid 0, and the word default
+// stands for both ids.
+function runAsPair(v){
+  if(v === RUN_AS_IMAGE) return { user: v, group: v };
+  const i = v.indexOf(':');
+  return i < 0 ? { user: v, group: '0' } : { user: v.slice(0, i), group: v.slice(i + 1) };
+}
 function emitKube(k){
-  let y = '# ---- kubernetes target ----\nkubernetes:\n' + kv('command', k.command, '  ');
+  let y = '# ---- kubernetes target ----\nkubernetes:\n' + kv('cli', k.command, '  ');
   const d = k.deployment;
-  y += '  deployment:\n' + kv('name', d.name, '    ') + kv('namespace', d.namespace, '    ')
-     + knum('replicas', d.replicas, '    ');
-  if(d.cpu || d.memory) y += '    resources:\n' + kv('cpu', d.cpu, '      ') + kv('memory', d.memory, '      ');
-  if(d.nodeSelector && d.nodeSelector.length) y += '    node-selector:\n' + emitProps(d.nodeSelector, '      ');
-  if((d.tolerations || '').trim()) y += '    tolerations:\n' + indentLines(d.tolerations, '      ');
-  y += kv('spread', d.spread, '    ');
-  if((d.affinity || '').trim()) y += '    affinity:\n' + indentLines(d.affinity, '      ');
-  y += '  service:\n' + kbool('enabled', k.service.enabled, '    ') + knum('port', k.service.port, '    ');
-  // run-as is written only when set: unset is the CLI's non-root default.
-  y += kv('run-as', k.runAs, '  ');
+  y += kv('name', d.name, '  ') + kv('namespace', d.namespace, '  ') + knum('replicas', d.replicas, '  ');
+  if(d.cpu || d.memory) y += '  resources:\n' + kv('cpu', d.cpu, '    ') + kv('memory', d.memory, '    ');
+  const sel = d.nodeSelector && d.nodeSelector.length, tol = (d.tolerations || '').trim(), aff = (d.affinity || '').trim();
+  if(sel || tol || d.spread || aff){
+    y += '  placement:\n' + kv('spread', d.spread, '    ');
+    if(sel) y += '    nodeSelector:\n' + emitProps(d.nodeSelector, '      ');
+    // A list entered as written: its dashes go at the key's own indent.
+    if(tol) y += '    tolerations:\n' + indentLines(d.tolerations, '    ');
+    if(aff) y += '    affinity:\n' + indentLines(d.affinity, '      ');
+  }
+  // One port, named management: an unset targetPort is the same port.
+  if(k.service.enabled && k.service.port) y += '  service:\n    ports:\n    - name: management\n' + knum('port', k.service.port, '      ');
+  // Written only when set: unset is the CLI's non-root default.
+  if(k.runAs){
+    const p = runAsPair(k.runAs);
+    y += '  containerSecurity:\n' + kv('runAsUser', p.user, '    ') + kv('runAsGroup', p.group, '    ');
+  }
   const lb = k.libs;
   if(lb){
     y += '  libs:\n';
@@ -1530,33 +1570,32 @@ function emitKube(k){
          + '        nfs:\n' + kv('server', lb.nfsServer, '          ') + kv('path', lb.nfsPath, '          ');
     }
     if(lb.kind === 'download'){
-      y += '    download:\n' + klist('urls', lb.urls, '      ') + kv('image', lb.image, '      ') + kv('pvc', lb.pvc, '      ');
+      const im = splitImageRef(lb.image);
+      y += '    download:\n' + klist('urls', lb.urls, '      ')
+         + '      image:\n' + kv('registry', im.registry, '        ') + kv('name', im.name, '        ') + kv('tag', im.tag, '        ')
+         + kv('pvc', lb.pvc, '      ');
     }
   }
   let sb = emitCred(k.cred, '    ');
-  if(k.imagePull){
-    // A reference names the operator's Secret; create takes no name, because
-    // the tool names what it builds after the deployment.
-    sb += '    image-pull:\n' + (k.imagePull.create
-      ? kbool('create', true, '      ')
-      : kv('name', k.imagePull.name, '      '));
-  }
+  // Only the operator's Secret is named: the tool builds its own from the image
+  // block's registry account and names it after kubernetes.name.
+  if(k.imagePull) sb += '    imagePull:\n' + kv('existing', k.imagePull.name, '      ');
   if(sb) y += '  secrets:\n' + sb;
   return y;
 }
 
 function emitCtr(c){
-  let y = `# ---- ${c.section} target ----\n${c.section}:\n` + kv('command', c.command, '  ');
+  let y = `# ---- ${c.section} target ----\n${c.section}:\n` + kv('cli', c.command, '  ');
   // No quadlet: block -- the unit directory follows the user running the tool,
   // which is the only directory systemd loads units from -- and no base-dir:
   // podman's deploy keeps the documents in its secret store.
   y += kv('name', c.name, '  ');
   // The compose project. Docker only: podman has no equivalent grouping.
-  if(c.section === 'docker') y += kv('project-name', c.projectName, '  ');
+  if(c.section === 'docker') y += kv('projectName', c.projectName, '  ');
   y += kv('restart', c.restart, '  ');
-  // run-as is written only when set: unset is the CLI's non-root default.
-  y += kv('run-as', c.runAs, '  ');
-  y += klist('ports', c.ports, '  ');
+  // runAs is written only when set: unset is the CLI's non-root default.
+  y += kv('runAs', c.runAs, '  ');
+  if(c.ports.length) y += '  network:\n' + klist('ports', c.ports, '    ');
   if(c.cpu || c.cpuset || c.memory) y += '  resources:\n' + kv('cpu', c.cpu, '    ') + kv('cpuset', c.cpuset, '    ') + kv('memory', c.memory, '    ');
   // No secrets: block at all -- credentials are derived from the connection's
   // own client-username/-password (or user/password) fields and mounted at
@@ -1687,7 +1726,7 @@ function workflowCap(img){
 function checkWorkflowCount(add, n, img){
   const limit = workflowCap(img);
   if(limit === null || n <= limit) return;
-  add(ENV_FILE, `${n} workflows found, but connector ${img.tag} runs at most ${limit} (workflow ids 0..${limit - 1}). Split them across separate folders, each with its own env.yaml and its own deployment.name/docker.name/podman.name, and deploy each as its own connector`);
+  add(ENV_FILE, `${n} workflows found, but connector ${img.tag} runs at most ${limit} (workflow ids 0..${limit - 1}). Split them across separate folders, each with its own env.yaml and its own kubernetes.name/docker.name/podman.name, and deploy each as its own connector`);
 }
 
 // TRANSFORM_HEADERS_DEPRECATED mirrors validate.checkTransforms' notice,
@@ -1757,7 +1796,7 @@ function validateModel(m){
   });
 
   // A block's other keys, every run (Go: checkAllExtraKeys, after the sides):
-  // connections by name, each workflow's sides, the session, mq-defaults.
+  // connections by name, each workflow's sides, the session, mqDefaults.
   m.connections.filter(c => c.name).slice().sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
     .forEach(c => checkExtraKeys(add, warn, ENV_FILE, 'connections.' + c.name, c.side, m, false));
   m.wfs.forEach(wf => {
@@ -1765,8 +1804,8 @@ function validateModel(m){
     checkExtraKeys(add, warn, wf.file, 'source', wf.source, m, false);
     checkExtraKeys(add, warn, wf.file, 'target', wf.target, m, false);
   });
-  if(m.leader.session) checkExtraKeys(add, warn, ENV_FILE, 'leader-election session', m.leader.session, m, false);
-  if((m.mqDefaults || []).length) checkExtraKeys(add, warn, ENV_FILE, 'mq-defaults', { system: 'mq', tls: false, cipher: '', extra: m.mqDefaults }, m, true);
+  if(m.leader.session) checkExtraKeys(add, warn, ENV_FILE, 'leaderElection session', m.leader.session, m, false);
+  if((m.mqDefaults || []).length) checkExtraKeys(add, warn, ENV_FILE, 'mqDefaults', { system: 'mq', tls: false, cipher: '', extra: m.mqDefaults }, m, true);
   checkMQCipher(warn, m);
 
   checkStoreFiles(add, m);
@@ -1835,28 +1874,22 @@ function validateModel(m){
   if(m.kube || m.docker || m.podman) checkImageBlock(add, warn, m);
 
   if(m.kube){
-    checkKube(add, warn, m);
+    // No credentials check: without an existing Secret the tool builds
+    // <name>-credentials whenever the config references a credential.
+    checkKube(add, warn, m, usesCredentials(resolved, m));
     checkRunAs(add, warn, 'kubernetes', m.kube.runAs);
-    // Mirrors validate.checkTargets: without the credentials Secret nothing is
-    // mounted, so every ${...} the config carries stays unresolved at runtime.
-    // An error, as on validate, generate and deploy (only remove, which the page
-    // never runs, lets it pass as a warning).
-    const cred = m.kube.cred;
-    if(usesCredentials(resolved, m) && !(cred && (cred.create || cred.existing))){
-      add(ENV_FILE, `credentials are referenced but kubernetes.secrets.credentials is omitted, so nothing would be mounted at ${SECRETS_MOUNT} and every \${...} in the generated config would stay unresolved at runtime: add kubernetes.secrets.credentials with create: true (the tool builds ${m.kube.deployment.name}-credentials from the literals and -env variables the config names) or existing: <Secret> (a Secret you manage, keyed by those names)`);
-    }
   }
   if(m.docker){
     checkContainerTarget(add, warn, m, m.docker);
     // Held to the same DNS-1123 rule as name, and checked here rather than in
     // checkContainerTarget because podman has no project to check.
     if(!isDNS1123(m.docker.projectName)){
-      add(ENV_FILE, `docker.project-name "${m.docker.projectName}" is not a valid DNS-1123 label`);
+      add(ENV_FILE, `docker.projectName "${m.docker.projectName}" is not a valid DNS-1123 label`);
     }
     checkRunAs(add, warn, 'docker', m.docker.runAs);
   }
-  // The CLI's validate notes a leftover podman.base-dir; the page never writes
-  // one, so there is nothing here to mirror.
+  // A retired podman.base-dir is an unknown key the CLI refuses at load; the
+  // page never writes one, so there is nothing here to mirror.
   if(m.podman){
     checkContainerTarget(add, warn, m, m.podman);
     checkRunAs(add, warn, 'podman', m.podman.runAs);
@@ -1942,7 +1975,7 @@ function checkTuple(add, file, label, s, m){
 
 // checkMQCipher mirrors validate.checkMQCipher: an MQ connection with tls: true
 // and no cipher suite -- no cipher:, no ssl-cipher-suite / ssl-cipher-spec key
-// of its own or from mq-defaults -- would not use TLS, since the IBM MQ client
+// of its own or from mqDefaults -- would not use TLS, since the IBM MQ client
 // negotiates it only when a cipher suite is set. Connections by name, then each
 // inline workflow side; a conn-ref side is its connection's.
 function checkMQCipher(warn, m){
@@ -2005,27 +2038,29 @@ function storeConfigured(st){ return !!(st && (st.create || st.pkcs12 || (st.sec
 // -env key instead. The generator has no host environment to check an -env
 // name's presence against, so Go's Context.Env advisory branch has no
 // equivalent here; that check still runs at deploy time.
-function checkCred(add, warn, file, label, cred){
-  const literal = cred.literal, envVar = cred.env;
+// envKey names the variable form when it is not label-env (the image block's
+// userEnv and passEnv).
+function checkCred(add, warn, file, label, cred, envKey){
+  const literal = cred.literal, envVar = cred.env, ek = envKey || label + '-env';
   if(literal && envVar){
-    add(file, `${label} sets both a literal value and ${label}-env; use one or the other`);
+    add(file, `${label} sets both a literal value and ${ek}; use one or the other`);
     return;
   }
   if(envVar){
     if(envVar.indexOf('${') >= 0){
-      add(file, `${label}-env "${envVar}" must be a bare variable name, not a \${...} reference`);
+      add(file, `${ek} "${envVar}" must be a bare variable name, not a \${...} reference`);
     } else if(envVar.indexOf(GEN_PREFIX) === 0){
       // Reserving this prefix is what keeps an operator's -env name and a derived
       // name apart; RE_ENVNAME accepts a leading underscore, so it needs its own
       // branch. Mirrors validate.checkCred.
-      add(file, `${label}-env "${envVar}" starts with ${GEN_PREFIX}, which is reserved for the mount names this tool derives for itself; rename the variable so it falls outside that prefix`);
+      add(file, `${ek} "${envVar}" starts with ${GEN_PREFIX}, which is reserved for the mount names this tool derives for itself; rename the variable so it falls outside that prefix`);
     } else if(!RE_ENVNAME.test(envVar)){
-      add(file, `${label}-env "${envVar}" is not a valid environment variable name (letters, digits and underscore; not starting with a digit)`);
+      add(file, `${ek} "${envVar}" is not a valid environment variable name (letters, digits and underscore; not starting with a digit)`);
     }
     return;
   }
   if(literal && literal.indexOf('${') >= 0){
-    warn(file, `${label} looks like a variable reference; it is used as a literal value. Use ${label}-env: VAR to read it from the environment instead`);
+    warn(file, `${label} looks like a variable reference; it is used as a literal value. Use ${ek}: VAR to read it from the environment instead`);
   }
 }
 
@@ -2112,7 +2147,7 @@ function checkUnusedStores(warn, m){
 
 // checkDefaultsCredentials covers the credential positions that live in
 // env.yaml itself rather than on a workflow side: each store's password, the
-// management users, and the leader-election session (mirrors Go's
+// management users, and the leaderElection session (mirrors Go's
 // checkDefaultsCredentials).
 
 // ===== Certificate-validation posture (port of internal/validate/apiprops.go) =====
@@ -2140,7 +2175,7 @@ function postureSites(m){
       if(s && s.system === 'solace' && !s.connRef) out.push({ file: wf.file, label: label, side: s, conn: '' });
     });
   });
-  if(m.leader.session && m.leader.session.system === 'solace') out.push({ file: ENV_FILE, label: 'leader-election session', side: m.leader.session, conn: '' });
+  if(m.leader.session && m.leader.session.system === 'solace') out.push({ file: ENV_FILE, label: 'leaderElection session', side: m.leader.session, conn: '' });
   return out;
 }
 function checkValidatePosture(add, warn, m, resolved){
@@ -2172,7 +2207,7 @@ function checkValidatePosture(add, warn, m, resolved){
       const shared = [];
       const n = sidesOn[dedupKey(st.side)] || 0;
       if(n > 1) shared.push(`every workflow side on this connection (${n})`);
-      if(st.conn && st.conn === leaderRef) shared.push('the leader-election session');
+      if(st.conn && st.conn === leaderRef) shared.push('the leaderElection session');
       const suffix = shared.length ? '; it applies to ' + shared.join(' and to ') : '';
       warn(st.file, `${where}: api-properties ${VALIDATE_CERT_KEY}: false turns server-certificate validation off for ${st.side.host} -- the broker's certificate, host name and expiry are not checked, so anything on the network path can impersonate the broker and read what this connection sends; either trust the broker's CA and remove the entry, or keep it deliberately${suffix}`);
     } else if(lit !== 'true'){
@@ -2207,7 +2242,7 @@ function checkValidatePosture(add, warn, m, resolved){
   const list = Object.keys(files).sort();
   if(!list.length || groupOff === statedOff(sess)) return;
   const off = statedOff(sess);
-  warn(ENV_FILE, `the leader-election session ${off ? 'does not validate' : 'validates'} the broker certificate, but the workflow sides on the same broker connection (${list.join(', ')}) ${off ? 'validate' : 'do not validate'} it; the session is configured separately -- set ${VALIDATE_CERT_KEY} the same way in the session's api-properties, or use leader-election conn-ref so it follows the connection`);
+  warn(ENV_FILE, `the leaderElection session ${off ? 'does not validate' : 'validates'} the broker certificate, but the workflow sides on the same broker connection (${list.join(', ')}) ${off ? 'validate' : 'do not validate'} it; the session is configured separately -- set ${VALIDATE_CERT_KEY} the same way in the session's api-properties, or use leaderElection.conn-ref so it follows the connection`);
 }
 
 function checkDefaultsCredentials(add, warn, m){
@@ -2216,8 +2251,8 @@ function checkDefaultsCredentials(add, warn, m){
     checkCred(add, warn, ENV_FILE, `security.users[${i}].password`, u.password);
   });
   if(m.leader.session){
-    checkSideCredentials(add, warn, ENV_FILE, 'leader-election session', m.leader.session);
-    checkSideExpansion(warn, ENV_FILE, 'leader-election session', m.leader.session);
+    checkSideCredentials(add, warn, ENV_FILE, 'leaderElection session', m.leader.session);
+    checkSideExpansion(warn, ENV_FILE, 'leaderElection session', m.leader.session);
   }
 }
 
@@ -2239,28 +2274,11 @@ function checkStore(add, warn, label, st){
   checkExpansion(warn, ENV_FILE, `${label}.create.jks`, c.jks);
 }
 
-// checkExpansion flags a generate-time ${VAR} / ${VAR:default} placeholder in
-// a NON-CREDENTIAL string field (mirrors Go's internal/spec/expand.go, run
-// from internal/gen.parse before validation). solmq-conn-util resolves those
-// placeholders from its OWN environment when it runs, so the preview this
-// page renders -- which has no shell environment to read -- may not match
-// the application.yml the CLI actually produces. Advisory only: it never
-// blocks generation, and callers must never route a credential or -env field
-// through it (checkCred already owns those) or a verbatim passthrough block
-// (props/tune/logging.level/solace-defaults/leader-election fail-over),
-// which Go never expands either.
-function checkExpansion(warn, file, label, value){
-  if(!value || value.indexOf('${') < 0) return;
-  const vars = [];
-  const re = /\$\{([^}:]+)(?::[^}]*)?\}/g;
-  let mt;
-  while((mt = re.exec(value))){
-    if(vars.indexOf(mt[1]) < 0) vars.push(mt[1]);
-  }
-  if(!vars.length) return;
-  const names = vars.map(v => '\${' + v + '}').join(', ');
-  warn(file, `${label} "${value}" references ${names}; solmq-conn-util expands \${VAR} and \${VAR:default} placeholders from its OWN environment at generate time, so this preview may differ from the generated application.yml. If a referenced variable is unset and has no default, the text passes through unchanged and the CLI emits its own warning naming it`);
-}
+// checkExpansion is kept for its many call sites and reports nothing:
+// solmq-conn-util no longer expands a ${VAR} in env.yaml or a workflow file. It
+// passes every placeholder on to application.yml as written, so the preview
+// this page renders is what the CLI produces, and the CLI warns about none.
+function checkExpansion(warn, file, label, value){}
 
 // The tool's own key sets per system, mirroring spec.KnownKeys,
 // spec.ToolManagedKeys and spec.CredentialKeys; pinned against them by
@@ -2352,7 +2370,7 @@ function checkExtraKeys(add, warn, file, label, s, m, defaults){
   const extra = s.extra || [];
   if(!extra.length) return;
   const sys = s.system, where = label + ' ' + sys;
-  const prop = label === 'leader-election session' ? 'solace.connector.management.session' : (sys === 'solace' ? 'solace.java' : 'ibm.mq');
+  const prop = label === 'leaderElection session' ? 'solace.connector.management.session' : (sys === 'solace' ? 'solace.java' : 'ibm.mq');
   const creds = sys === 'solace' ? SOLACE_CREDS : MQ_CREDS;
   const known = sys === 'solace' ? SOLACE_KEYS : MQ_KEYS;
   const mode = m.leader && m.leader.present ? m.leader.mode : '';
@@ -2363,7 +2381,7 @@ function checkExtraKeys(add, warn, file, label, s, m, defaults){
     if(!defaults && k.indexOf('transform') === 0){
       add(file, label === 'source' || label === 'target'
         ? misplacedTransformMsg(`${label}.${sys}.${k}`)
-        : (label === 'leader-election session' ? 'leader-election.session.' : `${label}.${sys}.`) + k + ENV_TRANSFORM_MSG);
+        : (label === 'leaderElection session' ? 'leaderElection.session.' : `${label}.${sys}.`) + k + ENV_TRANSFORM_MSG);
       return;
     }
     if(seen[k]) add(file, `${where} sets ${goQuote(k)} twice; keep one`);
@@ -2434,30 +2452,25 @@ function edaAdvisory(warn, file, s, isSource){
 function checkLeaderElection(add, warn, m){
   const le = m.leader;
   if(!le.present || !le.mode || le.mode === 'standalone') return;
-  if(!le.queue) add(ENV_FILE, `leader-election mode "${le.mode}" requires a 'queue'`);
-  checkExpansion(warn, ENV_FILE, 'leader-election queue', le.queue);
+  if(!le.queue) add(ENV_FILE, `leaderElection.mode "${le.mode}" requires a 'queue'`);
+  checkExpansion(warn, ENV_FILE, 'leaderElection.queue', le.queue);
   if(le.connRef){
     const c = m.connections.find(x => x.name === le.connRef);
-    if(!c) add(ENV_FILE, `leader-election conn-ref "${le.connRef}" is not defined under connections`);
-    else if(c.side.system !== 'solace') add(ENV_FILE, `leader-election conn-ref "${le.connRef}" must be a solace connection (got "${c.side.system}")`);
+    if(!c) add(ENV_FILE, `leaderElection.conn-ref "${le.connRef}" is not defined under connections`);
+    else if(c.side.system !== 'solace') add(ENV_FILE, `leaderElection.conn-ref "${le.connRef}" must be a solace connection (got "${c.side.system}")`);
   } else if(le.session){
-    checkTuple(add, ENV_FILE, 'leader-election session', le.session, m);
+    checkTuple(add, ENV_FILE, 'leaderElection session', le.session, m);
   } else {
-    add(ENV_FILE, `leader-election mode "${le.mode}" requires a solace session (conn-ref or inline session:)`);
+    add(ENV_FILE, `leaderElection.mode "${le.mode}" requires a solace session (conn-ref or inline session:)`);
   }
   // Three of validate.go's leader-election errors are deliberately absent here,
   // for the same reason the invalid-mode and non-solace-session branches are:
   // the form cannot produce them. There is no YAML input, so the retired
-  // `leader-election.solace` key is unreachable; the Management Session select
+  // `leaderElection.solace` key is unreachable; the Management Session select
   // is exclusive, so conn-ref and an inline session cannot both be set; and the
   // inline session has no destination or consumer/producer fields to reject.
 }
 
-// checkKube validates the kubernetes section: deployment identity/image,
-// replica count under standalone leader-election, the credentials/stores
-// Secret wiring (Change 1: credentials.create is now just a name; any
-// source/variables/values-file left over from the old schema is rejected),
-// syslog, and libs.
 // checkImageBlock mirrors validate.checkImage: the one image every platform
 // deploys, plus the timezone that moved the same way. tag is required rather
 // than defaulted to latest, because an untagged image pins nothing.
@@ -2465,15 +2478,15 @@ function checkImageBlock(add, warn, m){
   const i = m.image || {};
   if(!i.name) add(ENV_FILE, 'image.name is required');
   if(!i.tag) add(ENV_FILE, 'image.tag is required: an untagged image resolves to :latest, which pins nothing. Use a version tag, or a sha256: digest to pin exactly');
-  [['repo', i.repo], ['name', i.name], ['tag', i.tag]]
+  [['registry', i.repo], ['name', i.name], ['tag', i.tag]]
     .forEach(([key, val]) => {
       if(val && !safeToken(val)) add(ENV_FILE, `image.${key} "${val}" contains an unsafe character (no spaces, quotes, backslash, control chars, or shell metacharacters)`);
       checkExpansion(warn, ENV_FILE, `image.${key}`, val);
     });
   // The registry account is a credential pair, so it gets the same check as
   // every other one: literal xor -env, and a valid variable name.
-  checkCred(add, warn, ENV_FILE, 'image.user', i.user);
-  checkCred(add, warn, ENV_FILE, 'image.pass', i.pass);
+  checkCred(add, warn, ENV_FILE, 'image.user', i.user, 'image.userEnv');
+  checkCred(add, warn, ENV_FILE, 'image.pass', i.pass, 'image.passEnv');
   if(m.timezone && !safeToken(m.timezone)) add(ENV_FILE, `timezone "${m.timezone}" contains an unsafe character (no spaces, quotes, backslash, control chars, or shell metacharacters)`);
   checkExpansion(warn, ENV_FILE, 'timezone', m.timezone);
   checkJavaOptions(add, warn, m);
@@ -2487,24 +2500,22 @@ function checkImageBlock(add, warn, m){
 // checkImageBlock does, i.e. only once a platform is in play, as in Go.
 function checkJavaOptions(add, warn, m){
   const jo = m.javaOptions || {};
-  [['java-options.tool', 'JAVA_TOOL_OPTIONS', jo.tool], ['java-options.jdk', 'JDK_JAVA_OPTIONS', jo.jdk]]
+  [['javaOptions.tool', 'JAVA_TOOL_OPTIONS', jo.tool], ['javaOptions.jdk', 'JDK_JAVA_OPTIONS', jo.jdk]]
     .forEach(([key, envVar, val]) => {
       const p = javaOptionsProblem(val || '');
       if(p) add(ENV_FILE, `${key} (${envVar}) ${p}`);
       checkExpansion(warn, ENV_FILE, key, val);
     });
 }
-// checkExtraHosts mirrors validate.checkExtraHosts: the top-level extra-hosts
-// list, checked only once a platform is in play. An address must parse with no
-// zone and a name must be a DNS-1123 subdomain, listed once. A ${...} is left
-// to the CLI, which expands it before checking.
+// checkExtraHosts mirrors the check of the top-level extraHosts list, run only
+// once a platform is in play. An address must parse with no zone and a name
+// must be a DNS-1123 subdomain, listed once. A ${...} is checked as written.
 function checkExtraHosts(add, warn, m){
   if(!m.kube && !m.docker && !m.podman) return;
   const seen = {};
   (m.extraHosts || []).forEach((h, i) => {
-    const at = `extra-hosts[${i}]`;
-    if(h.ip.indexOf('${') >= 0) checkExpansion(warn, ENV_FILE, at + '.ip', h.ip);
-    else if(h.ip === 'host-gateway'){ /* docker and podman resolve it; checkKubeExtraHosts warns for kubernetes */ }
+    const at = `extraHosts[${i}]`;
+    if(h.ip === 'host-gateway'){ /* docker and podman resolve it; checkKubeExtraHosts refuses it on kubernetes */ }
     else {
       const z = h.ip.indexOf('%');
       const zone = z >= 0 ? h.ip.slice(z + 1) : '';
@@ -2514,7 +2525,6 @@ function checkExtraHosts(add, warn, m){
     if(!h.hostnames.length) add(ENV_FILE, `${at}.hostnames is required: list at least one name for ${goQuote(h.ip)}`);
     h.hostnames.forEach((name, j) => {
       const field = `${at}.hostnames[${j}]`;
-      if(name.indexOf('${') >= 0){ checkExpansion(warn, ENV_FILE, field, name); return; }
       if(!isDNSSubdomain(name)){
         add(ENV_FILE, `${field} ${goQuote(name)} is not a valid DNS-1123 hostname: use lowercase letters, digits and '-' in dot-separated labels of at most 63 characters, 253 in all`);
         return;
@@ -2527,11 +2537,12 @@ function checkExtraHosts(add, warn, m){
     });
   });
 }
-// checkKubeExtraHosts mirrors validate.checkKubeExtraHosts: host-gateway is
-// left out of the kubernetes Deployment, with a warning.
-function checkKubeExtraHosts(warn, hosts){
+// checkKubeExtraHosts mirrors validate's use of KubernetesEnv.Unwritten:
+// host-gateway has no form in a pod's hostAliases, so validate refuses it
+// (generate and deploy leave the entry out without a word).
+function checkKubeExtraHosts(add, hosts){
   (hosts || []).forEach((h, i) => {
-    if(h.ip === 'host-gateway') warn(ENV_FILE, `extra-hosts[${i}].ip ${goQuote(h.ip)} is left out of the kubernetes Deployment: Kubernetes has no host-gateway, so pods do not get this entry. Give the node's IP instead if pods need it`);
+    if(h.ip === 'host-gateway') add(ENV_FILE, `extraHosts[${i}].ip ${goQuote(h.ip)}: has no form on Kubernetes, since a pod's hostAliases takes an IP address only; write the host's address`);
   });
 }
 // isDNSSubdomain mirrors validate.isDNSSubdomain: at most 253 characters in
@@ -2580,14 +2591,13 @@ function normJavaOptions(s){ return String(s || '').split(/\s+/).filter(Boolean)
 function javaOptionsProblem(s){
   if(s.startsWith('#') || s.indexOf(' #') >= 0){
     return "contains ' #', which reads as a comment but is not one: inside a >- or | block a '#' is part of the value. " +
-      'Move the comment above the java-options: key';
+      'Move the comment above the javaOptions: key';
   }
   for(const ch of s){
     const c = ch.codePointAt(0);
     if(ch === '$'){
-      return "contains '$': docker compose and kubernetes would each read it as a variable reference of their own. " +
-        "A ${VAR} or ${VAR:default} reference is expanded by solmq-conn-util before this check, so a '$' still here means " +
-        "an unset variable with no default -- set it, give it a :default, or remove the '$'";
+      return "contains '$': docker compose and kubernetes would each read it as a variable reference of their own, " +
+        "and solmq-conn-util passes a ${VAR} on as written, never expanding it. Write the value itself in place of the reference";
     }
     if(ch === '"' || ch === '\\' || ch === "'" || ch === '`'){
       const q = { '"': "'\"'", '\\': "'\\\\'", "'": "'\\''", '`': "'`'" }[ch];
@@ -2604,8 +2614,7 @@ function javaOptionsProblem(s){
 
 // LABEL_NAME_RE and DNS_SUBDOMAIN_RE mirror validate's labelNameRE and
 // dnsSubdomainRE; isLabelKey and checkNodeSelector mirror its isLabelKey and
-// checkNodeSelector. A value still holding ${...} is left to the CLI, which
-// expands it before checking.
+// checkNodeSelector. A ${...} is checked as written.
 const LABEL_NAME_RE = /^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$/;
 const DNS_SUBDOMAIN_RE = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/;
 function isLabelKey(k){
@@ -2620,78 +2629,61 @@ function isLabelKey(k){
 }
 function checkNodeSelector(add, warn, sel){
   sel.filter(p => p.key !== undefined).slice().sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0).forEach(p => {
-    if(!isLabelKey(p.key)) add(ENV_FILE, `kubernetes.deployment.node-selector: ${goQuote(p.key)} is not a Kubernetes label key: a name of at most 63 letters, digits, '-', '_' or '.', beginning and ending with a letter or digit, optionally after a DNS subdomain prefix and '/' (as in kubernetes.io/os)`);
+    if(!isLabelKey(p.key)) add(ENV_FILE, `kubernetes.placement.nodeSelector: ${goQuote(p.key)} is not a Kubernetes label key: a name of at most 63 letters, digits, '-', '_' or '.', beginning and ending with a letter or digit, optionally after a DNS subdomain prefix and '/' (as in kubernetes.io/os)`);
     const v = String(p.val || '').replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1');
-    if(v.indexOf('${') >= 0){ checkExpansion(warn, ENV_FILE, `kubernetes.deployment.node-selector.${p.key}`, v); return; }
-    if(v && (v.length > 63 || !LABEL_NAME_RE.test(v))) add(ENV_FILE, `kubernetes.deployment.node-selector.${p.key}: ${goQuote(v)} is not a Kubernetes label value: at most 63 letters, digits, '-', '_' or '.', beginning and ending with a letter or digit`);
+    if(v && (v.length > 63 || !LABEL_NAME_RE.test(v))) add(ENV_FILE, `kubernetes.placement.nodeSelector.${p.key}: ${goQuote(v)} is not a Kubernetes label value: at most 63 letters, digits, '-', '_' or '.', beginning and ending with a letter or digit`);
   });
 }
-function checkKube(add, warn, m){
+// checkKube validates the kubernetes section: the cli, the names and every
+// name derived from kubernetes.name, the placement and resources, the image-pull
+// and credentials Secrets, the replica count under standalone leaderElection,
+// and libs. creds says whether the config references a credential, which is
+// when the tool builds <name>-credentials (with no existing Secret named).
+function checkKube(add, warn, m, creds){
   const k = m.kube, d = k.deployment;
-  checkCommand(add, 'kubernetes.command', k.command, 'kubernetes');
-  if(!d.name) add(ENV_FILE, 'deployment.name is required');
-  else if(!isDNS1123(d.name)) add(ENV_FILE, `deployment.name "${d.name}" is not a valid DNS-1123 label`);
+  checkCLI(add, 'kubernetes', k.command);
+  const set = c => !!(c && (c.literal || c.env));
+  const account = set(m.image.user) || set(m.image.pass);
+  if(!d.name) add(ENV_FILE, 'kubernetes.name is required');
+  else if(!isDNS1123(d.name)) add(ENV_FILE, `kubernetes.name "${d.name}" is not a valid DNS-1123 label`);
   else {
     // Mirrors spec.Kubernetes.CreatedNames: every object the tool creates is
-    // named after deployment.name, so the longest one it builds must fit.
+    // named after kubernetes.name, so the longest one it builds must fit.
     const derived = [d.name, d.name + '-config'];
-    if(k.cred && k.cred.create) derived.push(d.name + '-credentials');
+    if(creds && !(k.cred && k.cred.existing)) derived.push(d.name + '-credentials');
     derived.push(d.name + '-stores'); // reserved for the instance, as spec.Kubernetes.StoresSecretName
-    if(k.imagePull && k.imagePull.create) derived.push(d.name + '-image-pull');
+    if(account && !k.imagePull) derived.push(d.name + '-image-pull');
     if(k.libs && k.libs.kind === 'pvc-create') derived.push(d.name + '-libs');
     const tooLong = derived.find(n => n.length > 63);
-    if(tooLong) add(ENV_FILE, `deployment.name "${d.name}" is too long: it derives the name "${tooLong}", which exceeds the 63-char DNS-1123 limit`);
+    if(tooLong) add(ENV_FILE, `kubernetes.name "${d.name}" is too long: it derives the name "${tooLong}", which exceeds the 63-char DNS-1123 limit`);
   }
-  checkExpansion(warn, ENV_FILE, 'deployment.name', d.name);
-  if(!d.namespace) add(ENV_FILE, 'deployment.namespace is required');
-  else if(!isDNS1123(d.namespace)) add(ENV_FILE, `deployment.namespace "${d.namespace}" is not a valid DNS-1123 label`);
-  checkExpansion(warn, ENV_FILE, 'deployment.namespace', d.namespace);
+  if(!d.namespace) add(ENV_FILE, 'kubernetes.namespace is required');
+  else if(!isDNS1123(d.namespace)) add(ENV_FILE, `kubernetes.namespace "${d.namespace}" is not a valid DNS-1123 label`);
   checkNodeSelector(add, warn, d.nodeSelector || []);
-  checkQuantity(add, warn, 'kubernetes.deployment.resources.cpu', d.cpu);
-  checkQuantity(add, warn, 'kubernetes.deployment.resources.memory', d.memory);
-  checkKubeExtraHosts(warn, m.extraHosts);
-  if(k.imagePull && !k.imagePull.create){
-    if(!k.imagePull.name) add(ENV_FILE, 'kubernetes.secrets.image-pull.name is required');
-    else if(!isDNS1123(k.imagePull.name)) add(ENV_FILE, `kubernetes.secrets.image-pull.name "${k.imagePull.name}" is not a valid DNS-1123 label`);
+  checkQuantity(add, warn, 'kubernetes.resources.cpu', d.cpu);
+  checkQuantity(add, warn, 'kubernetes.resources.memory', d.memory);
+  checkKubeExtraHosts(add, m.extraHosts);
+  // Mirrors validate.checkImagePull: the operator's Secret wins; otherwise a
+  // registry account builds <name>-image-pull and must be whole.
+  if(k.imagePull) checkSecretName(add, 'kubernetes.secrets.imagePull.existing', k.imagePull.name);
+  else if(account && (!set(m.image.user) || !set(m.image.pass))){
+    add(ENV_FILE, 'the image-pull Secret is built from image.user and image.pass (or image.userEnv and image.passEnv), and only one of them is set: set both, or remove both and name a Secret you manage in kubernetes.secrets.imagePull.existing');
   }
-  if(k.imagePull){
-    const set = c => !!(c && (c.literal || c.env));
-    if(k.imagePull.create && (!set(m.image.user) || !set(m.image.pass))){
-      add(ENV_FILE, 'kubernetes.secrets.image-pull.create requires image.user and image.pass (or their -env forms): the Secret is built from them. Reference an existing Secret instead to need neither');
-    }
-  }
-  checkExpansion(warn, ENV_FILE, 'kubernetes.command', k.command);
 
   const mode = m.leader.mode;
   if((!mode || mode === 'standalone') && d.replicas > 1){
-    add(ENV_FILE, `leader-election standalone requires replicas: 1 (got ${d.replicas})`);
+    add(ENV_FILE, `leaderElection.mode standalone requires kubernetes.replicas: 1 (got ${d.replicas})`);
   }
 
-  if(k.cred){
-    // create XOR existing: Render takes the create branch when both are set,
-    // emitting a Secret doc over the object 'existing' names.
-    if(!!k.cred.create === !!k.cred.existing){
-      add(ENV_FILE, "kubernetes.secrets.credentials must set exactly one of 'create' or 'existing'");
-    }
-    if(k.cred.create){
-      const removed = [];
-      if(k.cred.create.source) removed.push('source');
-      if(k.cred.create.variables && k.cred.create.variables.length) removed.push('variables');
-      if(k.cred.create.valuesFile) removed.push('values-file');
-      if(removed.length){
-        add(ENV_FILE, `kubernetes.secrets.credentials.create no longer takes ${removed.join('/')}: the Secret's keys are every credential the config references, and their values come from the literals and -env variables those fields name. Remove ${removed.join(', ')}`);
-      }
-    }
-    if(k.cred.existing){
-      checkSecretName(add, 'kubernetes.secrets.credentials.existing', k.cred.existing);
-    }
+  if(k.cred && k.cred.existing !== undefined){
+    checkSecretName(add, 'kubernetes.secrets.credentials.existing', k.cred.existing);
   }
   checkLibs(add, warn, k.libs);
-  // Mirrors validate.checkLibs: the claim is named after the deployment, and
+  // Mirrors validate.checkLibs: the claim is named after kubernetes.name, and
   // its cluster-scoped PV carries the namespace on top -- still one label.
   if(k.libs && k.libs.kind === 'pvc-create' && d.name && d.namespace){
     const pv = `${d.namespace}-${d.name}-libs-pv`;
-    if(pv.length > 63) add(ENV_FILE, `libs.pvc.create derives the PersistentVolume name "${pv}", which exceeds the 63-char DNS-1123 limit: shorten deployment.name or deployment.namespace`);
+    if(pv.length > 63) add(ENV_FILE, `libs.pvc.create derives the PersistentVolume name "${pv}", which exceeds the 63-char DNS-1123 limit: shorten kubernetes.name or kubernetes.namespace`);
   }
 }
 
@@ -2732,23 +2724,21 @@ function checkLibs(add, warn, lb){
       checkExpansion(warn, ENV_FILE, 'libs.download url', u);
     });
     if(lb.pvc && !isDNS1123(lb.pvc)) add(ENV_FILE, `libs.download.pvc "${lb.pvc}" is not a valid DNS-1123 label`);
-    // Mirrors validate.checkLibs; a ${...} is left to the CLI, which checks
-    // the value it expands to.
-    if(lb.image && lb.image.indexOf('${') < 0 && !safeToken(lb.image)){
-      add(ENV_FILE, `libs.download.image "${lb.image}" contains an unsafe character (no spaces, quotes, backslash, control chars, or shell metacharacters)`);
+    // The page takes the image as one reference and writes it as the
+    // registry, name and tag keys of kubernetes.libs.download.image.
+    if(lb.image && !safeToken(lb.image)){
+      add(ENV_FILE, `kubernetes.libs.download.image "${lb.image}" contains an unsafe character (no spaces, quotes, backslash, control chars, or shell metacharacters)`);
     }
-    checkExpansion(warn, ENV_FILE, 'kubernetes.libs.download.image', lb.image);
   }
 }
 // checkRestart mirrors validate.checkRestart: each section's restart in its
 // engine's own words -- compose's for docker, systemd's Restart= for podman,
 // where compose's unless-stopped is ignored and the connector never restarts.
-// A ${...} is left to the CLI, which checks the value it expands to.
+// A ${...} is checked as written.
 const RE_COMPOSE_RESTART = /^(no|always|unless-stopped|on-failure(:[1-9][0-9]*)?)$/;
 const SYSTEMD_RESTART = ['no', 'always', 'on-success', 'on-failure', 'on-abnormal', 'on-abort', 'on-watchdog'];
 function checkRestart(add, warn, section, v){
   if(!v) return;
-  if(v.indexOf('${') >= 0){ checkExpansion(warn, ENV_FILE, `${section}.restart`, v); return; }
   if(section !== 'podman'){
     if(!RE_COMPOSE_RESTART.test(v)) add(ENV_FILE, `${section}.restart "${v}" is not a compose restart policy: use no, always, on-failure, on-failure:<retries> or unless-stopped`);
     return;
@@ -2760,12 +2750,10 @@ function checkRestart(add, warn, section, v){
 }
 // checkQuantity mirrors validate.checkQuantity: cpu, memory and the libs
 // claim size are written unquoted into the manifest, so each is held to the
-// Kubernetes quantity grammar. A ${...} is left to the CLI, which expands it
-// before checking; the page can only say that it will.
+// Kubernetes quantity grammar. A ${...} is checked as written.
 const RE_QUANTITY = /^([0-9]+(\.[0-9]*)?|\.[0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][-+]?[0-9]+)?$/;
 function checkQuantity(add, warn, field, v){
   if(!v) return;
-  if(v.indexOf('${') >= 0){ checkExpansion(warn, ENV_FILE, field, v); return; }
   if(!RE_QUANTITY.test(v)) add(ENV_FILE, `${field} "${v}" is not a Kubernetes quantity: a number with an optional unit, such as 500m, 1, 0.5, 512Mi or 1Gi`);
 }
 function safeShellChars(s){
@@ -2785,56 +2773,16 @@ function safeToken(s){
   for(let i = 0; i < s.length; i++){ if(SHELL_META.indexOf(s[i]) >= 0) return false; }
   return true;
 }
-// ALLOWED_COMMANDS is the argv[0] allowlist for each deploy platform's
-// command: field (mirrors Go's validate.AllowedCommands). The page never
-// executes, so there is no --allow-command extension here; the error text
-// still names it as the CLI-side remedy.
-const ALLOWED_COMMANDS = { kubernetes: ['kubectl', 'oc'], docker: ['docker'], podman: ['podman'] };
-function stripExeSuffix(tok){
-  if(tok.endsWith('.exe')) return tok.slice(0, -4);
-  if(tok.endsWith('.EXE')) return tok.slice(0, -4);
-  return tok;
-}
-// checkCommand gates a deploy/remove command: field. It layers three checks
-// on top of the safe-token charset gate (mirrors Go's CheckDeployCommand):
-// bare-name argv[0] (no path separators, PATH-resolved only), a per-platform
-// binary allowlist (a ".exe"/".EXE" suffix is stripped before comparing), and
-// flag-shaped arguments after argv[0]. Like the Go function, it reports the
-// first offending token among these three and stops -- only the charset gate
-// above them reports every bad token, since that layer is unchanged.
-function checkCommand(add, field, cmd, platform){
-  const tokens = String(cmd || '').split(/\s+/).filter(Boolean);
-  if(!tokens.length){ add(ENV_FILE, `${field} must not be empty`); return; }
-  let badCharset = false;
-  tokens.forEach(t => {
-    if(!safeToken(t)){ add(ENV_FILE, `${field} token "${t}" contains an unsafe character (no spaces, quotes, backslash, control chars, or shell metacharacters)`); badCharset = true; }
-  });
-  if(badCharset) return;
-
-  const allowed = ALLOWED_COMMANDS[platform] || [];
-  const isAllowed = name => allowed.indexOf(name) >= 0;
-
-  const bin = tokens[0], binName = stripExeSuffix(bin);
-  if(binName.indexOf('/') >= 0){
-    add(ENV_FILE, `${field} "${bin}": a path is not accepted here; use a bare binary name, resolved from PATH`);
-    return;
+// checkCLI mirrors the module's check of the cli keys: kubernetes runs kubectl
+// or oc, docker runs docker, each by its fixed name with no arguments, and an
+// empty key is the default program. Podman has no cli key.
+function checkCLI(add, section, cli){
+  if(!cli) return;
+  if(section === 'kubernetes' && cli !== 'kubectl' && cli !== 'oc'){
+    add(ENV_FILE, 'kubernetes.cli: must be empty, kubectl or oc; no other program is accepted');
   }
-  if(!isAllowed(binName)){
-    add(ENV_FILE, `${field} "${bin}": binary must be one of ${allowed.join(', ')}; deploy/remove can approve another with --allow-command <name>`);
-    return;
-  }
-
-  for(let i = 1; i < tokens.length; i++){
-    const tok = tokens[i];
-    if(tok === '--'){
-      add(ENV_FILE, `${field} token "--": end-of-flags marker is not accepted`);
-      return;
-    }
-    if(tok.startsWith('-')) continue;
-    if(isAllowed(stripExeSuffix(tok))) continue;
-    if(tokens[i - 1].startsWith('-') && tokens[i - 1].indexOf('=') < 0) continue; // previous flag's value
-    add(ENV_FILE, `${field} token "${tok}": arguments must be flag-shaped (-x, --flag, --flag=value, or a flag's value); solmq-conn-util appends its own subcommand`);
-    return;
+  if(section === 'docker' && cli !== 'docker'){
+    add(ENV_FILE, 'docker.cli: must be empty or docker; no other engine program is accepted');
   }
 }
 
@@ -2869,28 +2817,67 @@ function checkContainerTarget(add, warn, m, c){
     add(ENV_FILE, `${c.section}.secrets is no longer configured: credentials come from the connection fields themselves (client-password / client-password-env, password / password-env, ...) and are mounted at ${SECRETS_MOUNT}. Remove the ${c.section}.secrets section`);
   }
   if(!isDNS1123(c.name)) add(ENV_FILE, `${c.section}.name "${c.name}" is not a valid DNS-1123 label`);
-  checkExpansion(warn, ENV_FILE, `${c.section}.name`, c.name);
-  checkCommand(add, c.section + '.command', c.command, c.section);
+  checkCLI(add, c.section, c.command);
   checkRestart(add, warn, c.section, c.restart);
-  c.ports.forEach(p => {
-    const parts = p.split(':');
-    if(parts.length > 2){ add(ENV_FILE, `${c.section}.ports entry "${p}" must be "host:container" (exactly one colon)`); return; }
-    parts.forEach((x, i) => {
-      const n = parseInt(x, 10);
-      if(String(n) !== x.trim()){ add(ENV_FILE, `${c.section}.ports entry "${p}" must be an integer or "host:container"`); return; }
-      if(n < 1 || n > 65535) add(ENV_FILE, `${c.section}.ports ${i === 0 && parts.length === 2 ? 'host' : 'container'} port ${n} must be 1-65535`);
-    });
+  c.ports.forEach((p, i) => {
+    const why = portProblem(p);
+    if(why) add(ENV_FILE, `${c.section}.network.ports[${i}]${why}`);
   });
   checkContainerResources(add, warn, c.section, c);
   checkContainerStores(add, c.section, m);
   if(c.libsDir && !safeHostPath(c.libsDir)){
     add(ENV_FILE, `${c.section}.libs.dir "${c.libsDir}" contains an unsafe character (no whitespace, quotes, control chars, or shell metacharacters)`);
   }
-  checkExpansion(warn, ENV_FILE, `${c.section}.libs.dir`, c.libsDir);
+}
+// portProblem mirrors workload.ParsePort: [ip:]host:container[/tcp|/udp], a
+// bare port publishing itself, ranges lo-hi of one size on both sides, IPv6 in
+// brackets. It returns the finding after the key (": rule", or ' "value":
+// rule' where the module echoes the value), or '' when the entry parses.
+function portProblem(s){
+  const no = rule => ': ' + rule + ' (the value is not shown)';
+  let body = s;
+  const slash = body.lastIndexOf('/');
+  if(slash >= 0){
+    const proto = body.slice(slash + 1);
+    if(proto !== 'tcp' && proto !== 'udp') return no('the protocol must be /tcp or /udp, or left out');
+    body = body.slice(0, slash);
+  }
+  let parts;
+  if(body[0] === '['){
+    const end = body.indexOf(']:');
+    const ip = end < 0 ? '' : body.slice(1, end);
+    if(end < 0 || ip.indexOf('%') >= 0 || isIPv4(ip) || !isIPAddr(ip)) return no('a bracketed bind address must be an IPv6 literal followed by :host:container, for example [::1]:8080:8080');
+    parts = body.slice(end + 2).split(':');
+    if(parts.length !== 2) return no('a bind address needs both sides, [ip]:host:container');
+  } else {
+    parts = body.split(':');
+    if(parts.length === 1) parts = [parts[0], parts[0]];
+    else if(parts.length === 3){
+      if(!isIPv4(parts[0])) return no('a bind address before host:container must be an IPv4 literal; write an IPv6 address in brackets, [::1]:8080:8080');
+      parts = parts.slice(1);
+    } else if(parts.length !== 2) return no("has too many ':' parts: write [ip:]host:container, with IPv6 in brackets");
+  }
+  const range = x => {
+    const ends = x.split('-');
+    const nums = [];
+    for(const e of ends.length > 1 ? [ends[0], ends.slice(1).join('-')] : ends){
+      if(!/^[1-9][0-9]*$/.test(e) || e.length > 9) return { err: no('a port is a decimal number from 1 to 65535 with no sign or leading zero, and a range is lo-hi') };
+      if(Number(e) > 65535) return { err: ` ${goQuote(e)}: is outside 1 to 65535` };
+      nums.push(Number(e));
+    }
+    if(nums.length === 2 && nums[0] > nums[1]) return { err: no('a range must run from the lower port to the higher, lo-hi') };
+    return { lo: nums[0], hi: nums[nums.length - 1] };
+  };
+  const h = range(parts[0]);
+  if(h.err) return h.err;
+  const c = range(parts[1]);
+  if(c.err) return c.err;
+  if(c.hi > c.lo && h.hi - h.lo !== c.hi - c.lo) return no('a container range needs a host range of the same size, for example 8000-8010:9000-9010');
+  return '';
 }
 // checkContainerResources mirrors validate.checkContainerResources: docker's
 // and podman's cpu quota, cpuset and memory, each held to the grammar the
-// engine reads. A ${...} is left to the CLI, which expands it before checking.
+// engine reads. A ${...} is checked as written.
 const RE_CTR_CPU = /^[0-9]{1,6}(\.[0-9]{1,6})?$/;
 const RE_CTR_MEM = /^([0-9]{1,18})([bkmgBKMG]?)$/;
 const RE_CPUSET_ITEM = /^([0-9]{1,6})(-([0-9]{1,6}))?$/;
@@ -2902,15 +2889,14 @@ function validCPUSet(s){
   });
 }
 function checkContainerResources(add, warn, section, c){
-  const lv = (field, v) => { if(v.indexOf('${') < 0) return true; checkExpansion(warn, ENV_FILE, field, v); return false; };
-  if(c.cpu && lv(section + '.resources.cpu', c.cpu)){
+  if(c.cpu){
     if(!RE_CTR_CPU.test(c.cpu)) add(ENV_FILE, `${section}.resources.cpu ${goQuote(c.cpu)} is not a number of CPUs: write a plain number such as 1 or 1.5 (docker and podman take a quota, not a Kubernetes quantity such as 500m)`);
     else if(parseFloat(c.cpu) === 0) add(ENV_FILE, `${section}.resources.cpu ${goQuote(c.cpu)} is zero: write a number above 0, or remove the key`);
   }
-  if(c.cpuset && lv(section + '.resources.cpuset', c.cpuset) && !validCPUSet(c.cpuset)){
+  if(c.cpuset && !validCPUSet(c.cpuset)){
     add(ENV_FILE, `${section}.resources.cpuset ${goQuote(c.cpuset)} is not a CPU list: write core numbers and ranges separated by commas, such as 0-3,5, with each range running low to high`);
   }
-  if(c.memory && lv(section + '.resources.memory', c.memory)){
+  if(c.memory){
     const mt = RE_CTR_MEM.exec(c.memory);
     if(!mt){
       add(ENV_FILE, `${section}.resources.memory ${goQuote(c.memory)} is not a container memory size: write a number with an optional unit b, k, m or g, such as 512m or 1g (docker and podman take no Kubernetes quantity such as 1Gi)`);
@@ -2937,11 +2923,12 @@ function checkContainerStores(add, section, m){
     }
   });
 }
-// The run-as grammar and its findings, mirroring spec.ParseRunAs and
-// validate.checkRunAs message for message. An empty field is the CLI's
-// default, which is what the CLI sees when the page writes no run-as.
+// The runAs grammar and its findings, mirroring spec.ParseRunAs and the root
+// warnings of validate. An empty field is the CLI's default, which is what the
+// CLI sees when the page writes no runAs. On kubernetes the page's one box is
+// written as containerSecurity runAsUser and runAsGroup.
 const RUN_AS_DEFAULT = '1000:0';     // mirrors spec.DefaultRunAs
-const RUN_AS_IMAGE = 'image';        // mirrors spec.RunAsImage
+const RUN_AS_IMAGE = 'default';      // mirrors spec.RunAsDefault: keep the image's own user
 const RUN_AS_MAX = 2147483647;
 const ROOTLESS_ID_RANGE = 65536;     // mirrors validate's rootlessIDRange
 function parseRunAsID(s){
@@ -2967,17 +2954,20 @@ function parseRunAs(s){
 }
 function checkRunAs(add, warn, section, raw){
   const v = (raw == null || raw === '') ? RUN_AS_DEFAULT : raw;
+  const key = section === 'kubernetes' ? 'kubernetes.containerSecurity' : section + '.runAs';
   const r = parseRunAs(v);
   if(r.err){
-    add(ENV_FILE, `${section}.run-as ${goQuote(v)} is not a uid[:gid] or ${goQuote(RUN_AS_IMAGE)}: ${r.err}. Write a decimal uid with an optional :gid, such as ${goQuote(RUN_AS_DEFAULT)} (the default), or ${goQuote(RUN_AS_IMAGE)} to keep the image's own user`);
+    add(ENV_FILE, `${key} ${goQuote(v)} is not a uid[:gid] or ${goQuote(RUN_AS_IMAGE)}: ${r.err}. Write a decimal uid with an optional :gid, such as ${goQuote(RUN_AS_DEFAULT)} (the default), or ${goQuote(RUN_AS_IMAGE)} to keep the image's own user`);
     return;
   }
-  if(r.image) return;
-  if(r.uid === 0){
-    const host = { docker: '; docker runs the container without a user namespace, so that is root on the host',
-                   podman: '; deployed as root, podman runs it without a user namespace, so that is root on the host' }[section] || '';
-    warn(ENV_FILE, `${section}.run-as ${goQuote(v)} runs the connector as root${host}. Leave run-as unset for the non-root default ${goQuote(RUN_AS_DEFAULT)}`);
+  if(r.image || r.uid !== 0) return;
+  if(section === 'kubernetes'){
+    warn(ENV_FILE, `kubernetes.containerSecurity.runAsUser 0 runs the connector as root. Leave it unset for the non-root default 1000`);
+    return;
   }
+  const host = { docker: '; docker runs the container without a user namespace, so that is root on the host',
+                 podman: '; deployed as root, podman runs it without a user namespace, so that is root on the host' }[section] || '';
+  warn(ENV_FILE, `${key} ${goQuote(v)} runs the connector as root${host}. Leave ${key} unset for the non-root default ${goQuote(RUN_AS_DEFAULT)}`);
 }
 // Port of validate's checkRootlessRange: container ids 1..65536 fit a stock
 // rootless subordinate range, a larger one does not.
@@ -2986,7 +2976,7 @@ function checkRootlessRange(warn, raw){
   const r = parseRunAs(v);
   if(r.err || r.image) return;
   if(r.uid > ROOTLESS_ID_RANGE || r.gid > ROOTLESS_ID_RANGE){
-    warn(ENV_FILE, `podman.run-as ${goQuote(v)} names an id above ${ROOTLESS_ID_RANGE}: deployed rootless, podman maps container ids 1 and up into the invoking user's subordinate uid and gid ranges, which useradd makes ${ROOTLESS_ID_RANGE} ids wide, so a larger id is unmapped and the unit will not start. Widen the ranges (usermod --add-subuids / --add-subgids, then podman system migrate), deploy as root, or pick a smaller id; deploy checks the actual ranges when it runs rootless`);
+    warn(ENV_FILE, `podman.runAs ${goQuote(v)} names an id above ${ROOTLESS_ID_RANGE}: deployed rootless, podman maps container ids 1 and up into the invoking user's subordinate uid and gid ranges, which useradd makes ${ROOTLESS_ID_RANGE} ids wide, so a larger id is unmapped and the unit will not start. Widen the ranges (usermod --add-subuids / --add-subgids, then podman system migrate), deploy as root, or pick a smaller id; deploy checks the actual ranges when it runs rootless`);
   }
 }
 // selectedStoreNames mirrors validate.selectedStoreNames: the stores a TLS
@@ -3087,7 +3077,7 @@ function mergeProp(list, p, warns, binder){
 // binder nor named like one. Mirrors consolidate.go's binderOwner /
 // leaderSessionOwner.
 function binderOwner(name){ return `binder "${name}"`; }
-const LEADER_SESSION_OWNER = 'leader-election session';
+const LEADER_SESSION_OWNER = 'leaderElection session';
 // canonicalKey folds a property name the way Spring's relaxed binding matches
 // it: case and the - and _ separators are ignored. Mirrors spec.CanonicalKey.
 function canonicalKey(k){ return String(k).replace(/[-_]/g, '').toLowerCase(); }
@@ -3183,7 +3173,7 @@ function storePasswordName(store){ return GEN_PREFIX + 'TLS_' + String(store).to
 function storeSecret(secretRef, m, store){
   return secretRef(storePasswordName(store), 'tls.stores.' + store + '.password', storeCred(storeByName(m, store)));
 }
-// Stable secret names for the leader-election session's credentials (mirrors
+// Stable secret names for the leaderElection session's credentials (mirrors
 // consolidate.go's exported consts).
 const LEADER_USERNAME_NAME = GEN_PREFIX + 'LEADER_ELECTION_CLIENT_USERNAME';
 const LEADER_PASSWORD_NAME = GEN_PREFIX + 'LEADER_ELECTION_CLIENT_PASSWORD';
@@ -3414,9 +3404,9 @@ function consolidateBuild(wfs, m, statusPassword){
     a.name = assign(base);
   });
 
-  // finalize binders + bundles. mq-defaults is read once, so a managed key in
+  // finalize binders + bundles. mqDefaults is read once, so a managed key in
   // it is reported once, not per binder (Go: Build's mqDefaults).
-  const mqDefaults = dropManaged(keyedProps(m.mqDefaults), 'mq', warns, 'mq-defaults');
+  const mqDefaults = dropManaged(keyedProps(m.mqDefaults), 'mq', warns, 'mqDefaults');
   accs.forEach(a => {
     if(a.kind === 'solace'){
       const sb = { host: a.host, msgVpn: a.vpn,
@@ -3563,7 +3553,7 @@ function emitBindingOptions(model, name, s, isInput, file){
 // buildLeaderElection assembles the leader-election model for active_active /
 // active_standby (null for standalone/absent). The management session carries the
 // same key set as a Solace binder -- session.* has the same interface as
-// solace.java.* -- so solace-defaults and the connection's own verbatim
+// solace.java.* -- so solaceDefaults and the connection's own verbatim
 // api-properties land here too, on top of the store wiring the session selects
 // wiring. Mirrors consolidate.go's buildLeaderElection.
 function buildLeaderElection(m, secretRef, leaderNames, warns){
@@ -4155,12 +4145,12 @@ function sampleModel(){
     channel: 'DSU.SVRCONN', user: litCred('appuser'), password: envCred('MQ_CORE_PASSWORD'),
     tls: true, cipher: 'TLS_RSA_WITH_AES_256_CBC_SHA256', truststore: 'mq-ca', keystore: 'mq-client', keyAlias: 'mq-client'
   });
-  const cred = { create: {} };
   return {
     workflows: { dir: '.', filePattern: '*' },
-    // One image, one timezone, shared by every platform. repo stays blank for
-    // Docker Hub: the "solace" namespace is part of the repository path, so it
-    // belongs in name -- putting it in repo would break the credential lookup.
+    // One image, one timezone, shared by every platform. registry stays blank
+    // for Docker Hub: the "solace" namespace is part of the repository path, so
+    // it belongs in name -- putting it in registry would break the credential
+    // lookup.
     image: { repo: '', name: 'solace/solace-pubsub-connector-ibmmq', tag: '2.13.0',
              user: { literal: '', env: '' }, pass: { literal: '', env: '' } },
     timezone: 'Asia/Singapore',
@@ -4222,7 +4212,7 @@ function sampleModel(){
                     replicas: 2, cpu: '1', memory: '1Gi', nodeSelector: [], spread: '', tolerations: '', affinity: '' },
       service: { enabled: true, port: '8090' },
       runAs: '',
-      libs: null, cred: cred, imagePull: null
+      libs: null, cred: null, imagePull: null
     },
     docker: {
       section: 'docker', command: 'docker', name: 'connector',
@@ -4231,7 +4221,7 @@ function sampleModel(){
       cred: null, libsDir: '', runAs: ''
     },
     podman: {
-      section: 'podman', command: 'podman', name: 'connector',
+      section: 'podman', command: '', name: 'connector',
       restart: 'always', ports: ['8090'],
       cred: null, libsDir: '', runAs: ''
     }
@@ -4382,9 +4372,12 @@ function loadSample(){
   setV('i-k8s-tol', k.deployment.tolerations || ''); setV('i-k8s-aff', k.deployment.affinity || '');
   setV('i-k8s-runas', k.runAs || '');
   setC('i-k8s-svc', k.service.enabled); setV('i-k8s-svcport', k.service.port);
-  setV('i-k8s-cred', 'create');
+  if(k.cred && k.cred.existing){
+    setV('i-k8s-cred', 'existing');
+    setV('i-k8s-cred-existing', k.cred.existing);
+  }
   if(k.imagePull){
-    setV('i-k8s-ipull', k.imagePull.create ? 'create' : 'reference');
+    setV('i-k8s-ipull', 'reference');
     setV('i-k8s-ipull-name', k.imagePull.name);
   }
 
