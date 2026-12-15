@@ -9,7 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/containercli/inspect"
+	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
 
@@ -121,12 +123,12 @@ type kubeContainerState struct {
 }
 
 // ParsePods turns `kubectl get pods -o json` (a List, or one Pod) into
-// instances, in the order kubectl listed them. imageMatch, when non-empty,
-// keeps only pods with a container whose image contains it -- the --all
-// discovery filter, applied here so the same parse serves both paths.
+// instances, in the order kubectl listed them. The --all filter is the module's
+// kube.Find, which answers a List of the matched pods, so this parse serves both
+// paths unchanged.
 //
 // now is the run's clock, injected so a test can assert an age.
-func ParsePods(doc string, now time.Time, imageMatch string) ([]Instance, error) {
+func ParsePods(doc string, now time.Time) ([]Instance, error) {
 	raws, err := kubeItems(doc)
 	if err != nil {
 		return nil, err
@@ -137,9 +139,6 @@ func ParsePods(doc string, now time.Time, imageMatch string) ([]Instance, error)
 		if err := json.Unmarshal(raw, &p); err != nil {
 			// One unreadable pod in a list is skipped, not fatal: the rest of the
 			// report is still worth printing (fail loud vs skip).
-			continue
-		}
-		if imageMatch != "" && !podMatchesImage(p, imageMatch) {
 			continue
 		}
 		out = append(out, instanceFromPod(p, now))
@@ -162,20 +161,6 @@ func kubeItems(doc string) ([]json.RawMessage, error) {
 		return list.Items, nil
 	}
 	return []json.RawMessage{json.RawMessage(doc)}, nil
-}
-
-func podMatchesImage(p kubePod, match string) bool {
-	for _, c := range p.Spec.Containers {
-		if strings.Contains(c.Image, match) {
-			return true
-		}
-	}
-	for _, cs := range p.Status.ContainerStatuses {
-		if strings.Contains(cs.Image, match) {
-			return true
-		}
-	}
-	return false
 }
 
 // connectorIndex picks the container this report is about: the one this tool
@@ -490,27 +475,26 @@ func SecretDataKeys(doc string) (keys map[string]bool, ok bool) {
 	return keys, true
 }
 
-// ApplyTop fills the used side of the CPU/memory resources from
-// `kubectl top pod --containers --no-headers`, whose columns are
-// "<pod> <container> <cpu> <memory>". Rows for a container this report is not
+// ApplyTop fills the used side of the CPU/memory resources from the rows of
+// kube.Client.Top, one namespace's worth: ns names that namespace, and only the
+// instances in it are touched (a pod name may repeat across namespaces under --all;
+// an empty ns touches every instance). Rows for a container this report is not
 // about are ignored, and a pod with no row keeps its limits and no usage.
-func ApplyTop(insts []Instance, out string) {
+func ApplyTop(insts []Instance, ns string, rows []kube.TopRow) {
 	type usage struct{ cpu, mem string }
 	byPod := map[string]usage{}
-	for _, line := range strings.Split(out, "\n") {
-		f := strings.Fields(line)
-		if len(f) < 4 {
-			continue
-		}
-		pod, container, cpu, mem := f[0], f[1], f[2], f[3]
+	for _, row := range rows {
 		// Keep the connector container's row; for a single-container pod the name
 		// is whatever it is, so the first row for that pod wins.
-		if _, seen := byPod[pod]; seen && container != spec.ConnectorContainerName {
+		if _, seen := byPod[row.Pod]; seen && row.Container != spec.ConnectorContainerName {
 			continue
 		}
-		byPod[pod] = usage{cpu, mem}
+		byPod[row.Pod] = usage{row.CPU, row.Memory}
 	}
 	for i := range insts {
+		if ns != "" && insts[i].Namespace != ns {
+			continue
+		}
 		u, ok := byPod[insts[i].Name]
 		if !ok || insts[i].Container == nil {
 			continue
@@ -540,28 +524,20 @@ func withUsed(r *Resource, used string) *Resource {
 // creates, naming the project the container was brought up as part of.
 const ComposeProjectLabel = "com.docker.compose.project"
 
-// ParseInspect turns a `docker|podman container inspect <names...>` array into
-// instances, in the order the engine returned them. imageMatch, when non-empty,
-// keeps only containers whose configured image contains it (the --all filter).
+// InstancesFromInspect turns the containers containercli.Client.Inspect decoded
+// into instances, in the order the engine returned them.
 //
-// The array is decoded by inspect.Decode, which settles where the two engines
-// differ (docker's leading slash on the name, the healthcheck key), and every
-// string the engine supplied is passed through inspect.Printable on the way into
-// the report, so a terminal escape inside a name, a mount path or an error text
-// never reaches the screen.
-func ParseInspect(doc string, now time.Time, imageMatch string) ([]Instance, error) {
-	cs, err := inspect.Decode(doc)
-	if err != nil {
-		return nil, err
-	}
+// inspect.Decode, which the client ran, settled where the two engines differ
+// (docker's leading slash on the name, the healthcheck key), and every string the
+// engine supplied is passed through inspect.Printable on the way into the report,
+// so a terminal escape inside a name, a mount path or an error text never reaches
+// the screen.
+func InstancesFromInspect(cs []inspect.Container, now time.Time) []Instance {
 	out := make([]Instance, 0, len(cs))
 	for _, ec := range cs {
-		if imageMatch != "" && !strings.Contains(ec.Image, imageMatch) {
-			continue
-		}
 		out = append(out, instanceFromInspect(ec, now))
 	}
-	return out, nil
+	return out
 }
 
 func instanceFromInspect(ec inspect.Container, now time.Time) Instance {
@@ -662,47 +638,31 @@ func sortComponents(cs []Component) {
 	})
 }
 
-// ParseImageDigest reads the registry digest from `docker|podman image inspect
-// <ref>`: the first RepoDigest, which is the digest of the manifest this image
-// was pulled by. An image built locally and never pushed has none, which is
-// not an error -- the digest line is simply left out.
-func ParseImageDigest(doc string) string {
-	var imgs []struct {
-		RepoDigests []string `json:"RepoDigests"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(doc)), &imgs); err != nil {
-		return ""
-	}
-	for _, im := range imgs {
-		for _, rd := range im.RepoDigests {
-			if d := digestFrom(rd); d != "" {
-				return d
-			}
+// ImageDigest reads the registry digest from an image the engine inspected
+// (containercli.Client.InspectImage): the first RepoDigest, which is the digest of
+// the manifest this image was pulled by. An image built locally and never pushed
+// has none, which is not an error -- the digest line is simply left out.
+func ImageDigest(img inspect.Image) string {
+	for _, rd := range img.RepoDigests {
+		if d := digestFrom(rd); d != "" {
+			return d
 		}
 	}
 	return ""
 }
 
-// ApplyStats fills the used side of CPU/memory from
-// `docker|podman stats --no-stream --format <name>\t<cpu%>\t<mem>\t<mem%>`.
+// ApplyStats fills the used side of CPU/memory from the rows of
+// containercli.Client.Stats (name, CPU%, memory usage, memory%, as printed).
 //
 // The percentages are taken as the engine computed them rather than recomputed
 // here: docker's memory percentage is already relative to the container's
 // limit (or the host total when it has none), and its CPU percentage is
 // relative to the whole host, which no ceiling in the inspect output describes.
-func ApplyStats(insts []Instance, out string) {
+func ApplyStats(insts []Instance, rows []containercli.StatRow) {
 	type sample struct{ cpu, mem, memPct string }
 	byName := map[string]sample{}
-	for _, line := range strings.Split(out, "\n") {
-		f := strings.Split(strings.TrimRight(line, "\r"), "\t")
-		if len(f) < 4 {
-			continue
-		}
-		name := strings.TrimSpace(f[0])
-		if name == "" {
-			continue
-		}
-		byName[name] = sample{strings.TrimSpace(f[1]), strings.TrimSpace(f[2]), strings.TrimSpace(f[3])}
+	for _, row := range rows {
+		byName[row.Name] = sample{row.CPUPerc, row.MemUsage, row.MemPerc}
 	}
 	for i := range insts {
 		s, ok := byName[insts[i].Name]
@@ -715,7 +675,7 @@ func ApplyStats(insts []Instance, out string) {
 				c.CPU = &Resource{}
 			}
 			// A percentage is the whole measurement; the quota it runs against
-			// was already recorded as the limit by ParseInspect.
+			// was already recorded as the limit by InstancesFromInspect.
 			c.CPU.Used = s.cpu
 		}
 		if s.mem != "" {

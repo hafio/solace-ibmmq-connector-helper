@@ -3,6 +3,7 @@ package podmangen
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -165,6 +166,11 @@ WantedBy=default.target
 `)
 	if unit.Content != want {
 		t.Errorf("RenderQuadlet full mismatch:\n--- got ---\n%s\n--- want ---\n%s", unit.Content, want)
+	}
+	// Unit.Digest is the value the unit's own digest label carries, which deploy compares
+	// the running container's label with.
+	if m := regexp.MustCompile(`Label="` + regexp.QuoteMeta(spec.LabelDeployDigestKey) + `=([0-9a-f]{64})"`).FindStringSubmatch(unit.Content); m == nil || unit.Digest != m[1] {
+		t.Errorf("Unit.Digest = %q, want the hash in the unit's digest label (%v)", unit.Digest, m)
 	}
 }
 

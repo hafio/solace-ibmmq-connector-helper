@@ -159,10 +159,10 @@ in [configuration.md](configuration.md), the verbs in
   it and a backslash, and command-line tokens refuse only a leading `~`. A
   leading `~` in a path key is expanded to your home directory first. `image`,
   `restart` and `timezone` are held to their own grammar by the shared module.
-- **`sudo` has no place in `env.yaml`, and `--allow-command sudo` is
-  refused.** `cli` takes only the platform's own program; a
-  privilege-escalation wrapper would elevate every command for the life of the
-  env file. Run `sudo solmq-conn-util ...` instead, with `podman.rootful: true`.
+- **`sudo` has no place in `env.yaml`.** A `cli` takes any single program, but a
+  privilege-escalation wrapper (`sudo`, `doas`) is refused: it would elevate every
+  command for the life of the env file. `--allow-command` and `--command` no longer
+  exist. Run `sudo solmq-conn-util ...` instead, with `podman.rootful: true`.
 - **A set but empty `-env` variable fails deploy**, like an unset one; `validate`
   warns about both.
 - **`javaOptions` has its own gate.** Spaces separate options and shell
@@ -223,12 +223,14 @@ in [configuration.md](configuration.md), the verbs in
   keys and run no check past the strict decode. An unknown key, or a value of
   the wrong type, still stops them: fix or delete that line.
 - **Kubernetes: a namespace with anything else in it is never removed.** The
-  occupants are listed and the namespace kept, with or without `--no-prompt`.
+  occupants are listed and the namespace kept, with or without `--delete-namespace`.
 - **Kubernetes: `remove` says the namespace "was left in place".** The gate
   never fails a remove that succeeded. The warning names why: the listing could
-  not be read, you may not `delete namespaces` (asked before the question), the
-  question has no terminal (pass `--no-prompt`), or the delete itself failed. The
-  exit code is 0 either way; delete the namespace by hand if you want it gone.
+  not be read, you may not `delete namespaces` (asked before the question), you
+  passed no `--delete-namespace` (`--no-prompt` alone keeps it), the question has no
+  terminal (pass `--no-prompt --delete-namespace`), a list of one kind was
+  refused, or the delete itself failed. The exit code is 0 either way; delete the
+  namespace by hand if you want it gone.
 - **Kubernetes: `deploy` says the namespace does not exist and you may not create
   it.** The namespace is created only when absent, and only if you may. Have a
   cluster admin run the `create namespace` command in the message, or ask for
@@ -239,9 +241,9 @@ in [configuration.md](configuration.md), the verbs in
   pod's logs.
 - **A piped run hangs? It does not; it fails.** Every prompt refuses a
   non-TTY and names the flag to pass: `--platform`, `--install`, `--no-prompt`,
-  or the one-shot `cli` form. (The namespace question after a `remove` is the
-  exception: with no terminal it keeps the namespace with a warning instead of
-  failing.)
+  or the one-shot `cli` form. (The namespace after a `remove` is the exception:
+  with no terminal and no `--delete-namespace` it keeps the namespace with a
+  warning instead of failing.)
 - **`deploy` asks "continue?" on a service that is running.** Docker or podman
   would recreate or restart it: the compose file or a credential changed
   (docker), or the unit or a secret changed (podman). Answering `n` exits 0 and

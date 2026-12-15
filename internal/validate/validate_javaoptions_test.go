@@ -55,6 +55,7 @@ func TestJavaOptionsRejectsWhatThePlatformsReadDifferently(t *testing.T) {
 		{"a backtick", "-Dx=`id`", []string{"contains '`'", "no quoting is needed"}},
 		{"a control character", "-Dx=a\x07b", []string{"control character", "remove it"}},
 		{"a C1 control character", "-Dx=a\u009bb", []string{"control character", "remove it"}},
+		{"a next-line (NEL) character", "-Dx=a\u0085b", []string{"control character", "remove it"}},
 		{"an invisible formatting character", "-Dx=a\u200bb", []string{"invisible formatting character U+200B", "remove it"}},
 		{"invalid UTF-8", "-Dx=a\xffb", []string{"not valid UTF-8", "Re-save the env file as UTF-8"}},
 		// What a trailing comment inside a >- block leaves in the value.

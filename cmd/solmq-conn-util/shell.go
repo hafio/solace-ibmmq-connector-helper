@@ -6,7 +6,6 @@ import (
 	"os/signal"
 	"strings"
 
-	"github.com/hafio/go-deploy-utility/execguard"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/runner"
@@ -34,9 +33,6 @@ type shellOpts struct {
 	pods     []string
 	conts    []string
 	ns       string
-	command  string
-	allow    []string
-	approved execguard.Approvals
 
 	// remote is what to run inside the instance: everything after the "--"
 	// separator. Empty is the interactive form, an attached shell.
@@ -78,16 +74,10 @@ func runShell(args []string, a app) int {
 	fs.Var(repeatableName{&pods}, "pod", "open the session in this kubernetes pod, by name or by index")
 	fs.Var(repeatableName{&containers}, "container", "open the session in this docker/podman container, by name or by index")
 	namespace := fs.String("namespace", "", "kubernetes namespace to query")
-	command := fs.String("command", "", "override the platform CLI binary used to reach the instance")
-	allow := allowCommandFlag(fs)
 
 	pos, err := collectFlagsAndDirs(fs, flagArgs)
 	if err != nil {
 		return flagExit(verbShell, err)
-	}
-	approvals, aerr := approvalsFrom(*allow)
-	if aerr != nil {
-		return usageExit(aerr)
 	}
 	if len(pos) > 0 {
 		// cli has no target word: an instance is named with --pod/--container,
@@ -108,9 +98,6 @@ func runShell(args []string, a app) int {
 		pods:     pods,
 		conts:    containers,
 		ns:       *namespace,
-		command:  *command,
-		allow:    *allow,
-		approved: approvals,
 		remote:   remote,
 	}
 	if code := checkShellFlags(o); code != 0 {
@@ -147,7 +134,6 @@ func checkShellFlags(o shellOpts) int {
 // that cannot be resolved, a failed preflight -- fails here, before any process
 // starts.
 func actShell(o shellOpts, a app) int {
-	r := a.r
 	// Every token of the in-container command is held to the same charset every
 	// other operator-supplied argv token is. No shell is involved -- the tokens
 	// reach the engine as separate argv entries, never through sh -c -- so a
@@ -174,10 +160,8 @@ func actShell(o shellOpts, a app) int {
 		envPath:  o.envPath,
 		platform: o.platform,
 		ns:       o.ns,
-		command:  o.command,
 		pods:     o.pods,
 		conts:    o.conts,
-		approved: o.approved,
 	}, a)
 	if serr != nil {
 		return usageExit(serr)
@@ -186,11 +170,11 @@ func actShell(o shellOpts, a app) int {
 	// The same read-only preflight probe status and logs run, for the same
 	// reason: fail on an unreachable engine once, up front, rather than at the
 	// point of attach. Kubernetes asks nothing: the exec itself reports a refusal.
-	if code, ok := preflightRead(r, runner.ActionCLI, sess.platform, sess.command, sess.rootless(), o.approved); !ok {
+	if code, ok := preflightRead(runner.ActionCLI, sess.platform, sess.kube, sess.cont, nil); !ok {
 		return code
 	}
 
-	target, found, terr := resolveOneInstance(r, sess, namedInstance(sess.platform, o.pods, o.conts), shellInvocation(sess, o))
+	target, found, terr := resolveOneInstance(sess, namedInstance(sess.platform, o.pods, o.conts), shellInvocation(sess, o))
 	if terr != nil {
 		return errExit(terr)
 	}
@@ -218,12 +202,6 @@ func shellInvocation(sess instanceSession, o shellOpts) pickerLine {
 	if o.ns != "" {
 		parts = append(parts, namespaceFlagName, o.ns)
 	}
-	if o.command != "" {
-		parts = append(parts, commandFlagName, o.command)
-	}
-	for _, a := range o.allow {
-		parts = append(parts, allowCommandFlagName, a)
-	}
 	line := pickerLine{prefix: strings.Join(parts, " ")}
 	if !o.interactive() {
 		line.suffix = argSeparator + " " + strings.Join(o.remote, " ")
@@ -241,7 +219,7 @@ func shellInvocation(sess instanceSession, o shellOpts) pickerLine {
 // command exited 1" with the same status, so a non-zero cli exit means one of
 // the two and the engine's own message on stderr is what distinguishes them.
 func attachShell(a app, sess instanceSession, o shellOpts, t instanceRef) int {
-	opts := runner.ExecOpts{Stdin: true, TTY: true}
+	opts := gdurunner.AttachOptions{Stdin: true, TTY: true}
 	payload := []string{runner.ContainerShell}
 	if !o.interactive() {
 		// No terminal for a one-shot: there is no prompt to draw and nothing to
@@ -249,14 +227,12 @@ func attachShell(a app, sess instanceSession, o shellOpts, t instanceRef) int {
 		// piped in, which is what a stdin that is not a terminal means here.
 		// Asking for it unconditionally would leave a command that reads stdin
 		// waiting on a terminal that never sends EOF.
-		opts = runner.ExecOpts{Stdin: !a.prompter.Terminal()}
+		opts = gdurunner.AttachOptions{Stdin: !a.prompter.Terminal()}
 		payload = o.remote
 	}
 
-	argv, err := runner.ExecArgv(sess.cmdArgv, sess.platform, t.name, t.namespace, opts, payload...)
-	if err != nil {
-		return errExit(err)
-	}
+	opts.In, opts.Out, opts.Err = os.Stdin, os.Stdout, os.Stderr
+	target := sess.target(os.Stdout, os.Stderr, t)
 
 	if o.interactive() {
 		// A busybox prompt's escape sequences print as literal bytes in a plain
@@ -268,11 +244,11 @@ func attachShell(a app, sess instanceSession, o shellOpts, t instanceRef) int {
 	restore := ignoreInterruptWhileAttached()
 	defer restore()
 
-	code, aerr := a.r.Attach(gdurunner.Cmd{Argv: argv}, os.Stdin, os.Stdout, os.Stderr)
+	res, aerr := target.Attach(opts, payload...)
 	if aerr != nil {
 		return errExit(fmt.Errorf("opening a session on %s: %w", t.name, aerr))
 	}
-	return code
+	return res.ExitCode
 }
 
 // ignoreInterruptWhileAttached stops this process reacting to Ctrl-C for the

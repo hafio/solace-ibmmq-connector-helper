@@ -781,10 +781,10 @@ func TestFlagAliasesAndOffered(t *testing.T) {
 		},
 		{
 			name:          "long only, no short alias",
-			flag:          cliFlag{Short: "--allow-command", Long: "--allow-command"},
-			offer:         []string{"--allow-command"},
-			alias:         []string{"-allow-command", "--allow-command"},
-			fishFlagsSpec: "-l allow-command",
+			flag:          cliFlag{Short: deleteNamespaceFlagName, Long: deleteNamespaceFlagName},
+			offer:         []string{deleteNamespaceFlagName},
+			alias:         []string{"-delete-namespace", "--delete-namespace"},
+			fishFlagsSpec: "-l delete-namespace",
 		},
 	}
 	for _, c := range cases {
@@ -803,5 +803,35 @@ func assertStrings(t *testing.T, label string, got, want []string) {
 	t.Helper()
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("%s = %v, want %v", label, got, want)
+	}
+}
+
+// --allow-command and --command left every verb when the module's clients took over the
+// command line: the model, the help pages and every shell's script no longer offer
+// either, and --delete-namespace is offered by remove alone.
+func TestCommandFlagsAreGoneAndDeleteNamespaceIsRemoveOnly(t *testing.T) {
+	for _, f := range cliFlags {
+		if f.Long == "--allow-command" || f.Long == "--command" {
+			t.Errorf("flag %s is still in the model", f.Long)
+		}
+	}
+	for shell, script := range renderedCompletions(t) {
+		for _, gone := range []string{"allow-command", "--command"} {
+			if strings.Contains(script, gone) {
+				t.Errorf("the %s completion script still mentions %q", shell, gone)
+			}
+		}
+	}
+	for _, v := range cliVerbs {
+		has := false
+		for _, sh := range v.Flags {
+			has = has || sh == deleteNamespaceFlagName
+		}
+		if has != (v.Name == "remove") {
+			t.Errorf("verb %s lists %s = %v, want it on remove alone", v.Name, deleteNamespaceFlagName, has)
+		}
+		if page := verbUsage(v.Name); strings.Contains(page, "--allow-command") || strings.Contains(page, "--command") {
+			t.Errorf("the %s page still names a command flag:\n%s", v.Name, page)
+		}
 	}
 }

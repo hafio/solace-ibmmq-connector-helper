@@ -11,15 +11,14 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/hafio/go-deploy-utility/charset"
 	"github.com/hafio/go-deploy-utility/envref"
-	"github.com/hafio/go-deploy-utility/execguard"
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
@@ -54,75 +53,12 @@ func WorkflowCap(img *spec.Image) (n int, ok bool) {
 }
 
 // Platform keys shared by validate, the runner, and the CLI: the section name
-// in env.yaml, the argv[0] allowlist key, and the --allow-command threading
-// all use these same three strings.
+// in env.yaml, used as the same three strings everywhere.
 const (
 	PlatformKubernetes = "kubernetes"
 	PlatformDocker     = "docker"
 	PlatformPodman     = "podman"
 )
-
-// AllowedCommands is the argv[0] allowlist for each deploy platform's command
-// line (the section's CommandLine: the cli key, or podman), the source of
-// CommandRules' Allowed. The module's check holds docker.cli and kubernetes.cli
-// to the same words first, so an env.yaml cannot name another binary. The
-// shared guard also honors the operator's --allow-command approvals
-// (execguard.Approvals), which is how an operator approves a chained binary
-// (e.g. `lima podman`) in a --command override. A privilege-escalation wrapper such as sudo is never approvable: run
-// `sudo solmq-conn-util` instead.
-var AllowedCommands = map[string][]string{
-	PlatformKubernetes: {"kubectl", "oc"},
-	PlatformDocker:     {"docker"},
-	PlatformPodman:     {"podman"},
-}
-
-// CommandRules builds the shared guard's rules for one platform's command line,
-// named after its cli key: the validator, runner.ParseCommand and the --command
-// override all check against this one value (GuardCommand). There is no Subword,
-// because the runner appends `compose` itself. An unknown platform has no
-// allowlist, which the guard reports as a wiring error rather than accepting
-// anything.
-func CommandRules(platform string) execguard.Rules {
-	return execguard.Rules{
-		Field:   platform + ".cli",
-		Scope:   platform,
-		Allowed: slices.Clone(AllowedCommands[platform]),
-	}
-}
-
-// GuardCommand holds a command line to the shared guard, with the platform's
-// rules and the operator's --allow-command approvals. A refusal names the key
-// the refused entry was written in (spec.Command.Keys: docker.context,
-// kubernetes.contextFile, --command, ...) where the guard names an argv index of
-// the rules' field, so the operator is pointed at what they wrote. An empty line
-// that names where it was given (a blank --command) is refused under that name,
-// not the platform's cli key, which podman does not have.
-func GuardCommand(platform string, c spec.Command, approvals execguard.Approvals) error {
-	r := CommandRules(platform)
-	if len(c.Argv) == 0 && len(c.Keys) > 0 {
-		r.Field = c.Keys[0]
-	}
-	err := execguard.Check(r, c.Argv, approvals)
-	if err == nil {
-		return nil
-	}
-	return keyedGuardError(r.Field, c.Keys, err)
-}
-
-// keyedGuardError rewrites the guard's leading "<field>[i]" into the key entry i
-// came from. A message with no index (an empty command, a wiring error), or an
-// index no key covers, is returned as the guard wrote it.
-func keyedGuardError(field string, keys []string, err error) error {
-	msg := err.Error()
-	m := regexp.MustCompile(`^` + regexp.QuoteMeta(field) + `\[(\d+)\]`).FindStringSubmatch(msg)
-	if m == nil {
-		return err
-	}
-	if i, _ := strconv.Atoi(m[1]); i < len(keys) {
-		return errors.New(keys[i] + msg[len(m[0]):])
-	}
-	return err
-}
 
 // fileEnv is the single config file label on every issue (everything now lives
 // in env.yaml; the message body carries the section path).
@@ -166,7 +102,7 @@ type Context struct {
 	ExtraHosts []spec.ExtraHost
 
 	// Target gates: enable the deploy-grade checks for the selected target
-	// (secret/store wiring, image required, command safe). `validate` sets all
+	// (secret/store wiring, image required). `validate` sets all
 	// three so it lints every section present in env.yaml.
 	CheckKubernetes bool // kubernetes checks
 	CheckDocker     bool // docker checks
@@ -185,13 +121,6 @@ type Context struct {
 	// deploy host that deploy replaces with a look at the host itself (podman's
 	// subordinate id ranges).
 	Lint bool
-
-	// AllowCommands extends the platform binary allowlist for the shared command
-	// guard, threaded from the repeatable --allow-command flag. Plain `validate`
-	// leaves this the zero value: an exotic command (a chained binary like `lima
-	// nerdctl`) validates clean only at deploy/remove time with the flag, and the
-	// error text says so.
-	AllowCommands execguard.Approvals
 }
 
 var (
@@ -909,7 +838,7 @@ func safeLibsURL(raw string) bool {
 // metacharacters (';', '&', '?', '#', ...): those are harmless inside single
 // quotes and legitimately appear in download URLs (query strings, fragments), so
 // widening this set would reject valid URLs. Argv tokens use the stricter
-// SafeToken, which is built from the shared execguard charset.
+// SafeToken, which is built from the module's charset.
 func safeShellChars(s string) bool {
 	for _, r := range s {
 		if r <= 0x20 || r == 0x7f || r == '\'' || r == '"' || r == '\\' || r == '`' || r == '$' {
@@ -922,12 +851,12 @@ func safeShellChars(s string) bool {
 // unsafeRune reports the runes no token or host path may carry whatever the
 // punctuation set: whitespace over the whole Unicode White_Space property,
 // control characters (C0, DEL, C1) and invisible format characters. It is the
-// rune half of the one charset definition; execguard.UnsafeChars is the other.
+// rune half of the one charset definition; charset.UnsafeChars is the other.
 func unsafeRune(r rune) bool {
-	return unicode.IsSpace(r) || execguard.IsControl(r) || execguard.IsInvisible(r)
+	return unicode.IsSpace(r) || charset.IsControl(r) || charset.IsInvisible(r)
 }
 
-// pathShellMeta is execguard.UnsafeChars minus '\', for host paths only. A
+// pathShellMeta is charset.UnsafeChars minus '\', for host paths only. A
 // Windows-authored path (C:\certs\truststore.jks) is legitimate and carries
 // backslashes, so a host path admits them. A tilde was never in UnsafeChars, so a
 // Windows 8.3 short name -- C:\Users\RUNNER~1\..., the form %TEMP% takes on a
@@ -937,9 +866,9 @@ func unsafeRune(r rune) bool {
 // It is safe to allow both in these sinks specifically: no shell is ever invoked
 // (the runner runs an argv slice), systemd does not expand a tilde in a unit
 // directive, and inside a compose plain scalar neither is special. It is derived
-// from execguard.UnsafeChars rather than spelled out so the two cannot drift apart
+// from charset.UnsafeChars rather than spelled out so the two cannot drift apart
 // if the shared charset gains a character.
-var pathShellMeta = strings.ReplaceAll(execguard.UnsafeChars, "\\", "")
+var pathShellMeta = strings.ReplaceAll(charset.UnsafeChars, "\\", "")
 
 // safeHostPath gates a config-declared host path that a docker/podman renderer
 // concatenates unquoted into a mount argument (`Volume=` in a quadlet unit, a
@@ -1214,7 +1143,13 @@ func checkJavaOptions(add func(string, string, ...any), ctx Context) {
 		{"javaOptions.tool", "JAVA_TOOL_OPTIONS", j.Tool},
 		{"javaOptions.jdk", "JDK_JAVA_OPTIONS", j.JDK},
 	} {
-		if p := javaOptionsProblem(spec.NormalizeJavaOptions(o.value)); p != "" {
+		// NEL is white space to strings.Fields, so the normalising below would turn it into
+		// a separator; it is a control character and is refused as written.
+		p := javaOptionsProblem(spec.NormalizeJavaOptions(o.value))
+		if i := strings.IndexRune(o.value, '\u0085'); i >= 0 {
+			p = fmt.Sprintf("contains the control character %q; remove it", '\u0085')
+		}
+		if p != "" {
 			add(fileEnv, "%s (%s) %s", o.key, o.envVar, p)
 		}
 	}
@@ -1250,9 +1185,9 @@ func javaOptionsProblem(s string) string {
 		case r == '"' || r == '\\' || r == '\'' || r == '`':
 			return fmt.Sprintf("contains %q: quoting and escaping mean different things in a compose file, a kubernetes manifest and a systemd unit. "+
 				"Remove it -- options are split on spaces, so no quoting is needed, and an option value cannot contain a space", r)
-		case execguard.IsControl(r):
+		case charset.IsControl(r):
 			return fmt.Sprintf("contains the control character %q; remove it", r)
-		case execguard.IsInvisible(r):
+		case charset.IsInvisible(r):
 			return fmt.Sprintf("contains the invisible formatting character U+%04X, which cannot be seen in a review or a log line; remove it", r)
 		}
 	}
@@ -1301,14 +1236,14 @@ func checkContainerStores(add func(string, string, ...any), section, platform st
 
 // SafeToken reports whether s is safe to pass as a single argv token: valid UTF-8
 // with no whitespace, control or invisible characters, and none of
-// execguard.UnsafeChars (quotes, backslash, backtick, '$' and the shell
+// charset.UnsafeChars (quotes, backslash, backtick, '$' and the shell
 // metacharacters) or '~'. No shell is ever invoked -- the runner runs an argv slice
 // via os/exec, never sh -c -- so this is defense-in-depth against a token being
 // reinterpreted by a shell downstream. Legitimate CLI tokens (paths, flags,
 // contexts) use only letters, digits, and - . / : _ = @ , +, none of which are
-// refused. The charset has one definition, shared with the command guard.
+// refused. The charset has one definition, the module's.
 func SafeToken(s string) bool {
-	return utf8.ValidString(s) && !strings.ContainsFunc(s, unsafeRune) && !strings.ContainsAny(s, execguard.UnsafeChars+"~")
+	return utf8.ValidString(s) && !strings.ContainsFunc(s, unsafeRune) && !strings.ContainsAny(s, charset.UnsafeChars+"~")
 }
 
 // SafeActuatorUser reports whether s is safe to use as the management account

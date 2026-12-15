@@ -13,7 +13,7 @@ package main
 //     the application half is missing.
 //
 // The engine queries are deliberately one call for many instances (`get pods`
-// for a whole selector, `inspect a b c`), so the cost of a status run barely
+// for a whole deployment, `inspect a b c`), so the cost of a status run barely
 // grows with the number of instances. Only the sampling calls under --details
 // (kubectl top, docker stats) and the in-container script exec are per-run or
 // per-instance costs beyond that. The exec is one per instance, checking for
@@ -26,6 +26,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -35,8 +36,9 @@ import (
 	"time"
 
 	"github.com/hafio/go-deploy-utility/confirm"
-	"github.com/hafio/go-deploy-utility/execguard"
+	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/exitcode"
+	"github.com/hafio/go-deploy-utility/kube"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 	gduwatch "github.com/hafio/go-deploy-utility/watch"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
@@ -145,8 +147,6 @@ type statusOpts struct {
 	ns       string
 	port     int
 	user     string
-	command  string
-	approved execguard.Approvals
 	all      bool
 	raw      bool
 
@@ -168,12 +168,10 @@ func runStatus(args []string, a app) int {
 	namespace := fs.String("namespace", "", "kubernetes namespace to query")
 	port := fs.Int("management-port", 0, "actuator management port to reach inside each target")
 	user := fs.String("user", "", "actuator account the status script authenticates as (default "+spec.StatusUserName+")")
-	command := fs.String("command", "", "override the platform CLI binary used to reach each target")
-	allow := allowCommandFlag(fs)
 	const detailsUsage = "add the enrichment lines: node, resource use, digest and components; app version, java, config and heap"
 	details := fs.Bool("details", false, detailsUsage)
 	fs.BoolVar(details, "d", false, detailsUsage)
-	all := fs.Bool("all", false, "report every connector instance on the platform, found by image name, instead of the ones env.yaml describes")
+	all := fs.Bool("all", false, "report every connector instance on the platform, found by the label this tool stamps, a name part or the image name, instead of the ones env.yaml describes")
 	output := fs.String("output", outputTable, "output format: table or json")
 	var watch watchFlag
 	// Not a const: the default interval is a number, and the usage text names it
@@ -189,10 +187,6 @@ func runStatus(args []string, a app) int {
 	if err != nil {
 		return flagExit("status", err)
 	}
-	approvals, aerr := approvalsFrom(*allow)
-	if aerr != nil {
-		return usageExit(aerr)
-	}
 
 	view, code := statusView(pos)
 	if code != 0 {
@@ -203,7 +197,7 @@ func runStatus(args []string, a app) int {
 		view: view, json: *output == outputJSON, watch: watch, verbose: *verbose,
 		envPath: *env, install: *install, platform: *platform,
 		pods: pods, conts: containers, ns: *namespace, port: *port,
-		user: *user, command: *command, approved: approvals, all: *all, raw: *raw,
+		user: *user, all: *all, raw: *raw,
 		now: time.Now(),
 	}
 	if *details {
@@ -260,7 +254,7 @@ func checkStatusFlags(o statusOpts, output string) int {
 		return exitcode.Usage
 	}
 	if o.all && (len(o.pods) > 0 || len(o.conts) > 0) {
-		fmt.Fprintln(os.Stderr, "status: --all searches for every instance by image name, so it cannot be combined with --pod/--container")
+		fmt.Fprintln(os.Stderr, "status: --all searches for every instance by label, name and image, so it cannot be combined with --pod/--container")
 		return exitcode.Usage
 	}
 	if o.view == statusreport.ViewContainer {
@@ -301,16 +295,13 @@ func checkStatusFlags(o statusOpts, output string) int {
 // env.yaml, an unsafe name, a platform that cannot be resolved, a failed
 // preflight -- fails here, before any instance is queried.
 func actStatus(o statusOpts, a app) int {
-	r := a.r
 	sess, serr := resolveInstanceSession(instanceRequest{
 		verb:     verbStatus,
 		envPath:  o.envPath,
 		platform: o.platform,
 		ns:       o.ns,
-		command:  o.command,
 		pods:     o.pods,
 		conts:    o.conts,
-		approved: o.approved,
 		all:      o.all,
 	}, a)
 	if serr != nil {
@@ -350,7 +341,7 @@ func actStatus(o statusOpts, a app) int {
 	if sess.platform != validate.PlatformKubernetes {
 		prog.step("preflight")
 	}
-	if code, ok := preflightRead(r, runner.ActionStatus, sess.platform, sess.command, sess.rootless(), o.approved); !ok {
+	if code, ok := preflightRead(runner.ActionStatus, sess.platform, sess.kube, sess.cont, nil); !ok {
 		return code
 	}
 
@@ -363,17 +354,17 @@ func actStatus(o statusOpts, a app) int {
 	if anyIndex(o.pods) || anyIndex(o.conts) {
 		prog.step("resolve instance names")
 	}
-	pods, perr := resolveIndexes(r, sess, o.pods, o.all)
+	pods, perr := resolveIndexes(sess, o.pods, o.all)
 	if perr != nil {
 		return errExit(perr)
 	}
-	conts, cerr := resolveIndexes(r, sess, o.conts, o.all)
+	conts, cerr := resolveIndexes(sess, o.conts, o.all)
 	if cerr != nil {
 		return errExit(cerr)
 	}
 	o.pods, o.conts = pods, conts
 
-	c := &statusCollector{opts: o, platform: sess.platform, cmdArgv: sess.cmdArgv, env: sess.env, r: r, prog: prog, host: a.host, prompter: a.prompter, workers: a.statusWorkers, now: a.now}
+	c := &statusCollector{opts: o, platform: sess.platform, env: sess.env, kube: sess.kube, cont: sess.cont, r: a.r, prog: prog, host: a.host, prompter: a.prompter, workers: a.statusWorkers, now: a.now}
 	if o.watch.on {
 		// Ctrl-C ends the watch with success; the context is how the loop hears it.
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -391,9 +382,12 @@ func actStatus(o statusOpts, a app) int {
 type statusCollector struct {
 	opts     statusOpts
 	platform string
-	cmdArgv  []string
 	env      *spec.Env
-	r        gdurunner.Runner
+	// kube and cont are the session's clients (writers discarded); r is the run's
+	// Runner, which the podman restart count builds its systemd client on.
+	kube *kube.Client
+	cont *containercli.Client
+	r    gdurunner.Runner
 	// host, prompter and workers are the run's: the host facts the podman restart
 	// count reads, the one prompter the install question goes through and how
 	// many instances the status script runs on at once.
@@ -426,7 +420,7 @@ func (c *statusCollector) wantsContainerFacts() bool {
 // session re-presents what actStatus already resolved in the shape the shared
 // discovery helpers take, so status and logs ask them the same question.
 func (c *statusCollector) session() instanceSession {
-	return instanceSession{env: c.env, platform: c.platform, cmdArgv: c.cmdArgv, ns: c.opts.ns, host: c.host}
+	return instanceSession{env: c.env, platform: c.platform, ns: c.opts.ns, host: c.host, kube: c.kube, cont: c.cont}
 }
 
 // collect gathers the whole report. It returns the report plus whether any
@@ -489,26 +483,23 @@ func (c *statusCollector) keepHealthDocuments(rep *statusreport.Report) {
 
 // collectKubernetes reads every pod's facts, and the workload above them, in
 // as few calls as the CLI allows: one `get pods` answers discovery and the
-// whole container view together.
+// whole container view together (after the one call that names the deployment's
+// pods, which is by name and never by selector).
 func (c *statusCollector) collectKubernetes(rep *statusreport.Report) error {
 	o := c.opts
-	selector, match, group, derr := kubeDiscovery(c.session(), o.pods, o.all)
+	c.prog.step("list pods")
+	doc, group, notes, derr := kubePods(c.session(), o.pods, o.all)
+	rep.Notes = append(rep.Notes, notes...)
 	if derr != nil {
 		return derr
 	}
 	rep.Group = group
-
-	c.prog.step("list pods")
-	doc, err := runner.KubernetesPodsJSON(bg(), c.r, c.cmdArgv, o.ns, selector, o.pods, o.all)
-	if err != nil {
-		return err
-	}
-	insts, perr := statusreport.ParsePods(doc, o.now, match)
+	insts, perr := statusreport.ParsePods(doc, o.now)
 	if perr != nil {
 		return fmt.Errorf("reading the pod list: %w", perr)
 	}
 	if len(insts) == 0 {
-		return noPodsFound(selector, o.ns, o.all)
+		return noPodsFound(group, o.ns, o.all)
 	}
 	// Alphabetical, so the row an operator counts to is the one --pod <index>
 	// selects. kubectl usually returns this order already; docker and podman do
@@ -522,16 +513,17 @@ func (c *statusCollector) collectKubernetes(rep *statusreport.Report) error {
 	// failure, since the per-pod facts above are the report.
 	if c.wantsContainerFacts() && !o.all && c.env != nil && c.env.Kubernetes != nil {
 		name := c.env.Kubernetes.Name
+		get := kube.GetOptions{Namespace: o.ns, Output: "json"}
 		c.prog.step("read deployment %s", name)
-		if doc, derr := runner.KubernetesGetJSON(bg(), c.r, c.cmdArgv, o.ns, "deployment", name); derr != nil {
+		if doc, _, derr := c.kube.Get(bg(), get, "deployment", name); derr != nil {
 			rep.Notes = append(rep.Notes, fmt.Sprintf("could not read deployment %s: %v", name, derr))
-		} else if w, werr := statusreport.ParseDeployment(doc); werr == nil {
+		} else if w, werr := statusreport.ParseDeployment(string(doc)); werr == nil {
 			rep.Workload = w
 		}
 		if c.env.Kubernetes.HasService() {
 			c.prog.step("read service %s", name)
-			if doc, serr := runner.KubernetesGetJSON(bg(), c.r, c.cmdArgv, o.ns, "service", name); serr == nil {
-				rep.Workload, _ = statusreport.MergeService(rep.Workload, doc)
+			if doc, _, serr := c.kube.Get(bg(), get, "service", name); serr == nil {
+				rep.Workload, _ = statusreport.MergeService(rep.Workload, string(doc))
 			}
 		}
 	}
@@ -540,15 +532,41 @@ func (c *statusCollector) collectKubernetes(rep *statusreport.Report) error {
 		return nil
 	}
 	c.prog.step("sample resource use")
-	if out, terr := runner.KubernetesTop(bg(), c.r, c.cmdArgv, o.ns, selector, o.pods, o.all); terr != nil {
-		// The metrics API is an optional cluster add-on, so its absence is a
-		// note against the resource lines rather than a failed run.
-		rep.Notes = append(rep.Notes, fmt.Sprintf("no resource usage: %v; install metrics-server, or drop --details", terr))
-	} else {
-		statusreport.ApplyTop(rep.Instances, out)
-	}
+	c.sampleTop(rep)
 	c.checkComponents(rep)
 	return nil
+}
+
+// sampleTop reads the CPU and memory of the found pods, one kube.Client.Top call per
+// namespace they are in (one for a single namespace, one per namespace under --all).
+// The metrics API is an optional cluster add-on, so its absence is a note against the
+// resource lines rather than a failed run, and a namespace whose read fails is a note
+// of its own.
+func (c *statusCollector) sampleTop(rep *statusreport.Report) {
+	var order []string
+	byNS := map[string][]string{}
+	for _, inst := range rep.Instances {
+		ns := inst.Namespace
+		if ns == "" {
+			ns = c.opts.ns
+		}
+		if _, ok := byNS[ns]; !ok {
+			order = append(order, ns)
+		}
+		byNS[ns] = append(byNS[ns], inst.Name)
+	}
+	for _, ns := range order {
+		rows, _, err := c.kube.Top(bg(), ns, byNS[ns]...)
+		if err == nil {
+			statusreport.ApplyTop(rep.Instances, ns, rows)
+			continue
+		}
+		if errors.Is(err, gdurunner.ErrUnsupported) {
+			rep.Notes = append(rep.Notes, "no resource usage: the cluster has no metrics API; install metrics-server, or drop --details")
+			return
+		}
+		rep.Notes = append(rep.Notes, fmt.Sprintf("no resource usage in namespace %q: %v; install metrics-server, or drop --details", ns, err))
+	}
 }
 
 // checkComponents fills in whether each object a pod references actually
@@ -579,17 +597,33 @@ func (c *statusCollector) checkComponents(rep *statusreport.Report) {
 				continue
 			}
 			c.prog.step("check %s %s", comp.Kind, comp.Name)
-			doc, err := runner.KubernetesGetJSON(bg(), c.r, c.cmdArgv, inst.Namespace, comp.Kind, comp.Name)
-			if err != nil {
-				comp.Status = "MISSING"
-			} else if ok, status := statusreport.ObjectExists(doc); ok {
-				comp.Status = status
-			} else {
-				comp.Status = "MISSING"
-			}
+			comp.Status = c.componentStatus(inst.Namespace, comp.Kind, comp.Name)
 			seen[k] = *comp
 		}
 	}
+}
+
+// componentStatus is whether one object a pod references exists, and the one word
+// worth showing about it. A Secret is read only as a name (Get with Output name and
+// IgnoreNotFound: an empty answer is absent), never as JSON, so no value is ever
+// asked for; every other kind is read as JSON for its phase. Anything that cannot be
+// read counts as MISSING, as it always has.
+func (c *statusCollector) componentStatus(ns, kind, name string) string {
+	if kind == "secret" {
+		out, _, err := c.kube.Get(bg(), kube.GetOptions{Namespace: ns, Output: "name", IgnoreNotFound: true}, kind, name)
+		if err != nil || strings.TrimSpace(string(out)) == "" {
+			return "MISSING"
+		}
+		return "present"
+	}
+	doc, _, err := c.kube.Get(bg(), kube.GetOptions{Namespace: ns, Output: "json"}, kind, name)
+	if err != nil {
+		return "MISSING"
+	}
+	if ok, status := statusreport.ObjectExists(string(doc)); ok {
+		return status
+	}
+	return "MISSING"
 }
 
 // collectEngine reads every container's facts on docker or podman: one inspect
@@ -597,34 +631,29 @@ func (c *statusCollector) checkComponents(rep *statusreport.Report) {
 // digest and (on podman) the systemd restart count.
 func (c *statusCollector) collectEngine(rep *statusreport.Report) error {
 	o := c.opts
-	match := ""
-	if o.all {
-		match = statusreport.ImageMatch
-	}
 	if o.all {
 		// Only --all enumerates: without it the names come from env.yaml and no
 		// call is made, so announcing a step would name a wait that never happens.
 		c.prog.step("list containers")
 	}
-	names, notes, nerr := engineNames(c.r, c.session(), o.conts, o.all)
+	names, notes, nerr := engineNames(c.session(), o.conts, o.all)
 	rep.Notes = append(rep.Notes, notes...)
 	if nerr != nil {
 		return nerr
 	}
 
 	c.prog.step("inspect containers")
-	doc, err := runner.EngineInspectJSON(bg(), c.r, c.cmdArgv, names)
+	cs, _, err := c.cont.Inspect(bg(), names...)
 	if err != nil {
-		return err
-	}
-	insts, perr := statusreport.ParseInspect(doc, o.now, match)
-	if perr != nil {
-		return fmt.Errorf("reading the container details: %w", perr)
-	}
-	if len(insts) == 0 {
-		if match != "" {
-			return fmt.Errorf("no container on this host is running an image matching %q", match)
+		if !errors.Is(err, gdurunner.ErrPartial) {
+			return fmt.Errorf("inspecting %s: %w", strings.Join(names, ", "), err)
 		}
+		// Some of several named containers are not there: the ones that are still
+		// make a report, and the client's own words name the rest.
+		rep.Notes = append(rep.Notes, err.Error())
+	}
+	insts := statusreport.InstancesFromInspect(cs, o.now)
+	if len(insts) == 0 {
 		return fmt.Errorf("the engine reported nothing for %s", strings.Join(names, ", "))
 	}
 	sortInstances(insts)
@@ -643,10 +672,14 @@ func (c *statusCollector) collectEngine(rep *statusreport.Report) error {
 	// enrichment. On kubernetes it arrives free in the pod document either way.
 	c.applyDigests(rep)
 	c.prog.step("sample resource use")
-	if out, serr := runner.EngineStats(bg(), c.r, c.cmdArgv, names); serr != nil {
+	found := make([]string, 0, len(insts))
+	for _, inst := range insts {
+		found = append(found, inst.Name)
+	}
+	if rows, _, serr := c.cont.Stats(bg(), found...); serr != nil {
 		rep.Notes = append(rep.Notes, fmt.Sprintf("no resource usage: %v", serr))
 	} else {
-		statusreport.ApplyStats(rep.Instances, out)
+		statusreport.ApplyStats(rep.Instances, rows)
 	}
 	return nil
 }
@@ -669,13 +702,17 @@ func (c *statusCollector) applyPodmanRestarts(rep *statusreport.Report) {
 	if err != nil {
 		return
 	}
+	sd, serr := newSystemd(c.r, sc, nil)
+	if serr != nil {
+		return
+	}
 	for i := range rep.Instances {
 		inst := &rep.Instances[i]
 		if inst.Container == nil {
 			continue
 		}
 		c.prog.step("read restart count %s %d/%d", inst.Name, i+1, len(rep.Instances))
-		n, nerr := runner.SystemctlNRestarts(bg(), c.r, sc, gen.PodmanServiceName(inst.Name))
+		n, _, nerr := sd.NRestarts(bg(), gen.PodmanServiceName(inst.Name))
 		if nerr != nil {
 			continue
 		}
@@ -705,13 +742,13 @@ func (c *statusCollector) applyDigests(rep *statusreport.Report) {
 		if !ok {
 			if !validate.SafeToken(ref) {
 				// Read back off the container, so it is re-checked here before it
-				// could reach an argv.
+				// could reach a command.
 				digests[ref] = ""
 				continue
 			}
 			c.prog.step("read image digest %s", ref)
-			if doc, err := runner.EngineImageInspectJSON(bg(), c.r, c.cmdArgv, ref); err == nil {
-				d = statusreport.ParseImageDigest(doc)
+			if img, _, err := c.cont.InspectImage(bg(), ref); err == nil {
+				d = statusreport.ImageDigest(img)
 			}
 			digests[ref] = d
 		}
@@ -900,8 +937,8 @@ func (c *statusCollector) runScripts(rep *statusreport.Report, idx []int, args [
 		return results
 	}
 	type job struct {
-		n        int
-		name, ns string
+		n   int
+		ref instanceRef
 	}
 	type answer struct {
 		n    int
@@ -910,7 +947,7 @@ func (c *statusCollector) runScripts(rep *statusreport.Report, idx []int, args [
 	}
 	jobs := make(chan job, len(idx))
 	for n, i := range idx {
-		jobs <- job{n: n, name: rep.Instances[i].Name, ns: rep.Instances[i].Namespace}
+		jobs <- job{n: n, ref: instanceRef{name: rep.Instances[i].Name, namespace: rep.Instances[i].Namespace}}
 	}
 	close(jobs)
 	answers := make(chan answer, len(idx))
@@ -920,8 +957,11 @@ func (c *statusCollector) runScripts(rep *statusreport.Report, idx []int, args [
 		go func() {
 			for j := range jobs {
 				start := c.now()
-				out, present, err := runner.RunStatusScript(bg(), c.r, c.cmdArgv, c.platform, j.name, j.ns, statusscript.ContainerPath, args...)
-				answers <- answer{n: j.n, res: scriptResult{out: out, present: present, err: err}, took: c.now().Sub(start)}
+				// One capture per call: the workers run at once, and each needs the
+				// text of its own exec.
+				out := &capture{}
+				text, present, err := runner.RunStatusScript(bg(), c.session().target(out, out, j.ref), out, statusscript.ContainerPath, args...)
+				answers <- answer{n: j.n, res: scriptResult{out: text, present: present, err: err}, took: c.now().Sub(start)}
 			}
 		}()
 	}
@@ -949,7 +989,7 @@ func (c *statusCollector) installScripts(rep *statusreport.Report, missing []int
 		var answer bool
 		var cerr error
 		c.prog.pause(func() {
-			answer, cerr = confirmInstall(c.prompter, instanceNames(rep, missing))
+			answer, cerr = confirmInstall(c.prompter, instanceNames(rep, missing), c.opts.install)
 		})
 		if cerr != nil {
 			// The prompt could not be asked at all (stdin is not a TTY). That
@@ -972,7 +1012,9 @@ func (c *statusCollector) installScripts(rep *statusreport.Report, missing []int
 			continue
 		}
 		c.prog.step("install script %s %d/%d", inst.Name, n+1, len(missing))
-		if _, err := runner.InstallScript(bg(), c.r, c.cmdArgv, c.platform, inst.Name, inst.Namespace, statusscript.ContainerPath, script); err != nil {
+		out := &capture{}
+		ref := instanceRef{name: inst.Name, namespace: inst.Namespace}
+		if err := runner.InstallScript(bg(), c.session().target(out, out, ref), statusscript.ContainerPath, script); err != nil {
 			inst.Error = fmt.Sprintf("could not install the status script: %v", err)
 			failed = true
 			continue
@@ -1001,19 +1043,13 @@ func instanceNames(rep *statusreport.Report, idx []int) []string {
 }
 
 // confirmInstall asks once whether to install the status script on the listed
-// missing instances, via the same prompter and non-TTY refusal
-// promptPlatformMenu uses. "y"/"yes" (case-insensitive) installs; anything
-// else, including a blank line, declines.
-func confirmInstall(p *confirm.Prompter, missing []string) (bool, error) {
-	yes, answered, err := p.Ask(
-		fmt.Sprintf("status script missing on %s -- install it now? [y/N] ", strings.Join(missing, ", ")), confirm.Lenient)
-	if err == nil && !answered {
-		err = confirm.Unanswered()
-	}
-	if err != nil {
-		return false, fmt.Errorf("confirming the status script install interactively: %w; pass --install instead", err)
-	}
-	return yes, nil
+// missing instances (Prompter.Confirm: --install is what approves it without a
+// question, and the way out when there is no terminal). "y"/"yes" (case-insensitive)
+// installs; anything else, including a blank line, declines.
+func confirmInstall(p *confirm.Prompter, missing []string, approved bool) (bool, error) {
+	return p.Confirm(
+		fmt.Sprintf("status script missing on %s -- install it now? [y/N] ", strings.Join(missing, ", ")),
+		confirm.Lenient, approved, "the status script install", "pass --install")
 }
 
 // ---- rendering ---------------------------------------------------------------

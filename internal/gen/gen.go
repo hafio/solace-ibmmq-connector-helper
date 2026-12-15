@@ -19,8 +19,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hafio/go-deploy-utility/containerart/quadlet"
 	"github.com/hafio/go-deploy-utility/envref"
-	"github.com/hafio/go-deploy-utility/execguard"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/consolidate"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/deploy"
@@ -71,11 +71,6 @@ type Resolver struct {
 	// environment variable holds for a docker created store (EnvVarMax).
 	// Tests pin it; empty means runtime.GOOS.
 	GOOS string
-	// Approvals are the operator's --allow-command approvals for this run,
-	// threaded into every command-line check. The zero value approves nothing,
-	// which is what `generate` and `validate` use, so an exotic command validates
-	// clean only at deploy time.
-	Approvals execguard.Approvals
 	// Home returns the home directory a leading ~ in a path key expands to
 	// (spec.LoadEnv; CLI: os.UserHomeDir). Nil fails such a path.
 	Home func() (string, error)
@@ -231,10 +226,6 @@ const statusPasswordPlaceholder = "validate-only-placeholder"
 // GenerateKubernetes parses+validates and returns the manifest set on success.
 // Credentials/stores are resolved and embedded (base64 under each Secret's
 // data), so this is the same rendered output the deploy path applies.
-//
-// res.Approvals threads the --allow-command approvals into the kubernetes
-// command-line check; plain `generate kubernetes` leaves it empty, so an exotic
-// command validates clean only at deploy time.
 // KubeOpts steers the kubernetes render, mirroring PodmanOpts rather than
 // widening the signature every time a caller needs a variant.
 type KubeOpts struct {
@@ -282,7 +273,6 @@ func GenerateKubernetes(r Request, res Resolver, opts KubeOpts) (out string, err
 		Kube:            k,
 		CheckKubernetes: true,
 		Env:             res.Env,
-		AllowCommands:   res.Approvals,
 	})
 	errs = append(pissues, verrs...)
 	warns = append(ewarns, w...)
@@ -424,9 +414,6 @@ func StoreField(store string) string { return "tls.stores." + store + ".existing
 // GenerateDocker parses+validates and renders the docker-compose.yml (with
 // application.yml inlined under compose configs:). Store/libs host paths are
 // resolved to absolute so the compose is portable regardless of cwd.
-//
-// res.Approvals threads the --allow-command approvals into the docker
-// command-line check; plain `generate docker` leaves it empty.
 func GenerateDocker(r Request, res Resolver) (plan DockerPlan, errs, warns []Issue) {
 	wfs, e, pissues, ewarns := parse(r, res)
 	d := e.Docker
@@ -435,7 +422,6 @@ func GenerateDocker(r Request, res Resolver) (plan DockerPlan, errs, warns []Iss
 	}
 	verrs, w := validate.Run(validate.Context{
 		Workflows: wfs, Defaults: &e.Defaults, Image: e.Image, Timezone: e.Timezone, JavaOptions: e.JavaOptions, ExtraHosts: e.ExtraHosts, Docker: d, CheckDocker: true, Env: res.Env,
-		AllowCommands: res.Approvals,
 	})
 	errs = append(pissues, verrs...)
 	warns = append(ewarns, w...)
@@ -597,9 +583,9 @@ const (
 // PodmanFileSecretNames lists every document secret an instance can own,
 // mounted by its current spec or not: deploy deletes the ones it no longer
 // mounts, and remove deletes them all. Store secrets are named after stores the
-// spec may no longer define, so they cannot be listed from it; deploy reads them
-// from the instance's own unit instead (PodmanUnitStoreSecrets), and remove reads
-// every secret of the unit (PodmanUnitSecrets).
+// spec may no longer define, so they cannot be listed from it; deploy removes what
+// the previous unit mounted and the new one does not (quadlet.StaleSecrets), and
+// remove reads every secret of the unit (PodmanUnitSecrets).
 func PodmanFileSecretNames(container string) []string {
 	suffixes := []string{podmanAppYAMLSuffix, podmanStatusSuffix, podmanLogbackSuffix}
 	out := make([]string, 0, len(suffixes))
@@ -615,15 +601,6 @@ func PodmanStoreSecretName(container, store string) string {
 	return PodmanSecretStoreName(container, podmanStorePrefix+store)
 }
 
-// PodmanUnitStoreSecrets returns the store secrets a previously written unit
-// for container mounts: the names of its Secret= lines that carry the
-// container's store prefix. Reading the instance's own unit, rather than
-// scanning podman's store by prefix, is what keeps another instance whose name
-// happens to start the same way out of the result.
-func PodmanUnitStoreSecrets(unit, container string) []string {
-	return unitSecrets(unit, PodmanStoreSecretName(container, ""))
-}
-
 // PodmanUnitSecrets returns every secret a previously written unit for
 // container mounts that is named after the container -- its credentials, its
 // documents and its stores -- in the order of the unit's Secret= lines: what
@@ -634,15 +611,11 @@ func PodmanUnitSecrets(unit, container string) []string {
 }
 
 // unitSecrets returns the names of a unit's Secret= lines that start with prefix
-// and run past it.
+// and run past it. The lines are read by the module (quadlet.SecretNames); this
+// keeps only the names the instance owns.
 func unitSecrets(unit, prefix string) []string {
 	var out []string
-	for _, line := range strings.Split(unit, "\n") {
-		v, ok := strings.CutPrefix(strings.TrimSpace(line), "Secret=")
-		if !ok {
-			continue
-		}
-		name, _, _ := strings.Cut(v, ",")
+	for _, name := range quadlet.SecretNames([]byte(unit)) {
 		if strings.HasPrefix(name, prefix) && len(name) > len(prefix) {
 			out = append(out, name)
 		}
@@ -719,9 +692,6 @@ func ResolvePodmanFiles(files []PodmanFile, res Resolver) ([]KV, []Issue, error)
 // GeneratePodman parses+validates and renders the .container quadlet unit. The
 // documents and stores it mounts are returned on the plan for deploy to load
 // into podman's secret store; nothing is read from or written to the host here.
-//
-// res.Approvals threads the --allow-command approvals into the podman command
-// allowlist check; plain `generate podman` leaves it empty.
 func GeneratePodman(r Request, res Resolver) (plan PodmanPlan, errs, warns []Issue) {
 	wfs, e, pissues, ewarns := parse(r, res)
 	p := e.Podman
@@ -730,7 +700,6 @@ func GeneratePodman(r Request, res Resolver) (plan PodmanPlan, errs, warns []Iss
 	}
 	verrs, w := validate.Run(validate.Context{
 		Workflows: wfs, Defaults: &e.Defaults, Image: e.Image, Timezone: e.Timezone, JavaOptions: e.JavaOptions, ExtraHosts: e.ExtraHosts, Podman: p, CheckPodman: true, Env: res.Env,
-		AllowCommands: res.Approvals,
 	})
 	errs = append(pissues, verrs...)
 	warns = append(ewarns, w...)

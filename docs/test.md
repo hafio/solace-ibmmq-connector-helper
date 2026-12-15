@@ -112,6 +112,26 @@ restart default, the init container's identity, the extraHosts floor (`TestPodma
 renderer's refusals listed as Shared issues, and the remove manifest from `deploy.Refs`. Removing
 covered statements lowers the ratio; the session's `cov` run states the number.
 
+Step 3 of the adoption round (the clients) sends every engine, kubectl and systemctl call through
+the module's clients (`containercli`, `kube`, `podman`, `systemd`), so the wrappers of
+`internal/runner` and their tests go, along with the guard, `--allow-command`, `--command` and
+selector tests. `internal/runner` keeps the scope, the order of a podman deploy and remove, the
+permissions and the status script; `cmd/solmq-conn-util/clients.go` builds the clients. New
+branches have tests: the three-key `status --all` find on kubernetes and docker with the refused
+every-namespace fallback (`TestStatusAllFindsByAnyOfThreeKeys`,
+`TestStatusAllFindsContainersByAnyOfThreeKeys`,
+`TestStatusAllFallsBackToTheNamespaceWhenEveryNamespaceIsRefused`,
+`TestStatusAllAndNamedReadsFailActionably`), the namespace gate and `--delete-namespace`
+(`TestRemoveNamespaceGateDecisions`), the running-container compare, and the podman deploy order
+(the unit, the reload, the program check, then the secrets: `TestPodmanDeployVerifies...`,
+`TestDeployPodmanRefusesAProgramOtherThanTheUnitsBeforeAnySecret`). The test hosts resolve
+programs through `fakeResolve` and the fakes answer `systemctl show -p ExecStart`. The total
+measured 96.4% (96.36%), above the 96.3% floor. Guards that stay uncovered on purpose are the
+client constructors' error returns in each verb (`newKube`, `newDocker`, `newPodman` and
+`newSystemd` fail only on a configuration validate and `clientErr` already refuse), the
+`ParsePods` error and the empty list in `instanceCandidates` (the document is the client's own
+answer).
+
 ## Contents
 
 - [internal/scan](#internalscan)
@@ -163,7 +183,7 @@ covered statements lowers the ratio; the session's `cov` run states the number.
 - Tests are cross-referenced by file and test name only -- no line numbers (they rot as
   tests move).
 
-_Snapshot: 1142 test functions, 1621 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
+_Snapshot: 1096 test functions, 1548 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
 
 ## internal/scan
 
@@ -318,9 +338,6 @@ Tests: [spec_test.go](../internal/spec/spec_test.go), [env_test.go](../internal/
 | TestParseEnvNetworkPortsKeepTheText | - | network.ports stays text (a bare number becomes its text) and network.mode decodes |
 | TestPortText | bare / pair / ip / udp / bad | N becomes N:N, a bind address and a protocol are kept, an unparsable entry is returned as written |
 | TestApplyDefaultsNormalizeRunAs | - | a bare uid becomes uid:0 on docker and podman; a pair is kept |
-| TestSectionCommand | cli / kubeconfig / Windows path / path with a space / context / both / words of the cli | the argv built from each word of cli, --kubeconfig (backslashes turned to '/') and --context, every value one entry named by its key; a context file with a space stays one entry |
-| TestOverrideCommand | - | a --command value splits on whitespace, every entry named by the flag; String joins it back; a blank value is no entry, with the flag kept as its one key |
-| TestSectionCommandLines | nil / zero / parsed | the docker, podman and kubernetes CommandLine methods, nil-safe, every entry named (docker.cli and docker.context; podman by its section) |
 | TestApplyKubeDefaultsFillsMissing | - | fills cli kubectl, replicas 1, both id pairs 1000/0, readOnlyRootFilesystem true, service.type ClusterIP, storage 1Gi and the busybox:1.37 download image; imagePullPolicy, context and spread stay unset |
 | TestApplyKubeDefaultsLeavesStatedKeys | - | stated keys win; a half-stated pair and a default/default pair stay as written |
 | TestParseEnvKubernetesFull | - | every kubernetes key decodes, service.ports, the existing Secrets and both id pairs (securityContext and containerSecurity as written) included |
@@ -346,6 +363,7 @@ Tests: [spec_test.go](../internal/spec/spec_test.go), [env_test.go](../internal/
 | TestOwner | - | the identity every artifact carries: tool solmq-conn-util, solution accelerator, developed-by apac-psg, the instance as given, the version only when given |
 | TestLeaderLabels | "" / standalone / active_active / active_standby | le-mode always, role active only for standalone (the empty mode) and active_active |
 | TestContainerEnv | - | nil when nothing is set; JAVA_TOOL_OPTIONS (TLS flag first) and JDK_JAVA_OPTIONS each only when set, then the three syslog variables with a syslog block |
+| TestParseEnvPodmanCLI | - | podman.cli decodes into the podman block (envblock.Podman.CLI) |
 
 ## internal/consolidate
 
@@ -769,7 +787,6 @@ Tests: [dockergen_test.go](../internal/dockergen/dockergen_test.go)
 | TestRenderResources | - | memory, cpu and cpuset render as mem_limit "1g", cpus 1.5 (a bare number) and cpuset "0-1" right after the posture block; each key alone writes only itself; unset writes none of them |
 | TestRenderNetworkPorts | bare / IPv4-bound / bracketed IPv6 with /udp / range / nil | each network.ports entry is written as a quoted compose ports item; none means no ports: |
 | TestRenderExtraHosts | - | extra_hosts follows ports with one "host:ip" item per hostname, IPv4, IPv6 (host:::1) and host-gateway as written; unset writes no key |
-| TestTeardownNamesTheProjectAndServiceOnly | projectName / none | dockergen.Teardown is the project and the one service by name with image scratch and container_name, and nothing else; no projectName writes no name: line |
 
 ## internal/podmangen
 
@@ -804,128 +821,39 @@ Tests: [runner_test.go](../internal/runner/runner_test.go)
 
 | Test | Case | Verifies |
 |------|------|----------|
-| TestExecArgvPerPlatform | kubernetes bare / with a namespace / with stdin / with a terminal / docker / podman | the shape each engine's flag parser actually accepts, with the caller's command appended: kubectl takes -n and -c after the pod and needs the `--` terminator, docker and podman (containercli.Exec) stop parsing at the container name so their flags come first and no `--` is added; the container is a constant on every kubernetes row |
-| TestExecArgvRefusesATTYWithoutStdin | - | a terminal the child cannot read from can only be a caller mistake, so it is refused rather than quietly produced |
-| TestExecArgvRefusesAnEmptyCommand | kubernetes / docker / podman | an exec with nothing to run is a caller mistake on every platform, refused rather than built |
-| TestExecArgvUnknownPlatform | - | an unrecognised platform names the three that exist rather than producing a half-built argv |
-| TestParseCommand | kubectl | parses to [kubectl], ok |
-| TestParseCommand | kubectl.Exe | accepted: the .exe suffix is folded in any case |
-| TestParseCommand | kubectl --kubeconfig=C:/RUNNER~1/config | accepted: an embedded tilde is an 8.3 short name |
-| TestParseCommand | kubectl --context prod -n solace | parses to [kubectl `--context` prod `-n` solace] tokens, ok |
-| TestParseCommand | oc | trims whitespace to [oc], ok |
-| TestParseCommand | empty string | returns error, nil result |
-| TestParseCommand | whitespace only | returns error, nil result |
-| TestParseCommand | kubectl; rm -rf / | semicolon rejected as unsafe, error |
-| TestParseCommand | kubectl $(evil) | $ and ( rejected as unsafe, error |
-| TestParseCommand | kubectl \`id\` | backtick rejected as unsafe, error |
-| TestParseCommand | kubectl --kubeconfig "a b" | quote+space rejected as unsafe, error |
-| TestParseCommand | curl | not on the kubernetes allowlist, error |
-| TestParseCommand | /tmp/evil | path, not a bare name, error |
-| TestParseCommand | every refused case | the error is marked as a usage error, so it is exit 2 wherever it surfaces |
-| TestParseCommandExtraAllowed | lima podman without an approval | rejected, error |
-| TestParseCommandExtraAllowed | lima podman with lima approved | accepted, argv [lima podman] with the platform binary unmodified |
-| TestParseCommandExtraAllowed | sudo podman with lima approved | refused as a privilege-escalation wrapper that is never permitted, named --command, marked as a usage error |
-| TestParseCommandExtraAllowed | --allow-command sudo | execguard.Approve refuses it, naming `sudo solmq-conn-util` as the supported way |
-| TestParseCommandNamesTheKey | context file with a space / unsafe context / two argv from one line | a refusal names the key the entry came from (kubernetes.contextFile as one argument, docker.context), as a usage error; each argv handed back is a copy |
-| TestKubernetesDeployApplyOnStdin | - | deploy issues one call kubectl `--context` prod apply `-f` - with manifest on stdin |
-| TestKubernetesRemoveUsesDeleteVerb | - | the remove action issues argv [oc delete -f - --ignore-not-found] |
-| TestKubernetesRejectsUnsafeCommand | - | unsafe command rejected, error returned, zero calls made |
-| TestKubernetesRolloutStatusRejectsUnsafeCommand | - | the rollout wait goes through the same guard as the apply: an unsafe command is rejected with zero calls made |
-| TestKubernetesUnknownAction | - | unknown action rejected, error returned, zero calls made |
-| TestDockerUpAndDown | - | deploy runs compose -f - --project-directory <dir> up -d, remove the same with down, each with the compose file on stdin and the credentials in the child env |
-| TestDockerRejectsUnsafeCommand | - | unsafe command rejected, error returned, zero calls made |
-| TestDockerDeployDigest | not running / a sibling is not the container / running with the label / label missing / inspect fails / inspect is not json / inspect answers another name / the listing fails / unsafe command | the running probe is a `ps --filter status=running` matched by exact name in Go; a running container is inspected and its deploy digest label read, and a missing label or any inspect that cannot be read gives an empty digest (a change); a listing that fails is an error naming the container; an unsafe command runs nothing |
 | TestResolveQuadletScope | the six rootless decisions | scope resolved from injected inputs (euid, rootful, getenv, home, isDir, Linux), never the process, so there is no skip as root and no HOME redirect: non-root rootless, non-root asking for rootful refused, root asking for rootful rootful, root without it refused, and no euid (Windows) rootless or rootful with no session; a refusal is a usage error (exit 2) naming `podman.rootful` |
 | TestResolveQuadletScope | XDG_CONFIG_HOME | an absolute value moves the rootless unit directory, a relative one is a usage error naming it, rootful ignores it |
 | TestResolveQuadletScope | unresolvable home | the home lookup error is carried in a usage error |
 | TestResolveQuadletScope | session | a stripped session is derived (XDG_RUNTIME_DIR and the bus), an inherited one is left alone, a missing runtime directory or a probe that cannot run is a plain error (exit 1), and non-Linux and rootful scopes have no session and probe nothing |
 | TestLiveScopeEnv | - | the live inputs read this process (euid, GOOS), and the directory probe answers true, false, and false for a file or a missing path, with an error for a path that cannot be looked at |
-| TestQuadletScopeWithEnv | - | the session is attached to a rootless scope's commands as a copy that never aliases the scope's slice, and a system scope's commands are untouched |
 | TestEnsureLinger | already lingers / off / enable refused / probe fails | logind is asked with `loginctl show-user <uid> --property=Linger`; `yes` makes no enable call, `no` runs `loginctl enable-linger`, a refused enable names `sudo loginctl enable-linger <user>`, a probe that cannot run names the command and logind; every call carries the session; ProbeLinger reads stdout alone |
-| TestPodmanIDMap | uid map / gid map / failure / unsafe command | the id mapping is read from stdout alone through podman.IDMap, a failure carries its cause, and an unsafe command is refused before anything runs |
-| TestPodmanDeployReloadThenStart | inactive / active / reloading / failed / unanswered x user / system scope, and unchanged inactive / active / reloading | the state probe (`is-active <unit>`, no `--quiet`, read from stdout) runs first; when something changed the seam's write runs after it, then daemon-reload, then restart for an active or reloading unit and start for anything else, an unanswered probe included; an unchanged running unit is left alone and the output says so and names `solmq-conn-util restart`; an unchanged stopped unit is started with no reload; the question is asked only for a changed, running unit; `--user` and the session env only in user scope |
+| TestPodmanDeployReloadThenStart | inactive / active / reloading / failed / unanswered x user / system scope, and unchanged inactive / active / reloading | the state probe (`is-active <unit>`, no `--quiet`, read from stdout) runs first; when something changed the seam's write (the unit) runs after it, then daemon-reload, then the program check and the secret store (the seams' verify and store, in that order), then restart for an active or reloading unit and start for anything else, an unanswered probe included; an unchanged running unit is left alone and the output says so and names `solmq-conn-util restart`; an unchanged stopped unit is started with no reload; the question is asked only for a changed, running unit; `--user` and the session env only in user scope |
 | TestPodmanDeployDeclinedChangesNothing | - | a changed, running service asks, and a "no" returns cancelled with the write, the reload and the restart never run: only the state probe ran |
 | TestPodmanDeployUnaskableQuestionStopsBeforeAnyWrite | - | a question that cannot be asked (no terminal, no `--no-prompt`) ends the deploy with its own error before any write |
+| TestPodmanDeployVerifiesTheProgramBeforeSecretsAndStart | order / a failed verify / a failed store / unchanged stopped / unchanged running | write, daemon-reload, verify, store, start in that order; a failed verify says the unit is in place with no secret created and nothing started, and stores and starts nothing; a failed store ends the deploy before the start; verify runs for an unchanged stopped unit (it is about to start) and store does not; neither runs for an unchanged running unit |
 | TestPodmanDeployWriteFailureStopsBeforeSystemctl | - | a write that fails stops the deploy where it fails, its output kept, with no reload and no start |
 | TestPodmanDeploySystemModeNoUserFlag | - | system mode issues systemctl daemon-reload (call 1, after the state probe) without `--user` flag |
 | TestPodmanRemoveStopsRemovesReloads | - | stop then daemon-reload called and unit file removed from disk |
 | TestPodmanDeployStartFailureIsReported | daemon-reload / start / restart | a failing daemon-reload (call 1, after the is-active probe) stops there; a failing start or restart (call 2, whose verb the printed state picks: "inactive" with exit 3 starts, "active" restarts) surfaces naming the verb, `systemctl start a.service` or `systemctl restart a.service`; nothing runs after the failure |
-| TestDockerUnknownAction | - | unknown action rejected, error returned, zero calls made |
-| TestDockerImageCommand | an image the engine has | one image inspect call returns the entrypoint and command |
-| TestDockerImageCommand | not pulled / one line / not json | an engine that cannot answer, or an answer that does not parse, is found=false with no error, for the caller to pull and ask again |
-| TestDockerImageCommand | unsafe command | rejected before anything runs |
-| TestDockerImagePull | - | the pull runs through the configured engine command, and an unsafe command is rejected before anything runs |
 | TestPodmanRemoveStopFailureIsReported | - | stop failure surfaces error containing 'stop solmq-connector.service' |
-| TestPodmanSecretCreateRemovesThenCreatesValueOnStdin | - | PodmanSecretCreate issues rm `--ignore` then create with the value on stdin, never in argv |
-| TestPodmanSecretCreateReplacesInOneCall | - | with replace, one secret create --replace carries the value on stdin, and a failure is named |
-| TestPodmanSecretMatches | - | the stored value is read back from stdout alone (`secret inspect --showsecret --format {{.SecretData}}`) and matches only when it equals the new one exactly, a warning on stderr notwithstanding; a different value, a missing or extra newline, a failed probe, nothing printed, an unsafe command and an empty name all read as a change, and the value never reaches argv |
-| TestPodmanVersion | - | the client version is read from stdout alone; 4.7 and newer (any suffix, a leading v, surrounding space) support --replace through podman.SupportsReplace, older or unparsable versions do not; a failed call and an unsafe command are errors |
-| TestPodmanSecretCreateSkipsCreateWhenRmFails | - | a failed rm surfaces an error naming it, and create never runs |
-| TestPodmanSecretCreateReportsCreateFailure | - | a failed create surfaces an error naming it, after rm still ran |
-| TestPodmanSecretCreateRejectsUnsafeCommand | - | an unsafe command is rejected before anything runs |
-| TestPodmanSecretRemoveBatchesNames | - | PodmanSecretRemove issues one batched `secret rm --ignore` call naming every secret |
-| TestPodmanSecretRemoveNoNamesIsNoop | - | an empty name list invokes the runner zero times and returns no error |
-| TestPodmanSecretRemoveRejectsUnsafeCommand | - | an unsafe command is rejected before anything runs |
-| TestPodmanSecretRemoveReportsFailure | - | a failed rm surfaces an error naming the operation |
 | TestWriteFileCreatesDirsAndMode | - | creates nested dirs, writes content, sets mode 0600 (non-windows) |
 | TestWriteFileDoesNotTightenExistingFileMode | - | content replaced but existing 0644 mode left unchanged (non-windows) |
 | TestWriteFileParentIsFileReturnsError | - | parent path is a file: MkdirAll error surfaces naming the blocker path |
 | TestWriteFileTargetIsDirectoryReturnsError | - | target path is a directory: write error surfaces naming the target path |
-| TestPreflightKubernetesArgvDeployNoNamespace | - | a kubernetes preflight of one create probe issues <argv> auth can-i create deployments with no namespace flag when the probe names none, and no other call |
-| TestPreflightKubernetesArgvRemoveWithNamespace | - | a delete probe in a namespace issues <argv> auth can-i delete deployments -n <ns> |
-| TestPreflightDockerArgvIsInfo | - | docker preflight issues <argv> info |
-| TestPreflightPodmanArgvIsInfo | - | podman preflight issues <argv> info |
-| TestPreflightFailureWrapsPlatformHint | kubernetes / docker / rootless podman / rootful podman | a failing kubernetes probe says "preflight failed for kubernetes", keeps the cause and carries the login hint; docker and podman give containercli.InfoError's one message -- engine, `<command> info`, the cause, the engine's own output and the hint for Docker, rootless podman (`systemctl --user start podman.socket`) or rootful podman -- with nothing left to print twice |
-| TestPreflightFailureDropsControlCharactersFromEngineOutput | - | the engine's output inside the error loses its control characters (a terminal escape) and keeps its line breaks |
-| TestKubernetesReadVerbsAskNothing | status / logs / cli | KubernetesProbes returns nothing for the read verbs and Preflight makes no call on kubernetes -- a view-only operator is never turned away by a question; docker still runs info |
-| TestPreflightRefusalNamesThePermission | "no" / "no - reason" / unreachable | a can-i "no" is a *rbac.RefusedError behind "preflight failed for kubernetes" naming the permission, the namespace (or the current one) and the answer, without the login hint and with nothing else to print; an unreachable cluster still gets the login hint |
-| TestPreflightRejectsDisallowedBinaryBeforeRunning | - | a command outside the platform allowlist (curl) is rejected before the probe ever runs, zero runner calls |
-| TestPreflightExtraAllowedThreadsThrough | - | "lima podman" is rejected without an approval and accepted with lima approved, running argv [lima podman info]; "sudo podman" is refused as an escalation wrapper before any probe runs |
+| TestKubernetesProbesReadOnlyActionsAskNothing | status / logs / cli | a read-only action asks for no permission up front: no probes, no error |
 | TestKubernetesProbesUnknownAction | unknown action / unmapped kind | an action other than deploy/remove/start/stop/restart/status/logs/cli, and an object kind with no resource mapped, are errors naming what is wrong, with no probe built |
-| TestPreflightKubernetesLifecycleAsksToPatch | - | start, stop and restart ask kubectl auth can-i to patch deployments in the namespace, one call |
-| TestPreflightStopsAtTheFirstRefusal | refused second probe / all allowed | every probe of a command runs in order before its first write and the first refusal ends the run -- the later probes are not asked |
-| TestPreflightRefusesAnAnswerThatIsNotYes | - | an exit 0 whose answer is not "yes" (a wrapper changed the output) is refused, never taken for a permission nobody confirmed |
 | TestKubernetesProbesDeployAndRemoveSets | no secret, no volume / secrets / libs claim with its volume | create (deploy) and delete (remove) of the plural resource of every written object, once each, plus persistentvolumes (asked with --all-namespaces) for the libs claim and never namespaces |
-| TestKubernetesNamespaceState | exists / absent / somebody else's / read refused | exactly namespace/<ns> exists, nothing is absent, anything else and any failure is unknown, read from stdout alone with the argv `get namespace <ns> --ignore-not-found -o name` |
-| TestKubernetesNamespaceGateArgv | - | the gate's listing is nsgate.List's one query and its delete is `delete namespace <ns> --ignore-not-found` |
-| TestCheckProbeReadsStdoutAlone | - | a "yes" on stdout passes even with a warning on stderr after it |
-| TestLifecycleArgv | kubernetes stop / start / restart / rollout status | scale to 0, scale to the replicas, rollout restart and rollout status (--timeout=300s), each with `-n <ns>` after the subcommand when one is set |
-| TestLifecycleArgv | docker stop / start / restart | containercli.Stop, Start and Restart: the engine command, its flags kept, then the action and the container |
-| TestLifecycleArgv | podman start, user unit / stop, system unit | systemctl in the unit's scope |
-| TestLifecycleArgv | unknown action / unsafe command | refused before anything runs |
-| TestKubernetesPodsJSONArgv | by selector, no namespace / by selector in a namespace / explicit names / every namespace | `get pods ... -o json` in each of its three scopings; `--all-namespaces` outranks a namespace resolved from env.yaml, so a cluster-wide search is never narrowed back down |
-| TestKubernetesPodsJSONRunFailureWraps | - | a run failure surfaces as an error naming the "listing pods" operation |
-| TestKubernetesGetJSONArgv | deployment in a namespace / no namespace / a referenced object | `get <kind> <name> [-n ns] -o json` for the workload summary and for each object a pod references |
-| TestKubernetesGetJSONMissingObjectIsAnError | - | a missing object exits non-zero and the error names it, which is the answer the components check asks for -- reported as MISSING rather than as a failed run |
-| TestKubernetesTopArgv | by selector / explicit names / every namespace | `top pod --containers --no-headers`, attributing the sample to one container so it is comparable with that container's limits |
-| TestKubernetesTopWithoutMetricsAPIWraps | - | a cluster with no metrics API fails here, naming the operation, so the caller can degrade to a note |
-| TestEngineInspectJSONArgv | - | one `container inspect a b c` covers every target (the container subcommand answers for containers alone), and a chained command keeps its own tokens ahead of the subcommand |
-| TestEngineInspectJSONNoNamesIsAnErrorAndRunsNothing | - | inspecting nothing is an error and starts no process |
-| TestEngineInspectJSONFailureNamesTheTargets | - | a failure names the containers it was asked about |
-| TestEngineFailuresDropControlCharactersFromTheEnginesOutput | inspect / image inspect / stats / list | the engine's output appended to an error loses its control characters and keeps its line breaks |
-| TestEngineImageInspectJSONArgv | - | `image inspect <ref>`, where the registry digest lives (the container's own inspect does not carry it) |
-| TestEngineStatsArgv | - | `stats --no-stream --format <template>`: the four tab-separated template fields docker and podman render identically, and `--no-stream` so the call cannot stream forever |
-| TestEngineListArgv | - | `ps --all --no-trunc --format <name, image, status>` for `--all` discovery, including stopped containers -- an instance that died is what such a search is for -- and, for the redeploy check, with `--filter status=running` |
-| TestSystemctlNRestarts | user scope / system scope / unknown unit answers nothing / negative count is refused / no systemd on this host | `systemctl [--user] show <unit> -p NRestarts --value`, the only truthful restart count under quadlet; an empty, negative or unreadable answer is an error so the caller can fall back to the container's own counter |
-| TestInstallScriptArgv | kubernetes no namespace / kubernetes with namespace / docker / podman | InstallScript execs `mkdir -p '<dir>' && cat > '<path>'`; on kubernetes as kube.Upload (`-i`, `-n <namespace>` when given, the connector container), on docker and podman as containercli.Upload, each single-quoting both paths |
 | TestInstallScriptPassesScriptOnStdinNotArgv | - | the script body travels on stdin, never appearing in any argv token |
-| TestInstallScriptRefusesAnEmptyTargetOnAnEngine | - | an engine upload that names no container is refused by containercli.Upload, zero runner calls |
-| TestInstallScriptUnknownPlatform | - | an unknown platform is rejected, zero runner calls |
 | TestRunStatusScriptArgv | kubernetes no namespace / kubernetes with namespace / kubernetes with an argument / docker / podman with an argument | RunStatusScript checks for the script and runs it in one exec through each platform's exec form: `sh -c` with a fixed program, the path as `$0` and any argument after it, so neither is spliced into the shell text; `-n <namespace>` only for kubernetes when given |
 | TestRunStatusScriptReadsTheAbsentMarker | absent marker / marker among engine chatter / a report is present / marker inside a longer line is not absent | the absent marker on a line of its own means nothing ran and no report is returned; anything else is the script's report, returned whole |
 | TestRunStatusScriptReturnsOutputAlongsideNonZeroExit | - | a failed exec with no marker is an error returned alongside the engine's output, and is not mistaken for an absent script |
-| TestRunStatusScriptUnknownPlatform | - | an unknown platform is rejected, zero runner calls |
-| TestLogsArgvPerPlatform | kubernetes bare / kubernetes without a namespace or container / kubernetes with every option / docker bare / docker with every option it has / podman reads the container, never the journal / tail zero is not tail all | kubectl takes the pod positionally with the namespace and container as flags; docker and podman take options first and the container name last; TailAll adds no flag while an explicit 0 does |
-| TestLogsArgvRefusesPreviousOffKubernetes | docker / podman | `--previous` is refused with containercli.NoPrevious's message, naming the option and the engine, rather than dropped, so a caller asking for the previous log is never handed the current one |
-| TestLogsArgvUnknownPlatform | - | an unrecognised platform names all three that exist rather than producing a half-built argv |
-| TestParsingHelpersIgnoreAWarningOnStderr | KubernetesPodsJSON / KubernetesGetJSON / KubernetesListJSON / KubernetesTop / EngineInspectJSON / EngineImageInspectJSON / EngineStats / EngineList / SystemctlNRestarts / DockerImageCommand | every helper that parses rather than scans its output returns the payload alone when a warning sits on stderr, through `Split` with the two streams kept apart |
-| TestParsedFailureCarriesBothStreams | - | a failed command still reports what it said, on whichever stream it said it on, so splitting the streams did not cost the error context |
-| TestHelpersPassTheCallersContextToTheRunner | Kubernetes (combined) | a context that is already done starts nothing and the error wraps `context.Canceled`: the helper hands its caller's context to the shared runner rather than minting one |
-| TestHelpersPassTheCallersContextToTheRunner | KubernetesGetJSON (split) | the same through the parsed-output path |
-| TestHelpersPassTheCallersContextToTheRunner | PodmanDeploy (several commands) | the first of several commands is refused, so none of the sequence starts |
-| TestHelpersPassTheCallersContextToTheRunner | Preflight | the read-only probe is refused too, so a cancelled run reaches the platform with nothing |
 | TestPodmanHost | - | `podman info --format {{json .Host}}` is run with fixed arguments after the parsed command; the controllers and the CPU count are read from stdout alone, other fields are ignored, a cgroup v1 host decodes to no controllers, and command flags stay ahead of the fixed arguments |
 | TestPodmanHostErrors | - | a failing podman info is wrapped naming podman info with its output, output that is not JSON is an error naming the host section, and an unsafe command is rejected before anything runs |
+| TestInstallScriptFailureIsReturned | - | a failed upload to the target is returned |
+| TestPodmanDeployChangedForSeesTheRunningServices | - | changedFor is handed which services are running |
+| TestPodmanRemoveReloadFailureIsReported | - | a failed daemon-reload after the stops names it |
+| TestPodmanRemoveUnitFileErrorIsReported | - | a unit file that cannot be removed names it |
+| TestServiceRunning | active / reloading / inactive / failed / no word | the stdout word alone decides; the exit code is ignored |
 
 ## internal/validate
 
@@ -1047,18 +975,11 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 | TestCheckDockerProjectName | uppercase / leading hyphen / embedded space | refused by the module under docker.projectName, the value not shown |
 | TestCheckPodmanHasNoProjectName | - | a podman section is never checked for a project name; the key is docker-only |
 | TestCheckPodman | - | a valid podman section passes; network.mode takes the quadlet words; the section is gated by CheckPodman |
-| TestCheckCommandMultiToken | cli plus context | docker.cli with docker.context builds `docker --context <ctx>`, which passes the guard |
-| TestCheckCommandMultiToken | unsafe context | a context the guard refuses errors under docker.context |
-| TestCommandRulesPerPlatform | kubernetes / docker / podman | CommandRules names the field `<platform>.cli`, scopes the allowlist to the platform, copies AllowedCommands and sets no subword |
-| TestCommandRulesPerPlatform | unknown platform | fails as a wiring error naming the field rather than accepting anything |
-| TestCommandGuardMessages | path / unlisted binary / end-of-flags / bare word / empty / blank --command on podman / blank --command on kubernetes / unsafe character in the context / context file with a space / sudo / sudo after argv[0] / no key for the entry / no index in the message | through GuardCommand the shared guard's messages name the key the refused entry was written in (kubernetes.cli, docker.context, kubernetes.contextFile, --command), never an argv index; a blank --command is "--command is empty", never a cli key (podman has none); an entry no key names, or a message with no index, keeps the guard's words; a valid line passes |
-| TestCommandGuardAccepts | kubectl / oc / flags / docker / podman / kubectl.exe / kubectl.Exe / embedded tilde in a flag value | accepted; a leading tilde in a flag value is still refused |
 | TestCheckKubeCommandNowValidated | - | kubernetes.cli, contextFile or context outside its grammar is one shared error from the module and the guard stays quiet; a valid oc line with a kubeconfig and a context passes |
 | TestCheckKubeCommandDefaultKubectlUnvalidated | - | with no client key the section validates clean and its command line is kubectl |
-| TestContextAllowCommandsHonored | - | cli `lima` is refused by the module with or without an approval; a valid command line with an approval passes; sudo cannot be approved |
 | TestCheckContainerCommandUnlistedBinaryRejected | - | docker.context `prod;id` is the guard's error under docker.context, `prod` passes, and the podman command line is podman |
 | TestSafeTokenCharset | plain name / empty | accepted |
-| TestSafeTokenCharset | embedded tilde / leading tilde / metacharacter / $ / backslash / space | refused: execguard.UnsafeChars plus '~' |
+| TestSafeTokenCharset | embedded tilde / leading tilde / metacharacter / $ / backslash / space | refused: charset.UnsafeChars plus '~' |
 | TestSafeTokenCharset | unicode space / next line / DEL / C1 as UTF-8 / zero-width space / invalid UTF-8 | refused: whitespace over all of Unicode, control (C0, DEL, C1) and invisible characters, and invalid UTF-8 |
 | TestSafeHostPathCharset | unix path / windows path / 8.3 short name | accepted: a host path admits a backslash and a tilde |
 | TestSafeHostPathCharset | space / metacharacter / quote / C1 as UTF-8 / zero-width space / invalid UTF-8 | refused, the same as SafeToken |
@@ -1227,6 +1148,7 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 | TestVarFieldsRefusedExactlyWhenMarked | - | every VarFields row set to `${X}` on a full fixture (three platforms, Lint on) is refused exactly when marked Refused; the fixture passes unchanged; every row has a setter and every setter a row; no duplicates |
 | TestVarFieldsDocsInSync | - | the table in docs/configuration.md section 3 lists the same keys, in the same order, with the same verdicts as VarFields |
 | TestExtraHostsCheckedOnlyWhenAPlatformIsInPlay | - | a config-only run does not check extraHosts; a platform run does |
+| TestCheckPodmanCLI | accepted / refused rows | podman.cli: empty, podman, podman-remote and an absolute path pass; a wrapper, a flag, a relative path, several words and a NEL are refused with one error, the value not shown |
 
 ## internal/examples
 
@@ -1247,6 +1169,7 @@ Tests: [examples_test.go](../internal/examples/examples_test.go)
 | TestWorkflow0TransformExampleValidWhenUncommented | - | uncommenting the transform example shipped in workflow-0.yaml still generates, with no transform finding and the block rendered under workflow 0, so the example a new user copies cannot rot |
 | TestWorkflowExamplesMatchGoldenSpecs | workflow-0..3 | the four workflow files are byte-identical to testdata/golden/specs (go:embed cannot share one copy); env.yaml is excluded, it diverges on purpose |
 | TestEnvExtraHostsAndResourcesExamplesValidWhenUncommented | - | uncommenting the extraHosts and docker/podman resources examples shipped in env.yaml leaves exactly one error, the kubernetes host-gateway refusal, as the comments promise |
+| TestEnvPodmanCLIExampleValidWhenUncommented | - | uncommenting `# cli: podman` in the example env.yaml loads and validates |
 
 ## internal/gen
 
@@ -1267,7 +1190,6 @@ Tests: [gen_extra_test.go](../internal/gen/gen_extra_test.go), [gen_runas_test.g
 | TestResolveStores | a cluster-held store | a store kept in an operator's Secret is never read |
 | TestToIssues | - | toIssues wraps each string into an Issue carrying it as Msg |
 | TestPodmanFileSecretNames | - | the three document secrets an instance can own (application.yml, status-script, logback-spring.xml) and the store secret name <name>-tls-<store>, none of whose suffixes could also be a credential's stable name |
-| TestPodmanUnitStoreSecrets | - | the store secrets a previous unit mounts are its own Secret= lines with the container's store prefix -- not a credential, a document, an empty store name or another instance's store; no unit gives none |
 | TestPodmanUnitSecrets | - | remove reads from the instance's own unit every Secret= line named after the container -- credential, document, store -- in the unit's order, never another instance's secret or the bare prefix; no unit gives none |
 | TestKubernetesRemoveSet | name only / service ports / libs.pvc.create naming nfs / without nfs / an image account / an account beside imagePull.existing / a store the tool holds / a store in an operator Secret / a store Secret of the operator's on the derived name / a store password / a connection credential / a credential beside credentials.existing / credentials.existing on the derived name / everything | the Deployment and the ConfigMap from kubernetes.name alone, and each optional key adds exactly its object (Service, claim and its PV only with nfs, image-pull, stores, credentials) in delete order; an existing: Secret, a store's existing.secret (even on the derived stores name, beside a held store) and the derived name stated as existing are never in the set |
 | TestKubernetesRemoveSetNeedsTheNamespace | no namespace / no kubernetes section | a file without kubernetes.namespace is the actionable error naming the key; no kubernetes section is an error |
@@ -1586,6 +1508,7 @@ Tests: [statusreport_test.go](../internal/statusreport/statusreport_test.go), [p
 | TestRenderInstanceWithNoContainerFactsStillReportsItsApplication | - | a failed engine query leaves no table but does not cost the application half |
 | TestJSONIsTheSameModelTheTablesRender | - | the document round-trips, carries schemaVersion and the field spellings a consumer keys off (the compatibility contract), and omits an unset field entirely rather than emitting null |
 | TestJSONEmptyRunIsAnEmptyList | - | an empty run is `[]`, so a consumer can iterate without a nil check |
+| TestApplyTopTouchesOnlyTheNamespaceItWasGiven | - | top rows of one namespace are applied to that namespace's instances only |
 
 ## cmd/solmq-conn-util
 
@@ -1668,13 +1591,6 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestStopRunsPastAKeyDeployRefuses | - | with kubernetes.imagePullPolicy "sometimes", stop exits 0 after its probe and the scale to 0, since it reads only the names and client keys; deploy with the same file exits 2, runs nothing and names kubernetes.imagePullPolicy |
 | TestLifecycleVerbsRefuseBeforeActing | - | a failed preflight stops before acting, a name that is not a DNS-1123 label is refused before anything runs (exit 2), a positional argument is a usage error, and no compose file is written |
 | TestDeployKubernetesSeamRejectsUnsafeCommand | - | an unsafe kubernetes.cli yields exit 2 and zero runner calls |
-| TestAllowCommandFlagBadValueExitsUsageError | path value | `--allow-command` /usr/bin/lima exits 2 naming the bare-name rule, zero runner calls |
-| TestAllowCommandFlagBadValueExitsUsageError | unsafe character | `--allow-command` lima;rm exits 2 with the shared charset message, zero runner calls |
-| TestAllowCommandFlagBadValueExitsUsageError | escalator, including another case with .exe | `--allow-command` sudo and Doas.EXE exit 2 with "never permitted" and "elevate the tool instead", zero runner calls |
-| TestAllowCommandSudoNamesTheSupportedAlternative | deploy / remove / start / status / logs / cli | `--allow-command sudo` exits 2 on every verb that takes the flag, naming `sudo solmq-conn-util`, zero runner calls |
-| TestAllowCommandFlagRejectedOnGenerateAndValidate | generate config / validate | `--allow-command` is undefined on generate/validate; exit 2 as an unknown flag |
-| TestAllowCommandFlagRepeatableThreadsToRunner | - | `logs --command "lima podman"` without the flag exits 2 with zero runner calls; with `--allow-command` lima given twice, both calls (info, logs) run under `lima podman` |
-| TestDeployRefusesSudoCommandWhateverIsApproved | no approval / an unrelated approval | `docker.cli: sudo docker` is refused by the module's docker.cli check on deploy and by the guard's escalation rule on restart, named docker.cli: exit 2, zero runner calls, with or without `--allow-command` |
 | TestFailFastPrintsEverySharedProblemOrTheFirst | the first issue is shared / the first issue is the tool's own | when the first issue is from the module's check every shared issue is printed and none of the tool's own; otherwise only the first issue; exit 2 both ways |
 | TestUsageExitEachPrintsEveryJoinedProblem | joined / plain | a joined error prints one "error:" line per problem and a plain error one line; exit 2 both ways |
 | TestDeployKubernetesPreflightFailureStopsBeforeApply | - | a failing kubernetes preflight (auth can-i create deployments -n <ns>) stops with exit 1 and exactly 1 runner call |
@@ -1722,15 +1638,16 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestDeployDockerRefusesAnImageStartingOtherwise | - | an image the engine reports starting another way fails the deploy naming both commands, after only info and image inspect, with no compose file written |
 | TestRemoveDockerNeedsNoCreatedStoreSources | - | with the store file gone and no password variable set, remove exits 0, `down` gets no environment, and its file declares no secrets and no _GEN_ variable |
 | TestDeployDockerRefusesAMissingStoreFile | - | a docker deploy whose existing store is missing exits 1 naming it, before any runner call; remove still tears down |
-| TestDeployPodmanSeamWritesUnitsAndStarts | - | exit 0; a leading `podman info` preflight; the `podman version` probe before anything is compared (the fake's "out" is no version, so no value is read back and every secret counts as changed) and the unit's `is-active` probe, both before anything is written; then `secret rm --ignore`/`create` per secret (the five credentials, application.yml, the selected store, the status script; no label, the store's bytes on stdin unchanged), one batched `secret rm --ignore` of the unmounted logback secret and of the store secret the previous unit mounted but this spec no longer selects, then `systemctl daemon-reload` and `start`; the `.container` unit (0644) is the only file written, and a leftover base-dir is not even created |
+| TestDeployPodmanSeamWritesUnitsAndStarts | - | exit 0; a leading `podman info` preflight; the `podman version` probe before anything is compared (the fake's "out" is no version, so no value is read back and every secret counts as changed) and the unit's `is-active` probe, both before anything is written; then the unit is written, `systemctl daemon-reload` runs and `systemctl show -p ExecStart` reads the program the unit runs (podman.cli is held to it), and only then `secret rm --ignore`/`create` per secret (the five credentials, application.yml, the selected store, the status script; no label, the store's bytes on stdin unchanged), one `secret rm --ignore` of the store secret the previous unit mounted but this one does not, a second of the unmounted logback secret, then `systemctl start`; the `.container` unit (0644) is the only file written, and a leftover base-dir is not even created |
+| TestDeployPodmanRemovesACredentialSecretTheNewUnitDropped | - | the previous unit mounted a credential secret the new unit does not: the redeploy removes it by one `secret rm --ignore`, which the earlier store-prefix filter missed |
 | TestDeployPodmanRootlessWarnsAboutAnUnlistableLibsDir | - | linux only, rootless: the default 1000:0 maps to no host uid and to the invoker's group, so a 0700 libs.dir is named on stderr at its path with the listable remedy, and the deploy still runs |
 | TestDeployPodmanUnresolvedInputFailsBeforeAnyWrite | unreadable store | a selected store's file that cannot be read fails the deploy (exit 2) naming tls.stores.ts.existing.pkcs12 and its path, after only the read-only preflight probe and before any secret is created or the unit written: the steps that follow have side effects outside the process, so a late failure would leave a half-built deployment |
 | TestDeployPodmanUnresolvedInputFailsBeforeAnyWrite | unset credential variable | a password-env naming an unset variable fails the same way (exit 2), naming the variable, before any secret is created |
 | TestDeployPodmanSetButEmptyCredentialFailsBeforeAnyWrite | set but empty password-env variable | exit 2 saying the variable is set but empty, only the preflight probe run, nothing written; validate warns the same |
-| TestDeployPodmanFailureStopsBeforeSystemctl | credential | a failing `podman secret rm` for the first credential (call 3, after the preflight, the version and the state probe) stops the deploy there (exit 1, the failed call named), with no unit written and no daemon-reload or start |
+| TestDeployPodmanFailureStopsBeforeSystemctl | credential | a failing `podman secret rm` for the first credential (call 5, after the preflight, the version, the state probe, the reload and the program read) stops the deploy there (exit 1, the failed call named), with the unit written and loaded and nothing started |
 | TestDeployPodmanFailureStopsBeforeSystemctl | document | a failing secret call for application.yml stops the deploy the same way |
-| TestDeployPodmanFailureStopsBeforeSystemctl | unmounted file secret | a failing batched `secret rm` of the file secrets the spec no longer mounts stops the deploy before the unit, which would otherwise run beside a stale secret |
-| TestDeployPodmanFailureStopsBeforeSystemctl | unit write | a quadlet directory that cannot be created (a file where ~/.config should be) fails the deploy naming it, after every secret call and before any daemon-reload |
+| TestDeployPodmanFailureStopsBeforeSystemctl | unmounted file secret | a failing batched `secret rm` of the file secrets the spec no longer mounts stops the deploy before the start, which would otherwise run beside a stale secret |
+| TestDeployPodmanFailureStopsBeforeSystemctl | unit write | a quadlet directory that cannot be created (a file where ~/.config should be) fails the deploy naming it, before the reload and before any secret call (the first three calls only) |
 | TestRemovePodmanSeamStopsRemovesReloads | - | exit 0, a leading `podman info` preflight, `systemctl stop` then unit removal and `daemon-reload`, then one `podman secret rm --ignore` for env.yaml's names (application.yml, status-script) then every secret the deployed unit mounts named after the container (the four workflow credentials, the old store; read before the unit is removed), each once; a foreign name and an unsafe name in the unit are skipped |
 | TestRemovePodmanDeletesACreatedStoreSecretWithoutTheUnit | - | with no unit left to read, remove deletes exactly env.yaml's names: the store password's secret, application.yml, status-script and the created store's secret, needing no store source |
 | TestPlatformFlagHitOverridesInference | - | an explicit `--platform` is used even when another section is also present in env.yaml |
@@ -1768,6 +1685,11 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestStatusPodmanRestartCountComesFromSystemd | - | the quadlet truth: the count in the table comes from `systemctl show ... NRestarts`, not from podman's own counter, and the inspect fixture's current-shape Health block reaches the HEALTH column |
 | TestStatusPodmanRestartCountFallsBackWhenSystemdCannotAnswer | - | a container systemd knows nothing about keeps the container's own counter, nothing fails, and an inspect carrying no healthcheck still reads n/a |
 | TestStatusAllSearchesByImage | kubernetes searches every namespace / docker lists then inspects the matches | `--all` finds instances by image reference: `--all-namespaces` plus a client-side filter on kubernetes (with a NAMESPACE column), `ps --all` then an inspect of only the matches on docker |
+| TestDeployPodmanRefusesAProgramOtherThanTheUnitsBeforeAnySecret | another program / a program that does not resolve / the program cannot be read | exit 1 after the unit is written and its ExecStart program read: podman.cli is not the unit's program (both real files named, the fix given), the unit's program cannot be resolved, or its read fails; the error says no secret was created and nothing was started, and the recorded calls hold no secret command and no start or restart |
+| TestStatusAllAndNamedReadsFailActionably | the docker find cannot list / nothing on docker matches any key | exit 1 with "listing containers:" when the listing fails, and an error naming the label, the name part and the image when no container matches |
+| TestStatusAllAndNamedReadsFailActionably | the named pods cannot be read | a refused `get pods` for named pods is exit 1 with "listing pods:" |
+| TestIndexNeedsTheListOfInstances | logs / status | `--pod 0` where the deployment's pods cannot be read is exit 1 saying the index needed the list of instances and why listing failed |
+| TestLifecycleRefusesUnsafeNamesBeforeAnyCommand | kubernetes.name / kubernetes.namespace / docker.name / podman.name | an unsafe name in the env file is exit 2 naming the key, with no command run |
 | TestStatusAllWithNoMatchIsActionable | - | an empty search names the image it looked for, since there is no env.yaml in play to point at |
 | TestStatusApplicationViewRunsTheScriptAndRendersItsFacts | - | the exact application block: the unchanged banner, values aligned in one column, right-aligned workflow ids, and no container table |
 | TestStatusApplicationDetailsAddsTheEnrichmentLines | - | both levels run the script with `--raw`; `--details` adds `--details` and renders uptime/version/java/config/heap (raw bytes rendered to 412Mi of 1Gi) and the health components; the basic level runs it without the argument and renders none of them, even from a script that still prints them |
@@ -1788,7 +1710,7 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestStatusRejectsUnsafeUserBeforeAnyExec | 4 names | a `--user` carrying '/', '$', a space or a quote is rejected (exit 2) via validate.SafeActuatorUser before any exec, since the name reaches a sed address in the script |
 | TestStatusTargetValidationRejectsBadPodAndNamespace | bad pod name / bad namespace | an unsafe `--pod` or `--namespace` value is rejected (exit 2) via validate.SafeToken before any exec |
 | TestStatusManagementPortBounds | -1 / 65536 | an out-of-range `--management-port` is rejected (exit 2) before any exec |
-| TestStatusNoPodsFoundNamesTheSelector | - | discovery with nothing matching names the selector, the namespace, and `--pod` -- the things an operator would fix |
+| TestStatusNoPodsFoundNamesTheSelector | - | discovery with nothing matching names the deployment, the namespace, and `--pod` -- never a selector, and never claims which of "no pods" or "no such deployment" it is |
 | TestNewProgressPicksOneRendering | watch beats verbose and a terminal | `--watch` owns the screen, so its redraw wins over both `--verbose` and a terminal, and the run reports no steps at all |
 | TestNewProgressPicksOneRendering | verbose prints without a terminal | `--verbose` is an explicit request, so the step lines are printed into a pipe too -- a `2>steps.log` capture is the point of the flag |
 | TestNewProgressPicksOneRendering | a terminal gets the spinner | the default rendering, chosen only from stderr being a character device, since an in-place rewrite means nothing in a file |
@@ -1876,13 +1798,12 @@ The `logs` verb shares status's platform resolution and instance discovery (inst
 | TestLogsPlatformMenuWhenSeveralSectionsArePresent | - | an env.yaml with two platform sections cannot resolve itself, so the menu decides; the answer picks the binary and the deployment selector/namespace discovery uses |
 | TestLogsPlatformFlagSkipsTheMenu | - | `--platform` is the first step of the resolution order, so it wins before the prompter is consulted, and the instance still comes from that section |
 | TestLogsWithoutEnvFileNeedsAnExplicitPlatform | - | the explicit-target exception: instance plus `--platform` needs no env.yaml, while without `--platform` the missing file is reported by name (exit 2) and nothing runs |
-| TestLogsNoInstancesFoundNamesTheFix | - | an empty discovery result carries the selector and namespace it used, plus `--pod`, since those are what the operator would change |
+| TestLogsNoInstancesFoundNamesTheFix | - | an empty discovery result carries the deployment and namespace it used, plus `--pod`, since those are what the operator would change |
 | TestLogsWithoutASectionToDiscoverFrom | kubernetes / docker / podman | exit 2: the discovery branch with nothing to work from, reached by naming an instance with the other platform's flag (`--container` on kubernetes, `--pod` on docker/podman); the error names the missing section and the way forward, and must *not* name `--all`, which logs does not have |
 | TestLogsPlatformWithNoSectionAtAllIsLoud | - | an env.yaml that parses but describes no platform cannot answer `--platform` either (exit 2), and says so naming all three sections before discovery is attempted |
 | TestLogsNamedPodIsNotPreChecked | - | a name is taken at its word: no `get pods <name>` precedes the read (and kubernetes asks no permission first: the read is the only call), and a pod that is not there is reported by the platform on the read itself |
 | TestReadVerbsAskKubernetesNoPermissionFirst | status / logs / cli | on kubernetes the first call is the read itself (get pods, logs, exec) and no can-i is ever asked, so a view-only operator is not turned away by a question; a refused read exits non-zero with the platform's own words |
 | TestLogsUsesTheSectionCommandOverride | - | logs reaches for the binary env.yaml names (oc, not kubectl) on every call, through the shared instanceCommand resolution |
-| TestLogsCommandFlagOverridesTheSection | - | `--command` wins over the section, and a binary outside the per-platform allowlist is refused by name before anything runs, with exit 2 |
 | TestLogsAllIsNotALogsFlag | - | `--all` searches by image and returns many, the one thing logs cannot do, so it is an unknown flag here rather than one accepted and then refused |
 | TestLogsPickerListsPasteableCommands | - | several discovered and none named: nothing is read, and the matching instances are listed on stdout in sorted order as commands carrying the flags already typed plus the resolved `--platform`, with the index range spelled out; exit 0 |
 | TestLogsOneDiscoveredInstanceIsJustRead | - | the picker is for ambiguity only, so a single match is read directly with no listing |
@@ -1924,10 +1845,10 @@ names-only teardown cases),
 
 | Test | Case | Verifies |
 |------|------|----------|
-| TestInstanceCommandResolution | override / section / default x kubernetes, docker, podman / nil env / unknown platform | the override wins; otherwise the section's command line from its client keys (kubernetes: cli, --kubeconfig with backslashes turned to `/`, --context; docker: cli, --context; podman: always podman); the defaults matter because a run can happen with no section at all (explicit targets); every entry is named, an override's by --command |
+| TestInstanceCommandResolution | kubeConfig and clientNotices: section / default x kubernetes, docker, podman / nil env | the kubernetes client keys (cli, contextFile with backslashes turned to `/`, context), docker's and podman's cli keys reach the clients' configs; a nil section is the defaults; a non-standard program is named in the notice |
 | TestInstanceNamespaceResolution | override / section / absent / nil env / docker / podman | the same three steps for the namespace, and that it stays empty on docker/podman, which have no such concept |
 | TestConfiguredInstanceName | docker / podman / each section absent / nil env | the single container name each engine section names, and that a missing-section error names the section that is absent rather than just reporting nothing found |
-| TestNoPodsFoundExplainsTheBranchItCameFrom | image search / selector / named pods | an empty result is explained in the terms of whichever discovery produced it, so a selector is never quoted back at someone who named pods directly |
+| TestNoPodsFoundExplainsTheBranchItCameFrom | image search / deployment / named pods | an empty result is explained in the terms of whichever discovery produced it, so a deployment is never quoted back at someone who named pods directly |
 | TestRemoveTeardownManifestOmitsTheNamespace | - | the invariant this pins: the manifest piped to `kubectl delete -f -` carries no Namespace, since deleting one cascades to every object inside it including workloads this tool never deployed; the namespace goes by its own `delete namespace <ns> --ignore-not-found` with no stdin, only after the occupancy check and the permission probe passed |
 | TestMinimalEnvKubernetesVerbs | remove / start / stop / restart; status, logs, cli | an env.yaml holding only kubernetes.name and namespace: remove --no-prompt, start, stop and restart exit 0 with their ok line, and status, logs and cli load through resolveInstanceSession with no error |
 | TestMinimalEnvDockerVerbs | remove / start / stop / restart; status, logs, cli | the same with only docker.name |
@@ -1950,6 +1871,7 @@ names-only teardown cases),
 | TestRemoveNoPromptNeverRemovesAnOccupiedNamespace | - | the invariant: no flag removes a namespace still holding someone else's work. `--no-prompt` approves the questions, never a cascade -- the occupancy check runs first and an occupant of any kind ends it, silently or not |
 | TestRemovePlainRunChecksTheNamespace | - | a plain remove with no flags lists the namespace, probes the delete permission and asks both questions -- teardown, then namespace |
 | TestRemoveNamespaceRefusesClusterNamespaces | default / kube-system / kube-public / kube-node-lease | refused before the occupancy listing even runs, so no emptiness result can authorise deleting one |
+| TestRemoveNamespaceProbeArgvIsReadOnlyAndNamesOnly | - | the occupancy query is two quiet reads (the listable kinds, then every object of them in the namespace) through a template printing metadata alone, never JSON, so no Secret or ConfigMap value leaves kubectl |
 | TestRemoveNamespaceProbeFailureLeavesItAlone | - | a failed listing leaves the namespace in place and says so, exit 0; a namespace is not worth deleting on a guess |
 | TestRemoveFailedTeardownSkipsTheNamespace | - | a failed teardown never probes or deletes the namespace: whatever did not come down is still in there |
 | TestOwnedObjectsCoverEverythingThisReleaseCreates | every key stated / their-creds and their-pull / the derived names as existing | the safety net behind the occupancy check: a file stating every key that makes an object gives all seven, with their kinds, under the names deploy gives them; objects merely referenced (existing:, libs.pvc.existing) are *not* ours, nor is a derived name stated as existing -- the operator manages them and their presence is a real reason to keep the namespace |
@@ -1957,7 +1879,6 @@ names-only teardown cases),
 | TestRemoveKubernetesSeamRejectsUnsafeCommand | - | a remove whose command the guard refuses exits 2 with nothing run: the namespace gate takes the argv the command was guarded into, so there is no second path around the allowlist |
 | TestRemoveNamespaceUnreadableProbeLeavesItAlone | not JSON / no items (`{}`) / empty | a listing that cannot be read, has no items, or came back empty is an error from nsgate.Occupants and the namespace is kept with a warning naming why -- it must never read as "empty" and authorise the delete |
 | TestRemoveNamespaceNonTTYKeepsItNamingTheFlag | - | the namespace question with no terminal keeps the namespace with a warning that names `--no-prompt` and exits 0 -- the gate never fails a remove that succeeded; nothing is deleted |
-| TestRemoveNamespaceProbeArgvIsOneQuery | - | one nsgate.List call listing every kind whose loss would matter, in the namespace being considered |
 | TestRemoveNamespaceDiscountsWhatTheReleaseOwnsByKind | owned set with the credentials Secret / the Deployment alone | the objects the remove deleted are passed with their kinds: those and the ReplicaSet and Pod the Deployment owns do not count, but a ConfigMap that merely shares the Deployment's name does; an object of ours not in the set (the ConfigMap, the credentials Secret) is an occupant |
 | TestRemoveNamespaceAsksThePermissionBeforeTheQuestion | refused / unanswered | `auth can-i delete namespaces` runs after the listing and before the prompt, so nobody is asked a question that would be refused; a refusal or no answer keeps the namespace with a warning and exit 0 |
 | TestRemoveNamespaceDeleteOutcome | deleted / delete fails | a confirmed delete reports "ok: remove namespace kubernetes"; a failed delete is a warning that keeps the namespace, exit 0, with neither an ok nor an error line |
@@ -1995,4 +1916,30 @@ names-only teardown cases),
 | TestResolveOneIndexRules | plain name / name that is digits / in-range index / unknown name / past the end | an exact name always wins over the index reading, a digit run in range selects positionally, an unknown name passes through for discovery to judge, and one past the end names how many matched and the valid range |
 | TestSortIsByNameThenNamespace | - | the order an index selects into, for both instanceRef and statusreport.Instance: by name, tie-broken on namespace for a cross-namespace status `--all` where two deployments run pods of the same name |
 | TestNamingHintIsVerbAware | status/logs/cli x kubernetes/docker/podman | a hint never names a flag the verb it came from does not accept: status offers `--all`, logs and cli have no such flag |
+| TestCommandFlagsAreGoneAndDeleteNamespaceIsRemoveOnly | - | `--allow-command` and `--command` are in no verb's flag list or completion; `--delete-namespace` is offered by remove alone |
+| TestLifecycleNamesANonStandardCLIAndRefusesAWrapper | - | `kubernetes.cli: /opt/bin/kubectl` prints the info line "kubernetes.cli: running /opt/bin/kubectl in place of kubectl" and runs it; `sudo` is refused with exit 2 |
+| TestLifecycleVerbsTakeNoCommandFlags | - | start, stop, restart, deploy and remove refuse `--allow-command` and `--command` as unknown flags, exit 2 |
+| TestClientNoticesNameEachKeyOfThePlatform | standard / non-standard per platform | one notice line per client key of the run's platform, worded by the module, none for the standard program |
+| TestCliKeysRefuseEscalatorsAndMultiWordCommands | 5 rows | a privilege-escalation wrapper, a flag, a relative path and several words in a `cli` key are refused with exit 2 before any command runs |
+| TestCliKeysTakeAnyProgramAndSayWhich | 8 rows | a bare name or an absolute path in kubernetes.cli, docker.cli and podman.cli runs as written and prints the `info:` line once |
+| TestCommandFlagsAreGone | 10 verbs x 2 flags | `--allow-command` and `--command` are unknown flags on every verb: exit 2 and the runner unused |
+| TestConfirmInstallWaysOut | approved / no terminal / y / YES / n / blank | the status script install: `--install` approves unasked; no terminal is an error naming "pass --install"; y and YES install, n and blank decline |
+| TestReadVerbsPrintTheClientNoticeOnce | - | status, logs and cli print the client notice once per run and run the program as written |
+| TestRemovedCommandFlagsAreUnknownFlags | 6 rows | `--command` and `--allow-command` on status, logs and cli give exit 2 and run nothing |
+| TestRemoveNamespaceGateDecisions | 7 rows | nsgate.Decide at the tool level: no terminal, `--no-prompt` alone, both flags with and without a terminal, asked at a terminal, `--delete-namespace` alone at a terminal |
+| TestRemoveNamespaceQuestionsHaveTheirOwnWayOut | yes never answered / name never typed | each question of the gate that cannot be answered is an error naming "pass --no-prompt --delete-namespace instead" |
+| TestRemoveNoPromptDeleteNamespaceRemovesAnEmptyNamespace | - | `--no-prompt --delete-namespace` deletes an empty namespace after the read, occupant and permission checks, asking nothing |
+| TestStatusAllFallsBackToTheNamespaceWhenEveryNamespaceIsRefused | forbidden / no namespace / other error | a refused every-namespace listing warns and finds in the env file's namespace; with none to fall back on, or any other error, it does not |
+| TestStatusAllFindsByAnyOfThreeKeys | label / name part / image name | kubernetes `--all` keeps a pod carrying the ownership label, a name holding the stem, or the image's own name, and uses no selector |
+| TestStatusAllFindsContainersByAnyOfThreeKeys | - | docker/podman `--all` lists by name and image and by label, and merges the answers without repeats |
+| TestStatusComponentSecretsAreReadAsNamesOnly | - | a Secret component is read with `-o name` and shown present or MISSING; no Secret JSON is read |
+| TestStatusContainerDetailsTopFailureNamesTheNamespace | - | a failed top of one namespace is a note naming it, and the other namespaces are still sampled |
+| TestStatusPodsByNameEmptyAndRefused | empty / refused / no namespace | pods come from the deployment name; an empty list says "no pods found for deployment/<name>", a refusal is reported, and no namespace is a usage error |
+| TestStatusPodsComeFromTheDeploymentNameNotASelector | - | status finds pods with `get pods -o name` and then `get pods <names> -o json`; no `-l` or `app=` is ever used |
+| TestStatusTopIsReadOneNamespaceAtATime | - | top is one call per namespace of the found pods |
+| TestDeployPodmanRunningContainerDifferingAsksAndRestarts | 6 rows | a running container whose digest label or secret IDs differ from the unit and the store (other digest, none, replaced ID, secret gone, ID read fails, inspect fails) counts as changed: asks, then reloads and restarts |
+| TestDeployPodmanRunningContainerDifferingNonTTYAndNoPrompt | - | the same running-container difference fails fast without a terminal naming "pass --no-prompt", and `--no-prompt` approves it |
+| TestRemoveDeleteNamespaceOffKubernetesIsRefused | - | `--delete-namespace` on a docker or podman remove is a usage error |
+| TestRemoveDockerComposeDownCarriesTheProject | - | the compose down reads the module's teardown file on stdin and carries `-p <project>` |
+| TestRemoveNamespaceGate | 6 rows | the namespace gate end to end: keep, ask yes then the typed name, a wrong name keeps it, delete |
 

@@ -211,101 +211,22 @@ func TestApplyPodmanDefaultsOverrideWins(t *testing.T) {
 	}
 }
 
-// TestSectionCommand pins the command line the runner runs until the module's
-// clients take the client keys over: each word of the cli, then --kubeconfig
-// and --context, each only when stated, with a Windows file path's backslashes
-// turned to '/'. Every value is one argv entry named by its key -- a context
-// file holding a space stays one entry and is never split again.
-func TestSectionCommand(t *testing.T) {
-	for _, c := range []struct {
-		name, cli, file, context string
-		argv, keys               []string
-	}{
-		{"cli", "kubectl", "", "", []string{"kubectl"}, []string{"kubernetes.cli"}},
-		{"kubeconfig", "oc", "/home/u/.kube/prod", "",
-			[]string{"oc", "--kubeconfig", "/home/u/.kube/prod"},
-			[]string{"kubernetes.cli", "kubernetes.contextFile", "kubernetes.contextFile"}},
-		{"Windows path", "kubectl", `C:\Users\u\.kube\config`, "",
-			[]string{"kubectl", "--kubeconfig", "C:/Users/u/.kube/config"},
-			[]string{"kubernetes.cli", "kubernetes.contextFile", "kubernetes.contextFile"}},
-		{"path with a space", "kubectl", "/home/u/my kube/config", "",
-			[]string{"kubectl", "--kubeconfig", "/home/u/my kube/config"},
-			[]string{"kubernetes.cli", "kubernetes.contextFile", "kubernetes.contextFile"}},
-		{"context", "kubectl", "", "prod", []string{"kubectl", "--context", "prod"},
-			[]string{"kubernetes.cli", "kubernetes.context", "kubernetes.context"}},
-		{"both", "kubectl", "/k/config", "prod",
-			[]string{"kubectl", "--kubeconfig", "/k/config", "--context", "prod"},
-			[]string{"kubernetes.cli", "kubernetes.contextFile", "kubernetes.contextFile", "kubernetes.context", "kubernetes.context"}},
-		{"words of the cli", "lima kubectl", "", "", []string{"lima", "kubectl"}, []string{"kubernetes.cli", "kubernetes.cli"}},
-	} {
-		got := SectionCommand("kubernetes", c.cli, c.file, c.context)
-		if !slices.Equal(got.Argv, c.argv) || !slices.Equal(got.Keys, c.keys) {
-			t.Errorf("%s: SectionCommand = %q named %q, want %q named %q", c.name, got.Argv, got.Keys, c.argv, c.keys)
-		}
-	}
-}
-
-// TestOverrideCommand pins a --command value as a command line: split on
-// whitespace, every entry named by the flag, and String joins it back. A blank
-// value is no entry, with the flag kept as its one key for the guard to name.
-func TestOverrideCommand(t *testing.T) {
-	got := OverrideCommand("--command", " lima  podman ")
-	if !slices.Equal(got.Argv, []string{"lima", "podman"}) || !slices.Equal(got.Keys, []string{"--command", "--command"}) {
-		t.Errorf("OverrideCommand = %q named %q, want [lima podman] named --command", got.Argv, got.Keys)
-	}
-	if got.String() != "lima podman" {
-		t.Errorf("String() = %q, want %q", got.String(), "lima podman")
-	}
-	if empty := OverrideCommand("--command", "  "); len(empty.Argv) != 0 || !slices.Equal(empty.Keys, []string{"--command"}) {
-		t.Errorf("a blank value is no entry named by the flag, got %q named %q", empty.Argv, empty.Keys)
-	}
-}
-
-// TestSectionCommandLines pins each section's command line: docker's cli
-// (docker when unset) with its context, podman always podman, and kubernetes'
-// cli (kubectl when unset) with its context file and context. Each is nil-safe.
-func TestSectionCommandLines(t *testing.T) {
-	var nd *Docker
-	var np *Podman
-	var nk *Kubernetes
-	e, err := ParseEnv([]byte(`docker:
-  context: remote
-podman:
-  rootful: true
-kubernetes:
-  cli: oc
-  contextFile: /k/config
-  context: prod
-`))
+// TestParseEnvPodmanCLI pins that podman.cli decodes into the section, beside
+// the module's own keys, and stays empty when unstated.
+func TestParseEnvPodmanCLI(t *testing.T) {
+	e, err := ParseEnv([]byte("podman:\n  cli: lima podman\n  rootful: true\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range []struct {
-		what string
-		got  Command
-		want string
-	}{
-		{"nil docker", nd.CommandLine(), "docker"},
-		{"nil podman", np.CommandLine(), "podman"},
-		{"nil kubernetes", nk.CommandLine(), "kubectl"},
-		{"zero docker", (&Docker{}).CommandLine(), "docker"},
-		{"zero kubernetes", (&Kubernetes{}).CommandLine(), "kubectl"},
-		{"docker", e.Docker.CommandLine(), "docker --context remote"},
-		{"podman", e.Podman.CommandLine(), "podman"},
-		{"kubernetes", e.Kubernetes.CommandLine(), "oc --kubeconfig /k/config --context prod"},
-	} {
-		if c.got.String() != c.want {
-			t.Errorf("%s CommandLine() = %q, want %q", c.what, c.got.String(), c.want)
-		}
-		if len(c.got.Keys) != len(c.got.Argv) {
-			t.Errorf("%s CommandLine() names %d entries of %d", c.what, len(c.got.Keys), len(c.got.Argv))
-		}
+	if p := e.Podman; p.CLI != "lima podman" || !p.Rootful {
+		t.Errorf("podman = cli %q rootful %v, want the written lima podman and true", p.CLI, p.Rootful)
 	}
-	if k := e.Docker.CommandLine().Keys; !slices.Equal(k, []string{"docker.cli", "docker.context", "docker.context"}) {
-		t.Errorf("docker CommandLine() keys = %q", k)
+	e, err = ParseEnv([]byte("podman:\n  name: c\n"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if k := np.CommandLine().Keys; !slices.Equal(k, []string{"podman"}) {
-		t.Errorf("podman CommandLine() keys = %q, want the section", k)
+	if e.Podman.CLI != "" {
+		t.Errorf("an unstated podman.cli = %q, want empty", e.Podman.CLI)
 	}
 }
 

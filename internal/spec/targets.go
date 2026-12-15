@@ -7,12 +7,9 @@ import (
 	"github.com/hafio/go-deploy-utility/envblock"
 )
 
-// The CLI each target section runs: docker.cli when unset, and podman, which
-// has no client key. kubernetes.cli's is DefaultKubeCommand.
-const (
-	DefaultDockerCommand = "docker"
-	DefaultPodmanCommand = "podman"
-)
+// DefaultDockerCommand is docker.cli when unset. kubernetes.cli's is
+// DefaultKubeCommand; podman.cli stays empty and the module's client says podman.
+const DefaultDockerCommand = "docker"
 
 // DefaultPullPolicy is docker.imagePullPolicy and podman.imagePullPolicy when
 // unset: pull the image only when the host does not hold it. The module's
@@ -145,7 +142,6 @@ type ContainerResources struct {
 // Docker is the parsed docker section of env.yaml: the module's keys (cli,
 // compose, context, projectName, name, restart, imagePullPolicy, runAs,
 // readOnlyRoot), its network and resources blocks, and the tool's own libs.
-// Deploy runs the command line CommandLine builds, with compose appended.
 //
 // There is no secrets: or stores: block: credentials are derived from the
 // config's own credential fields and delivered as compose secrets, and the
@@ -162,94 +158,16 @@ type Docker struct {
 // name, restart, imagePullPolicy, runAs, readOnlyRoot), its network and
 // resources blocks, and the tool's own libs. generate renders a .container
 // quadlet unit; deploy/remove install and tear that same unit down via
-// systemctl. The program is always podman: the section has no client key.
+// systemctl.
+//
+// podman.cli (envblock.Podman.CLI) is the program the tool's own calls run (secrets,
+// inspect, logs, ps, the version floor), empty for podman. Systemd starts the unit
+// with the podman its generator belongs to, whatever this names.
 type Podman struct {
 	envblock.Podman `yaml:",inline"`
 	Network         envblock.Network   `yaml:"network"`
 	Resources       ContainerResources `yaml:"resources"`
 	Libs            *LibsMount         `yaml:"libs"`
-}
-
-// Command is a command line as argv entries, each with the env.yaml key (or the
-// flag) it came from: Keys[i] is where Argv[i] was written, which the command
-// guard's messages name in place of an argv index. A flag given with no entry
-// at all is the one exception: no argv, and the flag as the one key, so the
-// guard's empty-command refusal names the flag (OverrideCommand).
-type Command struct {
-	Argv []string
-	Keys []string
-}
-
-// String is the command line as one line, for a message or a test. It is never
-// split again: the runner takes Argv.
-func (c Command) String() string { return strings.Join(c.Argv, " ") }
-
-// SectionCommand builds a section's command line from its client keys -- until
-// the module's clients take those keys over (step 3 of the adoption round): each
-// word of cli, then --kubeconfig with the context file and --context with the
-// context, each when stated. section is the key prefix the entries are named by
-// ("kubernetes", "docker"). Every value stays one argv entry, so a path holding
-// a space is never torn apart (the guard then refuses it as one argument). A
-// backslash in the file, as a Windows path writes it, becomes '/', which every
-// CLI reads the same and the command guard accepts.
-func SectionCommand(section, cli, contextFile, context string) Command {
-	var c Command
-	add := func(key string, args ...string) {
-		for _, a := range args {
-			c.Argv = append(c.Argv, a)
-			c.Keys = append(c.Keys, key)
-		}
-	}
-	add(section+".cli", strings.Fields(cli)...)
-	if contextFile != "" {
-		add(section+".contextFile", "--kubeconfig", strings.ReplaceAll(contextFile, `\`, "/"))
-	}
-	if context != "" {
-		add(section+".context", "--context", context)
-	}
-	return c
-}
-
-// OverrideCommand is the value of a command-line flag that replaces a section's
-// command line (status, logs and cli's --command): split on whitespace, every
-// entry named by the flag. A value with no entry is no argv and the flag as the
-// one key, so the guard says the flag is empty, not a cli key the platform may
-// not have (podman has none).
-func OverrideCommand(flag, line string) Command {
-	var c Command
-	for _, a := range strings.Fields(line) {
-		c.Argv = append(c.Argv, a)
-		c.Keys = append(c.Keys, flag)
-	}
-	if len(c.Argv) == 0 {
-		c.Keys = []string{flag}
-	}
-	return c
-}
-
-// CommandLine is the docker command line: docker.cli (docker when unset), with
-// --context when docker.context is stated. docker.compose takes effect with the
-// module's client (step 3); until then the runner appends the compose
-// subcommand to this line. Nil-safe.
-func (d *Docker) CommandLine() Command {
-	if d == nil {
-		return SectionCommand("docker", DefaultDockerCommand, "", "")
-	}
-	return SectionCommand("docker", orDefault(d.CLI, DefaultDockerCommand), "", d.Context)
-}
-
-// CommandLine is the podman command line: always podman, which no key names, so
-// its one entry is named by the section. Nil-safe.
-func (p *Podman) CommandLine() Command {
-	return Command{Argv: []string{DefaultPodmanCommand}, Keys: []string{"podman"}}
-}
-
-// orDefault returns v, or def when v is empty.
-func orDefault(v, def string) string {
-	if v == "" {
-		return def
-	}
-	return v
 }
 
 // PortText writes one network.ports entry the way the compose file and the

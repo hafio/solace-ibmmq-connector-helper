@@ -281,6 +281,7 @@ Every other string key, and what validate does with `${X}` in it. In a key,
 | `docker.resources.cpu` | refused |
 | `docker.resources.cpuset` | refused |
 | `docker.libs.dir` | refused |
+| `podman.cli` | refused |
 | `podman.name` | refused |
 | `podman.restart` | refused |
 | `podman.imagePullPolicy` | refused |
@@ -979,7 +980,7 @@ and `deploy`, every problem listed.
 
 | Key | Platforms | Meaning |
 |---|---|---|
-| `cli` | docker, kubernetes | the program the tool runs: `docker` (default); `kubectl` (default) or `oc`. podman has no `cli`: the program is always `podman` |
+| `cli` | all | the program the tool runs, any single program: a bare name or an absolute path. Default `docker` (docker), `podman` (podman), `kubectl` (kubernetes; `oc` and other kubectl-compatible programs are taken as they are) |
 | `context` | docker, kubernetes | the docker context or kubeconfig context every command runs against, passed as `--context`; optional |
 | `contextFile` | kubernetes | the kubeconfig file, passed as `--kubeconfig`; optional. A leading `~` is expanded |
 | `name` | all | the instance name, a DNS label (docker and podman default to `connector`; kubernetes requires it). Every object the tool creates is named after it, and `status`, `logs` and `cli` find instances by it |
@@ -988,15 +989,31 @@ and `deploy`, every problem listed.
 | `libs` | all | where the IBM MQ jars come from; fill with `download jar mq` ([operations.md](operations.md#10-download-jar)) |
 
 The command line is `<cli> [--kubeconfig <contextFile>] [--context <context>]`,
-run as an argv slice, never through a shell. The shared module holds `cli` to
-its list and `context` and `contextFile` to their grammar (neither may start
-with `-`), and the command guard checks every token against a safe charset:
-valid UTF-8, no whitespace, control or invisible characters, no shell
-metacharacters. A backslash in `contextFile` is written as `/`, and an embedded
-`~` (`C:/RUNNER~1/config`) is accepted. There is no place for another binary or
-for a privilege-escalation wrapper (`sudo`, `doas`, `su` and the like): run
-`sudo solmq-conn-util ...` instead, so the privilege belongs to one invocation
-you chose.
+run as an argv slice, never through a shell. A `cli` is any single program: a
+bare name or an absolute path, with no whitespace, shell or control character
+(U+0085 included) and no leading `-`. The arguments stay the platform's:
+kubectl or oc style on kubernetes, docker or podman style on the others.
+Nothing is approved and no flag overrides it. When the program is not the
+standard one the tool prints an info line once per run, for example
+`kubernetes.cli: running /opt/bin/kubectl in place of kubectl`. `context` and
+`contextFile` keep their grammar (neither may start with `-`). A backslash in
+`contextFile` is written as `/`, and an embedded `~` (`C:/RUNNER~1/config`) is
+accepted. A privilege-escalation wrapper (`sudo`, `doas`, `su` and the like) is
+still refused as a `cli`: run `sudo solmq-conn-util ...` instead, so the
+privilege belongs to one invocation you chose.
+
+On podman, `podman.cli` reaches only the tool's own calls: secrets, inspect,
+ps, stats, the version floor and info. systemd starts a quadlet unit with the
+podman its generator belongs to, never with this program, so `podman.cli` must be
+that same podman: a program that is another file would create secrets in another
+store, or pass the 5.3 floor while systemd runs an older podman. `deploy` checks
+it: after it writes the unit and reloads systemd it reads the program the unit
+runs (`systemctl show -p ExecStart`), resolves both to real files (PATH, then
+links) and, when they differ, stops with an error naming both and the fix, before
+any secret is created and before anything is started (the unit is already
+written). A wrapper script is another file and is refused too. Leave `podman.cli`
+unset unless it is that podman. `validate` checks the key's own grammar only,
+since there is no unit yet.
 
 No section takes a `secrets:` block for application credentials (kubernetes
 takes one for how they are delivered), and none configures in-container paths.
@@ -1121,6 +1138,7 @@ on purpose, create it yourself and reference it with `libs.pvc.existing`.
 ```yaml
 docker:
   cli: docker
+  compose: plugin                # or standalone (docker-compose)
   context: build-host            # optional; --context
   name: solmq-connector
   projectName: solace-ibmmq-connectors   # the compose project
@@ -1141,7 +1159,7 @@ docker:
 | Key | Meaning |
 |---|---|
 | `cli`, `context` | the command line ([section 9.1](#91-keys-common-to-every-platform)). `context` cannot be used with `compose: standalone` |
-| `compose` | how compose runs: `plugin` or `standalone`; unset is the default. Checked now, used later: until then the tool runs `docker compose` |
+| `compose` | how compose runs: `plugin` (`docker compose`, the default) or `standalone` (`docker-compose`); takes effect on `deploy` and `remove` |
 | `projectName` | the compose project, emitted as the file's `name:`; default `solace-ibmmq-connectors`. Lower-case letters, digits, `_` and `-`, starting with a letter or digit. `status` reads it back off the container and flags a mismatch |
 | `name` | the container name, a DNS label; default `connector` |
 | `restart` | compose's words: `no`, `always` (default), `on-failure`, `on-failure:<n>`, `unless-stopped` |
@@ -1192,6 +1210,7 @@ Notes:
 
 ```yaml
 podman:
+  cli: podman                    # optional; the tool's own calls only, never systemd's
   name: solmq-connector
   restart: always                # systemd's words; this is the default
   runAs: "1000:0"
@@ -1210,6 +1229,7 @@ podman:
 
 | Key | Meaning |
 |---|---|
+| `cli` | the program for the tool's own podman calls ([section 9.1](#91-keys-common-to-every-platform)); default `podman`. systemd runs the unit with its own podman, not this one |
 | `rootful` | `false` by default: podman is deployed rootless, as the user running `deploy`, with no `sudo`. `true` deploys the rootful engine and needs root. A non-root user setting it is refused, and so is root without it (exit 2, nothing runs): deploying on behalf of a rootless user is not built yet, so run as that user itself |
 | `name` | the container name, a DNS label; default `connector` |
 | `restart` | systemd's `Restart=` values: `no`, `always` (default), `on-success`, `on-failure`, `on-abnormal`, `on-abort`, `on-watchdog`. Compose's `unless-stopped` is an error |
@@ -1245,8 +1265,8 @@ every selected store are loaded into podman's secret store and mounted back by
   for your own account when it is off, so the unit survives logout and starts at
   boot. A refused enable ends the deploy with `sudo loginctl enable-linger
   <user>` for an administrator to run.
-- `deploy` resolves everything first, loads the secrets, deletes the ones the
-  spec no longer mounts, writes the unit, reloads systemd, then starts a stopped
+- `deploy` resolves everything first, loads the secrets, deletes every one the
+  previous unit mounted that the new unit does not, writes the unit, reloads systemd, then starts a stopped
   unit or restarts a running one. `remove` stops the unit, removes it, then
   removes the secrets by name ([section 9.6](#96-what-remove-deletes)).
 - Secrets hold 1 to 511999 bytes; an empty or larger store is refused.
@@ -1344,6 +1364,11 @@ Each name `remove` puts on a command line, the namespace and on docker
 `projectName` are checked before it asks for confirmation. A credential stated only in a workflow file is not seen: on
 kubernetes the credentials Secret then stays, and keeps the namespace; on
 podman the deployed unit still names its secret while the unit is there.
+
+A secret an earlier file created and the current one no longer names is not looked
+for, so it stays, except what `remove` already removes on podman (above). Remove it by
+hand: `podman secret rm <name>` on podman, `kubectl delete secret <name> -n <namespace>`
+on kubernetes.
 
 ## 10. Secrets
 

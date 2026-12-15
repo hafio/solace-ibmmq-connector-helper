@@ -32,14 +32,16 @@ import (
 
 	"github.com/hafio/go-deploy-utility/abbrev"
 	"github.com/hafio/go-deploy-utility/confirm"
+	"github.com/hafio/go-deploy-utility/containerart/quadlet"
 	"github.com/hafio/go-deploy-utility/containercli"
-	"github.com/hafio/go-deploy-utility/execguard"
 	"github.com/hafio/go-deploy-utility/exitcode"
+	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/notice"
 	"github.com/hafio/go-deploy-utility/podman"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/systemd"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/dockergen"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/examples"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
@@ -517,21 +519,21 @@ func genPodman(envPath, out string) int {
 // and threading it as a fourth argument through all three would put a
 // kubernetes-only concern in the docker and podman signatures.
 //
-// approvals carries the operator's repeatable --allow-command values, already
-// checked by execguard.Approve (the zero value when the flag was not given).
+// deleteNamespace is remove's --delete-namespace. With noPrompt it deletes the
+// namespace without asking, once the gate's checks pass; without it the questions
+// are asked at a terminal either way.
 type actionOpts struct {
-	action    string
-	envPath   string
-	approvals execguard.Approvals
-	// noPrompt skips the questions: both a teardown asks (the confirmation and,
-	// when the namespace turns out to be empty, whether to remove it too) and the
-	// one a docker or podman deploy asks before it restarts or recreates a
-	// running service.
+	action  string
+	envPath string
+	// noPrompt skips the questions: the teardown confirmation and the one a docker
+	// or podman deploy asks before it restarts or recreates a running service. It
+	// no longer deletes a namespace: that takes deleteNamespace as well.
 	//
 	// It cannot authorise more than that. A namespace holding anything this
-	// release does not own is never removed, with or without this set -- the
+	// release does not own is never removed, with or without these set -- the
 	// occupancy check runs first and an occupant of any kind ends it.
-	noPrompt bool
+	noPrompt        bool
+	deleteNamespace bool
 	// host and prompter are the run's, carried here so the three targets keep
 	// one signature: only podman reads the host, and only the paths that ask a
 	// question read the prompter.
@@ -569,15 +571,14 @@ func runAction(action string, args []string, a app) int {
 	fs := verbFlagSet(action)
 	env := envFlag(fs)
 	platform := platformFlag(fs)
-	allow := allowCommandFlag(fs)
 	noPrompt := noPromptFlag(fs)
+	delNS := new(bool)
+	if action == runner.ActionRemove {
+		delNS = deleteNamespaceFlag(fs)
+	}
 	pos, err := collectFlagsAndDirs(fs, args)
 	if err != nil {
 		return flagExit(action, err)
-	}
-	approvals, aerr := approvalsFrom(*allow)
-	if aerr != nil {
-		return usageExit(aerr)
 	}
 	if len(pos) > 0 {
 		if contains(platformNames, pos[0]) {
@@ -601,6 +602,13 @@ func runAction(action string, args []string, a app) int {
 	if action == runner.ActionDeploy && platformName == validate.PlatformKubernetes && *noPrompt {
 		return usageExit(fmt.Errorf("%s has no effect on a kubernetes deploy, which asks nothing (kubectl apply and the rollout decide); leave it off", noPromptFlagName))
 	}
+	// Likewise a flag that would do nothing: only kubernetes has a namespace to delete.
+	if *delNS && platformName != validate.PlatformKubernetes {
+		return usageExit(fmt.Errorf("%s has no effect on a %s remove, which has no namespace to delete; leave it off", deleteNamespaceFlagName, platformName))
+	}
+	// Which program each client runs, when it is not the standard one: said once, before
+	// the first client runs.
+	noteClients(platformName, e)
 	// What remove reads from the file is held before the question, so a file
 	// it would refuse is refused without asking (checkRemoveNames).
 	if action == runner.ActionRemove {
@@ -624,12 +632,12 @@ func runAction(action string, args []string, a app) int {
 		}
 	}
 	opts := actionOpts{
-		action:    action,
-		envPath:   *env,
-		approvals: approvals,
-		noPrompt:  *noPrompt,
-		host:      a.host,
-		prompter:  a.prompter,
+		action:          action,
+		envPath:         *env,
+		noPrompt:        *noPrompt,
+		deleteNamespace: *delNS,
+		host:            a.host,
+		prompter:        a.prompter,
 	}
 	if action == runner.ActionRemove {
 		return removeTargets[platformName](opts, e, a.r)
@@ -637,19 +645,30 @@ func runAction(action string, args []string, a app) int {
 	return actTargets[platformName](opts, a.r)
 }
 
-// preflight runs the read-only probes (runner.Preflight) before any
-// generate-write or mutating exec: the engine's info on docker and podman, and on
-// kubernetes each of probes (runner.KubernetesProbes), the writes the command is
-// about to make. On failure it reports the probe's output and wrapped error (which
-// already names the platform and says what to do) and the caller must stop without
-// writing or executing anything further.
-//
-// rootless is whether a podman deployment runs rootless, which picks the hint the
-// failure carries; it is false on every other platform.
-func preflight(r gdurunner.Runner, action, platform string, command spec.Command, rootless bool, probes []rbac.Probe, approvals execguard.Approvals) (code int, ok bool) {
-	out, err := runner.Preflight(bg(), r, platform, command, rootless, probes, approvals)
+// preflight runs the read-only probes before any generate-write or mutating exec: the
+// engine's info on docker and podman (cc), and on kubernetes each of probes
+// (runner.KubernetesProbes) through kc, the writes the command is about to make, the first
+// refusal stopping it. On failure it reports what out holds (nil is none) and the error,
+// which already says what to do, and the caller must stop without writing or executing
+// anything further. kc is nil off kubernetes and cc is nil on it.
+func preflight(action, platform string, kc *kube.Client, cc *containercli.Client, probes []rbac.Probe, out *capture) (code int, ok bool) {
+	var err error
+	if platform == validate.PlatformKubernetes {
+		for _, p := range probes {
+			if _, perr := rbac.Run(bg(), kc, p); perr != nil {
+				err = fmt.Errorf("preflight failed for %s: %w", platform, perr)
+				break
+			}
+		}
+	} else {
+		_, err = cc.Info(bg())
+	}
 	if err != nil {
-		return report(action, platform, out, err), false
+		text := ""
+		if out != nil {
+			text = out.String()
+		}
+		return report(action, platform, text, err), false
 	}
 	return exitcode.OK, true
 }
@@ -658,15 +677,15 @@ func preflight(r gdurunner.Runner, action, platform string, command spec.Command
 // check on docker and podman, nothing on kubernetes, which asks for no permission
 // ahead of a read (runner.KubernetesProbes). It reports whether a probe ran, so a
 // caller announces its step only when there is a call behind it.
-func preflightRead(r gdurunner.Runner, action, platform string, command spec.Command, rootless bool, approvals execguard.Approvals) (code int, ok bool) {
+func preflightRead(action, platform string, kc *kube.Client, cc *containercli.Client, out *capture) (code int, ok bool) {
 	if platform == validate.PlatformKubernetes {
 		return exitcode.OK, true
 	}
-	return preflight(r, action, platform, command, rootless, nil, approvals)
+	return preflight(action, platform, kc, cc, nil, out)
 }
 
 func actKubernetes(o actionOpts, r gdurunner.Runner) int {
-	action, envPath, approvals := o.action, o.envPath, o.approvals
+	action, envPath := o.action, o.envPath
 	req, e, envDir, err := loadEnv(envPath)
 	if err != nil {
 		return usageExit(err)
@@ -679,7 +698,6 @@ func actKubernetes(o actionOpts, r gdurunner.Runner) int {
 	var probes []gen.SecretProbe
 	var written []nsgate.Object
 	res := resolver(envDir)
-	res.Approvals = approvals
 	manifest, errs, warns := gen.GenerateKubernetes(req, res, gen.KubeOpts{OmitNamespace: true, Written: &written, Probes: &probes, Version: version})
 	printWarnings(warns)
 	if len(errs) > 0 {
@@ -687,9 +705,10 @@ func actKubernetes(o actionOpts, r gdurunner.Runner) int {
 	}
 	k := e.Kubernetes
 	ns := k.Namespace
-	base, berr := runner.ParseCommand(validate.PlatformKubernetes, k.CommandLine(), approvals)
-	if berr != nil {
-		return report(action, tgtKubernetes, "", berr)
+	out := &capture{}
+	kc, cerr := newKube(r, k, out)
+	if cerr != nil {
+		return errExit(cerr)
 	}
 	// Every probe of the command runs before its first write, the first refusal
 	// stopping it: the kinds the manifest writes, and persistentvolumes (cluster
@@ -698,11 +717,11 @@ func actKubernetes(o actionOpts, r gdurunner.Runner) int {
 	if kerr != nil {
 		return errExit(kerr)
 	}
-	if code, ok := preflight(r, action, validate.PlatformKubernetes, k.CommandLine(), false, kprobes, approvals); !ok {
+	if code, ok := preflight(action, validate.PlatformKubernetes, kc, nil, kprobes, out); !ok {
 		return code
 	}
 	if len(probes) > 0 {
-		perrs, pwarns := probeOperatorSecrets(r, e.Kubernetes, probes, approvals)
+		perrs, pwarns := probeOperatorSecrets(kc.With(nil, nil), k, probes)
 		for _, w := range pwarns {
 			fmt.Fprintln(os.Stderr, "warning:", w)
 		}
@@ -710,19 +729,19 @@ func actKubernetes(o actionOpts, r gdurunner.Runner) int {
 			return failAll(perrs)
 		}
 	}
-	if code, ok := ensureNamespace(r, base, k.CommandLine(), ns, approvals); !ok {
+	if code, ok := ensureNamespace(kc, ns, out); !ok {
 		return code
 	}
-	out, rerr := runner.Kubernetes(bg(), r, k.CommandLine(), action, manifest, approvals)
-	warnIfPVUnchanged(out)
+	_, rerr := kc.Apply(bg(), []byte(manifest))
+	warnIfPVUnchanged(out.String())
 	if rerr == nil {
-		out, rerr = waitForRollout(r, k, out, approvals)
+		rerr = waitForRollout(kc, k, out)
 	}
-	return report(action, tgtKubernetes, out, rerr)
+	return report(action, tgtKubernetes, out.Take(), rerr)
 }
 
 func actDocker(o actionOpts, r gdurunner.Runner) int {
-	action, envPath, approvals := o.action, o.envPath, o.approvals
+	action, envPath := o.action, o.envPath
 	req, e, envDir, err := loadEnv(envPath)
 	if err != nil {
 		return usageExit(err)
@@ -731,7 +750,6 @@ func actDocker(o actionOpts, r gdurunner.Runner) int {
 		return usageExit(fmt.Errorf("env.yaml has no docker: section to %s", action))
 	}
 	res := resolver(envDir)
-	res.Approvals = approvals
 	plan, errs, warns := gen.GenerateDocker(req, res)
 	printWarnings(warns)
 	if len(errs) > 0 {
@@ -762,11 +780,16 @@ func actDocker(o actionOpts, r gdurunner.Runner) int {
 	if serr != nil {
 		return usageExit(serr)
 	}
-	if code, ok := preflight(r, action, validate.PlatformDocker, e.Docker.CommandLine(), false, nil, approvals); !ok {
+	out := &capture{}
+	dc, derr := newDocker(r, e.Docker, out)
+	if derr != nil {
+		return errExit(derr)
+	}
+	if code, ok := preflight(action, validate.PlatformDocker, nil, dc, nil, out); !ok {
 		return code
 	}
 	if len(plan.Stores) > 0 {
-		if err := checkImageCommand(r, e.Docker.CommandLine(), plan.Image, approvals); err != nil {
+		if err := checkImageCommand(dc, plan.Image); err != nil {
 			return errExit(err)
 		}
 	}
@@ -779,15 +802,16 @@ func actDocker(o actionOpts, r gdurunner.Runner) int {
 	// predicts whether it is about to recreate a running container, so as to ask
 	// first.
 	digest := containercli.ComposeDigest([]byte(plan.Compose), env)
-	if code, ok := confirmDockerRedeploy(r, o, e.Docker, digest); !ok {
+	if code, ok := confirmDockerRedeploy(dc, o, e.Docker, digest); !ok {
 		return code
 	}
 	env = append(env, dockergen.DeployDigestVar+"="+digest)
 	// The compose file goes to compose on stdin and never touches the disk:
 	// every deploy renders it afresh, so nothing needs it kept, and
 	// `generate --platform docker -o` writes one (0600) for a hand-run compose.
-	out, rerr := runner.Docker(bg(), r, e.Docker.CommandLine(), action, plan.Compose, envDir, env, approvals)
-	return report(action, tgtDocker, out, rerr)
+	_, rerr := dc.ComposeUp(bg(), containercli.ComposeOptions{
+		File: []byte(plan.Compose), Project: e.Docker.ProjectName, Dir: envDir, Env: env})
+	return report(action, tgtDocker, out.Take(), rerr)
 }
 
 // confirmDockerRedeploy asks before a deploy that compose is about to answer by
@@ -801,12 +825,20 @@ func actDocker(o actionOpts, r gdurunner.Runner) int {
 // say whether it would restart a running service. A declined question leaves
 // everything as it was and exits 0. ok is false when the deploy must stop, with
 // the exit code to return.
-func confirmDockerRedeploy(r gdurunner.Runner, o actionOpts, d *spec.Docker, digest string) (code int, ok bool) {
-	running, have, err := runner.DockerDeployDigest(bg(), r, d.CommandLine(), d.Name, spec.LabelDeployDigestKey, o.approvals)
+func confirmDockerRedeploy(dc *containercli.Client, o actionOpts, d *spec.Docker, digest string) (code int, ok bool) {
+	q := dc.With(nil, nil)
+	rows, _, err := q.List(bg(), containercli.ListOptions{RunningOnly: true})
 	if err != nil {
 		return errExit(err), false
 	}
-	if !running || have == digest {
+	if _, running := containercli.FindRow(rows, d.Name); !running {
+		return exitcode.OK, true
+	}
+	have := ""
+	if cs, _, ierr := q.Inspect(bg(), d.Name); ierr == nil && len(cs) > 0 {
+		have = cs[0].Labels[spec.LabelDeployDigestKey]
+	}
+	if have == digest {
 		return exitcode.OK, true
 	}
 	approved, cerr := confirmRedeploy(o.prompter, o.noPrompt, fmt.Sprintf(
@@ -824,22 +856,25 @@ func confirmDockerRedeploy(r gdurunner.Runner, o actionOpts, d *spec.Docker, dig
 // image it runs: the service's entrypoint decodes the stores and then execs
 // the command recorded in storescript, so an image the engine reports starting
 // any other way fails the deploy before anything is written. An image the
-// engine does not have yet is pulled first and then inspected, so the check
-// never passes without comparing anything.
-func checkImageCommand(r gdurunner.Runner, command spec.Command, image string, approvals execguard.Approvals) error {
-	entrypoint, cmd, found, err := runner.DockerImageCommand(bg(), r, command, image, approvals)
-	if err != nil {
-		return err
+// engine does not have yet, or cannot answer for, is pulled first and then
+// inspected, so the check never passes without comparing anything.
+func checkImageCommand(dc *containercli.Client, image string) error {
+	q := dc.With(nil, nil)
+	inspectImage := func() (entrypoint, cmd []string, found bool) {
+		img, _, err := q.InspectImage(bg(), image)
+		if err != nil {
+			return nil, nil, false
+		}
+		return img.Entrypoint, img.Cmd, true
 	}
+	entrypoint, cmd, found := inspectImage()
 	if !found {
-		if out, perr := runner.DockerImagePull(bg(), r, command, image, approvals); perr != nil {
-			return fmt.Errorf("pulling %s to check how it starts before deploying a created store: %w\n%s", image, perr, strings.TrimSpace(out))
+		pulled := &capture{}
+		if _, perr := dc.With(pulled, pulled).Pull(bg(), image, "always"); perr != nil {
+			return fmt.Errorf("pulling %s to check how it starts before deploying a created store: %w\n%s", image, perr, strings.TrimSpace(pulled.String()))
 		}
-		if entrypoint, cmd, found, err = runner.DockerImageCommand(bg(), r, command, image, approvals); err != nil {
-			return err
-		}
-		if !found {
-			return fmt.Errorf("%s was pulled, but `%s image inspect %s` still does not say how it starts, which a docker service carrying a created store relies on; select existing: stores on docker, or check the engine", image, command, image)
+		if entrypoint, cmd, found = inspectImage(); !found {
+			return fmt.Errorf("%s was pulled, but `docker image inspect %s` still does not say how it starts, which a docker service carrying a created store relies on; select existing: stores on docker, or check the engine", image, image)
 		}
 	}
 	if !slices.Equal(entrypoint, storescript.ImageEntrypoint) || !slices.Equal(cmd, storescript.ImageCmd) {
@@ -860,7 +895,7 @@ func envPairs(kvs []gen.KV) []string {
 }
 
 func actPodman(o actionOpts, r gdurunner.Runner) int {
-	action, envPath, approvals := o.action, o.envPath, o.approvals
+	action, envPath := o.action, o.envPath
 	req, e, envDir, err := loadEnv(envPath)
 	if err != nil {
 		return usageExit(err)
@@ -876,13 +911,25 @@ func actPodman(o actionOpts, r gdurunner.Runner) int {
 		return errExit(serr)
 	}
 	res := resolver(envDir)
-	res.Approvals = approvals
 	plan, errs, warns := gen.GeneratePodman(req, res)
 	printWarnings(warns)
 	if len(errs) > 0 {
 		return failFast(errs)
 	}
-	if code, ok := preflight(r, action, validate.PlatformPodman, e.Podman.CommandLine(), sc.UserMode, nil, approvals); !ok {
+	out := &capture{}
+	ec, eerr := newPodmanEngine(r, e.Podman, sc, out)
+	if eerr != nil {
+		return errExit(eerr)
+	}
+	pc, perr := newPodman(r, e.Podman, sc, out)
+	if perr != nil {
+		return errExit(perr)
+	}
+	sd, derr := newSystemd(r, sc, out)
+	if derr != nil {
+		return errExit(derr)
+	}
+	if code, ok := preflight(action, validate.PlatformPodman, nil, ec, nil, out); !ok {
 		return code
 	}
 	// Everything but libs.dir reaches the container from podman's secret store,
@@ -892,10 +939,10 @@ func actPodman(o actionOpts, r gdurunner.Runner) int {
 	// unit also needs the user's manager to outlive its login. Both are settled
 	// before anything is written.
 	if sc.UserMode && h.scope.Linux {
-		if err := ensureLinger(r, sc, h); err != nil {
+		if err := ensureLinger(sd.With(nil, nil), sc, h); err != nil {
 			return errExit(err)
 		}
-		if err := checkSubIDs(r, e.Podman, plan.RunAs, h, approvals); err != nil {
+		if err := checkSubIDs(pc.With(nil, nil), e.Podman, plan.RunAs, h); err != nil {
 			return errExit(err)
 		}
 	}
@@ -906,21 +953,30 @@ func actPodman(o actionOpts, r gdurunner.Runner) int {
 	// otherwise fail only when the unit starts, after its secrets are already
 	// in podman's store. A podman below the extraHosts floor is a warning here,
 	// and the deploy goes on.
-	lerrs, lwarns := podmanLiveChecks(r, e.Podman, e.ExtraHosts, sc, approvals, false)
+	lerrs, lwarns := podmanLiveChecks(pc.With(nil, nil), e.Podman, e.ExtraHosts, sc, false)
 	for _, w := range lwarns {
 		fmt.Fprintln(os.Stderr, "warning:", w)
 	}
 	if len(lerrs) > 0 {
 		return failAll(lerrs)
 	}
-	return podmanDeploy(sc, plan, e.Podman, res, r, approvals, o)
+	return podmanDeploy(sc, plan, e.Podman, res, o, podmanClients{engine: ec, podman: pc, systemd: sd, out: out})
+}
+
+// podmanClients are the clients a podman deploy runs through, built over one capture
+// (out) that report prints.
+type podmanClients struct {
+	engine  *containercli.Client
+	podman  *podman.Client
+	systemd *systemd.Client
+	out     *capture
 }
 
 // podmanSecret is one secret the unit mounts: its name in podman's store and the
 // value to store under it. The value is never printed.
 type podmanSecret struct{ name, value string }
 
-func podmanDeploy(sc runner.QuadletScope, plan gen.PodmanPlan, p *spec.Podman, res gen.Resolver, r gdurunner.Runner, approvals execguard.Approvals, o actionOpts) int {
+func podmanDeploy(sc runner.QuadletScope, plan gen.PodmanPlan, p *spec.Podman, res gen.Resolver, o actionOpts, c podmanClients) int {
 	// Everything the unit mounts is resolved first -- the credentials, then the
 	// documents and stores -- so a missing variable or an unreadable or
 	// oversized store stops the deploy before anything is created: the unit
@@ -934,8 +990,9 @@ func podmanDeploy(sc runner.QuadletScope, plan gen.PodmanPlan, p *spec.Podman, r
 	if ferr != nil {
 		return usageExit(ferr)
 	}
-	// Read before the new unit replaces it: the stores the last deploy mounted.
-	previous := previousStoreSecrets(sc, plan, p)
+	// Read before the new unit replaces it: what the last deploy mounted (nil when
+	// there is no unit yet), so the secrets this unit drops can be removed.
+	previousUnit, _ := os.ReadFile(filepath.Join(sc.Dir, plan.Unit.Filename))
 	// application.yml carries a live credential (the reserved status account's
 	// password, read back out of this same file by the status script at run
 	// time -- see statusscript.Render) and the stores are key material, so the
@@ -955,67 +1012,111 @@ func podmanDeploy(sc runner.QuadletScope, plan gen.PodmanPlan, p *spec.Podman, r
 	// Nothing is written before the answer, so first compare: the unit with the
 	// file on disk (a missing or unreadable one is a change), and each secret's
 	// stored value, read back from podman, with the one about to be written (a
-	// missing secret and a probe that fails are changes). Reading a value back
-	// needs podman 4.7, the release that also brings `secret create --replace`;
-	// an older podman, or a version that cannot be read, counts every secret as
-	// changed and probes none. The version is read first for that reason.
-	version, _ := runner.PodmanVersion(bg(), r, p.CommandLine(), approvals)
-	replace := podman.SupportsReplace(version)
+	// missing secret and a probe that fails are changes; reading a value back needs
+	// podman 4.7, so below that, or with a version that cannot be read, every secret
+	// counts as changed, which the client answers by itself). Then, for a service that
+	// is running, the container it runs against the unit about to be written
+	// (podmanRunningChanged): a deploy that failed half-way is redeployed next time.
+	quiet := c.podman.With(nil, nil)
 	unitPath := filepath.Join(sc.Dir, plan.Unit.Filename)
 	installed, rerr := os.ReadFile(unitPath)
 	unitChanged := rerr != nil || string(installed) != plan.Unit.Content
 	var changed []podmanSecret
 	for _, s := range secrets {
-		if !replace || !runner.PodmanSecretMatches(bg(), r, p.CommandLine(), s.name, s.value, approvals) {
+		if same, _, merr := quiet.SecretMatches(bg(), s.name, []byte(s.value)); merr != nil || !same {
 			changed = append(changed, s)
 		}
 	}
-	// A file secret this spec no longer mounts -- syslog dropped, or a store no
-	// connection selects any more -- is deleted, so the store holds what the
-	// unit uses.
-	var stale []string
-	for _, n := range append(gen.PodmanFileSecretNames(p.Name), previous...) {
-		if !mounted[n] {
-			stale = append(stale, n)
+	// Every secret the previous unit mounted that this one does not is removed after
+	// the creates (RemoveStaleSecrets), and so is a file secret of this instance that
+	// this spec no longer mounts -- syslog dropped, say -- even if no unit named it,
+	// so the store holds what the unit uses.
+	stale := quadlet.StaleSecrets(previousUnit, []byte(plan.Unit.Content))
+	var unmounted []string
+	for _, n := range gen.PodmanFileSecretNames(p.Name) {
+		if !mounted[n] && !slices.Contains(stale, n) {
+			unmounted = append(unmounted, n)
 		}
 	}
-	write := func() (string, error) {
-		var out strings.Builder
-		// podman 4.7 replaces a secret in one step; an older one, or a version that
-		// cannot be read, keeps to remove-then-create (runner.PodmanSecretCreate).
-		for _, s := range changed {
-			o, err := runner.PodmanSecretCreate(bg(), r, p.CommandLine(), s.name, s.value, replace, approvals)
-			out.WriteString(o)
-			if err != nil {
-				return out.String(), err
-			}
+	runningDiffers := false
+	changedFor := func(running map[string]bool) bool {
+		if unitChanged || len(changed) > 0 {
+			return true
 		}
-		o, err := runner.PodmanSecretRemove(bg(), r, p.CommandLine(), stale, approvals)
-		out.WriteString(o)
-		if err != nil {
-			return out.String(), err
+		if running[plan.Service] {
+			runningDiffers = podmanRunningChanged(c.engine, quiet, p.Name, plan.Unit.Digest)
 		}
+		return runningDiffers
+	}
+	// The identity the secrets carry as labels, the same the unit's own labels hold.
+	id := spec.Owner(p.Name, "")
+	// The unit is written and loaded first; then podman.cli is held to the program the
+	// unit runs (verify), and only then are the secrets stored (store).
+	write := func() error {
 		if unitChanged {
-			if err := runner.WriteFile(unitPath, plan.Unit.Content, 0o644); err != nil {
-				return out.String(), err
+			return runner.WriteFile(unitPath, plan.Unit.Content, 0o644)
+		}
+		return nil
+	}
+	verify := func() error {
+		prog, _, err := c.systemd.With(nil, nil).UnitProgram(bg(), plan.Service, systemd.ShowOptions{})
+		if err != nil {
+			return fmt.Errorf("cannot read the program %s runs, so podman.cli cannot be compared with it: %w", plan.Service, err)
+		}
+		return podman.CheckSameProgram(p.CLI, prog, o.host.resolveProgram)
+	}
+	store := func() error {
+		// CreateSecret replaces a secret in one step on podman 4.7 or later and keeps to
+		// remove-then-create below it, or when the version cannot be read.
+		for _, s := range changed {
+			if _, err := c.podman.CreateSecret(bg(), s.name, []byte(s.value), id); err != nil {
+				return err
 			}
 		}
-		return out.String(), nil
+		if _, _, err := c.podman.RemoveStaleSecrets(bg(), previousUnit, []byte(plan.Unit.Content)); err != nil {
+			return err
+		}
+		_, err := c.podman.RemoveSecrets(bg(), unmounted...)
+		return err
 	}
 	approve := func() (bool, error) {
 		return confirmRedeploy(o.prompter, o.noPrompt, fmt.Sprintf("%s is running and %s changed, so it will be restarted",
-			plan.Service, podmanChangeSummary(unitChanged, changed)))
+			plan.Service, podmanChangeSummary(unitChanged, changed, runningDiffers)))
 	}
-	out, cancelled, err := runner.PodmanDeploy(bg(), r, sc, []string{plan.Service}, unitChanged || len(changed) > 0, approve, write)
+	cancelled, err := runner.PodmanDeploy(bg(), c.systemd, c.out, []string{plan.Service}, changedFor, approve, write, verify, store)
 	if cancelled {
 		return redeployCancelled()
 	}
-	return report(runner.ActionDeploy, tgtPodman, out, err)
+	return report(runner.ActionDeploy, tgtPodman, c.out.Take(), err)
 }
 
-// podmanChangeSummary names what differs, for the redeploy question: the unit,
-// and the secrets by name -- never a value or a digest.
-func podmanChangeSummary(unit bool, secrets []podmanSecret) string {
+// podmanRunningChanged reports whether the running container name differs from the unit
+// about to be deployed: its digest label against digest, and each secret it was created
+// with against the store's current ID (podman.Changed). Any read that fails counts as
+// changed, since neither proves the container is current.
+func podmanRunningChanged(ec *containercli.Client, pc *podman.Client, name, digest string) bool {
+	cs, _, err := ec.With(nil, nil).Inspect(bg(), name)
+	if err != nil || len(cs) == 0 {
+		return true
+	}
+	ru := podman.RunningUnit{Labels: cs[0].Labels, SecretIDs: make(map[string]string, len(cs[0].SecretRefs))}
+	names := make([]string, 0, len(cs[0].SecretRefs))
+	for _, s := range cs[0].SecretRefs {
+		ru.SecretIDs[s.Name] = s.ID
+		names = append(names, s.Name)
+	}
+	store, _, serr := pc.SecretIDs(bg(), names...)
+	if serr != nil {
+		store = nil
+	}
+	changed, _ := podman.Changed(ru, spec.LabelDeployDigestKey, digest, store)
+	return changed
+}
+
+// podmanChangeSummary names what differs, for the redeploy question: the unit, and
+// the secrets by name -- never a value or a digest -- and, when only the running
+// container differs, that.
+func podmanChangeSummary(unit bool, secrets []podmanSecret, running bool) string {
 	var parts []string
 	if unit {
 		parts = append(parts, "its unit")
@@ -1027,19 +1128,10 @@ func podmanChangeSummary(unit bool, secrets []podmanSecret) string {
 		}
 		parts = append(parts, "the secrets "+strings.Join(names, ", "))
 	}
-	return strings.Join(parts, " and ")
-}
-
-// previousStoreSecrets reads the store secrets the unit this instance last
-// deployed mounts, from its Secret= lines. Store secrets are named after
-// tls.stores entries the spec may since have dropped, so only the unit knows
-// them; no unit yet (a first deploy) means none to clean up.
-func previousStoreSecrets(sc runner.QuadletScope, plan gen.PodmanPlan, p *spec.Podman) []string {
-	b, err := os.ReadFile(filepath.Join(sc.Dir, plan.Unit.Filename))
-	if err != nil {
-		return nil
+	if running && len(parts) == 0 {
+		parts = append(parts, "its running container")
 	}
-	return gen.PodmanUnitStoreSecrets(string(b), p.Name)
+	return strings.Join(parts, " and ")
 }
 
 // ---- platform resolution (shared by generate/deploy/remove/status) ----------
@@ -1212,7 +1304,7 @@ func runValidate(args []string, a app) int {
 // hostChecks runs, for validate, the checks a docker or podman deploy makes on
 // this host before it starts anything, for each of those sections env.yaml
 // has: dockerHostChecks and podmanHostChecks, and for a rootless podman unit on
-// Linux the linger and subordinate-id probes, run through r. Each needs its
+// Linux the linger and subordinate-id probes, run through clients built over r. Each needs its
 // platform's plan, so it runs only once the spec generates for that platform;
 // until then gen.Validate's own errors are the ones to fix.
 //
@@ -1244,16 +1336,22 @@ func hostChecks(req gen.Request, e *spec.Env, res gen.Resolver, r gdurunner.Runn
 			for _, w := range podmanHostChecks(plan, sc) {
 				warns = append(warns, issue(w))
 			}
+			pc, perr := newPodman(r, e.Podman, sc, nil)
+			if perr != nil {
+				envErrs = append(envErrs, issue(perr.Error()))
+				break
+			}
 			if sc.UserMode && h.scope.Linux {
-				for _, err := range rootlessHostErrors(r, e.Podman, plan.RunAs, sc, h) {
-					errs = append(errs, issue(err.Error()))
+				sd, derr := newSystemd(r, sc, nil)
+				if derr != nil {
+					errs = append(errs, issue(derr.Error()))
+				} else {
+					for _, err := range rootlessHostErrors(sd, pc, e.Podman, plan.RunAs, sc, h) {
+						errs = append(errs, issue(err.Error()))
+					}
 				}
 			}
-			// validate takes no --allow-command, so a podman command that needs an
-			// approval is not probed here; podmanLiveChecks warns that it could not
-			// check, as it does for any probe that cannot run.
-			var noApprovals execguard.Approvals
-			lerrs, lwarns := podmanLiveChecks(r, e.Podman, e.ExtraHosts, sc, noApprovals, true)
+			lerrs, lwarns := podmanLiveChecks(pc, e.Podman, e.ExtraHosts, sc, true)
 			for _, err := range lerrs {
 				errs = append(errs, issue(err.Error()))
 			}
@@ -1559,45 +1657,21 @@ func outFlag(fs *flag.FlagSet) *string {
 	return o
 }
 
-// allowCommandValue implements flag.Value for a repeatable --allow-command: it
-// only collects the raw values. approvalsFrom checks them all once the flags are
-// parsed, through execguard.Approve, so a path, an unsafe character or a
-// privilege-escalation wrapper is refused with the shared message.
-type allowCommandValue struct{ vals *[]string }
-
-func (allowCommandValue) String() string { return "" } // flag.Value needs a zero-value String; nothing to show before parsing
-
-func (v allowCommandValue) Set(s string) error {
-	*v.vals = append(*v.vals, s)
-	return nil
-}
-
-// allowCommandFlag registers the repeatable --allow-command flag (deploy/remove,
-// the lifecycle verbs, status, logs and cli -- runGenerate/runValidate never call
-// this) and returns the accumulated raw values. The caller passes them to
-// approvalsFrom after flag parsing.
-func allowCommandFlag(fs *flag.FlagSet) *[]string {
-	vals := &[]string{}
-	fs.Var(allowCommandValue{vals}, "allow-command", "approve an extra command binary for this invocation (repeatable)")
-	return vals
-}
-
-// approvalsFrom turns the raw --allow-command values into this run's approvals,
-// once per run. A bad value is a usage error (exit 2) carrying the shared guard's
-// message; the zero Approvals comes back with it.
-func approvalsFrom(vals []string) (execguard.Approvals, error) {
-	a, err := execguard.Approve("solmq-conn-util", vals)
-	return a, exitcode.AsUsage(err)
-}
-
 // noPromptFlag registers the --no-prompt skip of remove and deploy.
 //
-// On remove it answers the teardown questions. On deploy it approves restarting
+// On remove it answers the teardown confirmation; it no longer deletes a namespace
+// (that takes --delete-namespace as well). On deploy it approves restarting
 // or recreating a docker or podman service that is running and whose artifact or
 // secrets changed (confirmRedeploy). Kubernetes asks nothing, so runAction refuses
 // the flag there (exit 2) rather than accept one that does nothing.
 func noPromptFlag(fs *flag.FlagSet) *bool {
 	return fs.Bool("no-prompt", false, "approve without asking (remove: the teardown; deploy: restarting a changed service)")
+}
+
+// deleteNamespaceFlag registers remove's --delete-namespace: with --no-prompt it
+// deletes the namespace without asking, once the gate's checks pass (nsgate.Decide).
+func deleteNamespaceFlag(fs *flag.FlagSet) *bool {
+	return fs.Bool("delete-namespace", false, "with --no-prompt, remove the namespace too, when it holds nothing this release does not own")
 }
 
 // confirmRedeploy asks before a deploy restarts or recreates a service that is
@@ -1608,8 +1682,8 @@ func noPromptFlag(fs *flag.FlagSet) *bool {
 // wrong env.yaml is caught here. With noPrompt it approves without asking; a
 // non-TTY with no flag is an error naming --no-prompt, exit 1.
 func confirmRedeploy(p *confirm.Prompter, noPrompt bool, what string) (bool, error) {
-	return p.Gate(noPrompt, confirm.Lenient,
-		fmt.Sprintf("deploy: %s -- continue? [y/N] ", what), "the redeploy")
+	return p.Confirm(fmt.Sprintf("deploy: %s -- continue? [y/N] ", what), confirm.Lenient,
+		noPrompt, "the redeploy", "pass "+noPromptFlagName)
 }
 
 // redeployCancelled is what a declined redeploy says: the host is exactly as it
@@ -1628,8 +1702,8 @@ func redeployCancelled() int {
 // here: on kubernetes that means the namespace, which is usually the only thing
 // distinguishing production from a scratch cluster.
 func confirmRemove(p *confirm.Prompter, platform, what string) (bool, error) {
-	return p.Gate(false, confirm.Lenient,
-		fmt.Sprintf("remove %s: this tears down %s -- continue? [y/N] ", platform, what), "the teardown")
+	return p.Confirm(fmt.Sprintf("remove %s: this tears down %s -- continue? [y/N] ", platform, what), confirm.Lenient,
+		false, "the teardown", "pass "+noPromptFlagName)
 }
 
 // removeTarget describes what remove is about to destroy on the resolved

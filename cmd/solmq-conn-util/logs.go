@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/hafio/go-deploy-utility/containercli"
-	"github.com/hafio/go-deploy-utility/execguard"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/runner"
@@ -56,7 +55,7 @@ func (t *tailFlag) Set(s string) error {
 // is parsed here and only the canonical form is kept, so what reaches an argv
 // is a duration this tool produced rather than a string it was handed. That is
 // what keeps --since out of the SafeToken checks the name flags need.
-type sinceFlag struct{ d string }
+type sinceFlag struct{ d time.Duration }
 
 func (f *sinceFlag) String() string { return "" } // flag.Value needs a zero-value String; nothing to show before parsing
 
@@ -68,7 +67,7 @@ func (f *sinceFlag) Set(s string) error {
 	if d <= 0 {
 		return fmt.Errorf("--since %q must be a positive duration", s)
 	}
-	f.d = d.String()
+	f.d = d
 	return nil
 }
 
@@ -80,27 +79,33 @@ type logsOpts struct {
 	pods     []string
 	conts    []string
 	ns       string
-	command  string
-	allow    []string
-	approved execguard.Approvals
 
 	follow     bool
 	previous   bool
 	timestamps bool
 	tail       int
-	since      string
+	since      time.Duration
 }
 
-// forRunner is the subset LogsArgv needs. Which container to read is not among
-// it: LogsArgv names spec.ConnectorContainerName itself.
-func (o logsOpts) forRunner() runner.LogsOpts {
-	return runner.LogsOpts{
+// forRunner is what the Target's Logs takes. Which container to read is not among
+// it: the kubernetes Target names spec.ConnectorContainerName itself. TailAll is
+// the option's default (the whole log), 0 is "the flags only" (FromNow), and N is
+// the last N lines.
+func (o logsOpts) forRunner() gdurunner.LogOptions {
+	lo := gdurunner.LogOptions{
 		Follow:     o.follow,
 		Previous:   o.previous,
 		Timestamps: o.timestamps,
-		Tail:       o.tail,
 		Since:      o.since,
 	}
+	switch {
+	case o.tail == runner.TailAll:
+	case o.tail == 0:
+		lo.FromNow = true
+	default:
+		lo.Tail = o.tail
+	}
+	return lo
 }
 
 // runLogs parses logs's flags and hands them to actLogs.
@@ -112,8 +117,6 @@ func runLogs(args []string, a app) int {
 	fs.Var(repeatableName{&pods}, "pod", "read this kubernetes pod log, by name or by index")
 	fs.Var(repeatableName{&containers}, "container", "read this docker/podman container log, by name or by index")
 	namespace := fs.String("namespace", "", "kubernetes namespace to query")
-	command := fs.String("command", "", "override the platform CLI binary used to reach each target")
-	allow := allowCommandFlag(fs)
 	follow := fs.Bool("follow", false, "keep the log open and print new lines as they arrive, until interrupted")
 	previous := fs.Bool("previous", false, "read the previous container's log instead of the running one (kubernetes only)")
 	timestamps := fs.Bool("timestamps", false, "prefix every line with the time the platform recorded for it")
@@ -125,10 +128,6 @@ func runLogs(args []string, a app) int {
 	pos, err := collectFlagsAndDirs(fs, args)
 	if err != nil {
 		return flagExit("logs", err)
-	}
-	approvals, aerr := approvalsFrom(*allow)
-	if aerr != nil {
-		return usageExit(aerr)
 	}
 	if len(pos) > 0 {
 		// logs has no target word: an instance is named with --pod/--container,
@@ -144,9 +143,6 @@ func runLogs(args []string, a app) int {
 		pods:       pods,
 		conts:      containers,
 		ns:         *namespace,
-		command:    *command,
-		allow:      *allow,
-		approved:   approvals,
 		follow:     *follow,
 		previous:   *previous,
 		timestamps: *timestamps,
@@ -192,16 +188,13 @@ func checkLogsFlags(o logsOpts) int {
 // unsafe name, a platform that cannot be resolved, a failed preflight -- fails
 // here, before anything is read.
 func actLogs(o logsOpts, a app) int {
-	r := a.r
 	sess, serr := resolveInstanceSession(instanceRequest{
 		verb:     verbLogs,
 		envPath:  o.envPath,
 		platform: o.platform,
 		ns:       o.ns,
-		command:  o.command,
 		pods:     o.pods,
 		conts:    o.conts,
-		approved: o.approved,
 	}, a)
 	if serr != nil {
 		return usageExit(serr)
@@ -215,11 +208,11 @@ func actLogs(o logsOpts, a app) int {
 	// The same read-only preflight probe status runs, for the same reason: fail
 	// on an unreachable engine once, up front, rather than at the point of read.
 	// Kubernetes asks nothing: the read itself reports a refusal.
-	if code, ok := preflightRead(r, runner.ActionLogs, sess.platform, sess.command, sess.rootless(), o.approved); !ok {
+	if code, ok := preflightRead(runner.ActionLogs, sess.platform, sess.kube, sess.cont, nil); !ok {
 		return code
 	}
 
-	target, found, terr := resolveOneInstance(r, sess, namedInstance(sess.platform, o.pods, o.conts), logsInvocation(sess, o))
+	target, found, terr := resolveOneInstance(sess, namedInstance(sess.platform, o.pods, o.conts), logsInvocation(sess, o))
 	if terr != nil {
 		return errExit(terr)
 	}
@@ -228,7 +221,7 @@ func actLogs(o logsOpts, a app) int {
 		// exactly what to type next, which is not a failure.
 		return exitcode.OK
 	}
-	return readLog(r, sess, o, target)
+	return readLog(sess, o, target)
 }
 
 // logsInvocation rebuilds the command that was run, minus the instance, so the
@@ -246,12 +239,6 @@ func logsInvocation(sess instanceSession, o logsOpts) pickerLine {
 	if o.ns != "" {
 		parts = append(parts, namespaceFlagName, o.ns)
 	}
-	if o.command != "" {
-		parts = append(parts, commandFlagName, o.command)
-	}
-	for _, a := range o.allow {
-		parts = append(parts, allowCommandFlagName, a)
-	}
 	if o.follow {
 		parts = append(parts, followFlagName)
 	}
@@ -264,8 +251,8 @@ func logsInvocation(sess instanceSession, o logsOpts) pickerLine {
 	if o.tail != runner.TailAll {
 		parts = append(parts, tailFlagName, strconv.Itoa(o.tail))
 	}
-	if o.since != "" {
-		parts = append(parts, sinceFlagName, o.since)
+	if o.since != 0 {
+		parts = append(parts, sinceFlagName, o.since.String())
 	}
 	return pickerLine{prefix: strings.Join(parts, " ")}
 }
@@ -281,11 +268,9 @@ func logsInvocation(sess instanceSession, o logsOpts) pickerLine {
 // shared runner reports a cancelled context as an error wrapping
 // context.Canceled rather than as success, so a follow whose own context was
 // cancelled is the clean end and is unpicked here; any other failure is one.
-func readLog(r gdurunner.Runner, sess instanceSession, o logsOpts, t instanceRef) int {
-	argv, err := runner.LogsArgv(sess.cmdArgv, sess.platform, t.name, t.namespace, o.forRunner())
-	if err != nil {
-		return errExit(err)
-	}
+func readLog(sess instanceSession, o logsOpts, t instanceRef) int {
+	// Both streams go straight to the terminal, as the old read did.
+	target := sess.target(os.Stdout, os.Stderr, t)
 
 	ctx := context.Background()
 	if o.follow {
@@ -301,7 +286,7 @@ func readLog(r gdurunner.Runner, sess instanceSession, o logsOpts, t instanceRef
 		}()
 	}
 
-	if err := r.Run(ctx, gdurunner.Cmd{Argv: argv}, os.Stdout, os.Stderr); err != nil {
+	if _, err := target.Logs(ctx, o.forRunner()); err != nil {
 		if o.follow && ctx.Err() != nil && errors.Is(err, context.Canceled) {
 			return exitcode.OK
 		}

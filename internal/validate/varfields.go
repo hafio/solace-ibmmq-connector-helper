@@ -135,6 +135,7 @@ var VarFields = []VarField{
 	{Key: "docker.resources.cpu", Refused: true},
 	{Key: "docker.resources.cpuset", Refused: true},
 	{Key: "docker.libs.dir", Refused: true},
+	{Key: "podman.cli", Refused: true},
 	{Key: "podman.name", Refused: true},
 	{Key: "podman.restart", Refused: true},
 	{Key: "podman.imagePullPolicy", Refused: true},

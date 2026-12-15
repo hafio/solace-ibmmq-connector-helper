@@ -160,27 +160,23 @@ interleave would be worse than a list.
 
 ## 3. Deploy execution
 
-**Never a shell.** `internal/runner` runs the command line each section's
-`cli`, `context` and `contextFile` build (the section's `CommandLine`, a
-`spec.Command`) through an argv slice: each value is its own entry, so a context
-file holding a space is one argument (which the guard refuses), never split
-again. A refusal names the key the entry came from (`docker.context`,
-`kubernetes.contextFile`, `--command`), not an argv index. The shared module holds `cli` to the platform's own program first. Every config-derived token is checked against a
-safe charset first. The shared `execguard.Check` (rules from
-`validate.CommandRules`) pins argv[0] to a bare, per-platform allowlisted binary
-and requires later tokens to be flag-shaped, since the tool appends its own
-subcommand and a stray positional would land in the wrong place. The same
-function runs in the validator and in `runner.ParseCommand`, and a refusal is a
-usage error (exit 2) in both. argv[0] is resolved by the shared `runner.Resolve`,
-which refuses an `exec.ErrDot` same-directory match and any other relative result.
-A binary that is not on `PATH` reads `x: not found on PATH`.
+**Never a shell.** The shared clients run the command line each section's
+`cli`, `context` and `contextFile` build through an argv slice: each value is its
+own entry, so a context file holding a space is one argument (which the check
+refuses), never split again. A refusal names the key the entry came from (`docker.context`,
+`kubernetes.contextFile`), not an argv index. The shared clients (`kube`,
+`containercli`, `podman`, `systemd`), built from the `runner.Setup` the tool hands in,
+build every command line and run it. A `cli` key takes any single program, a bare name
+or an absolute path with no whitespace, shell or control character and no leading `-`;
+it is run directly and the client says so once when it is not the standard one. A
+privilege-escalation wrapper is still refused, and a refusal is a usage error (exit 2).
+A program that is not on `PATH` reads `x: not found on PATH`.
 
-**Authority lives with whoever runs the command.** `--allow-command` approves an
-extra binary for one invocation. It is a flag, not an `env.yaml` key, so a config
-someone hands you cannot approve a binary for itself. A privilege-escalation
-wrapper such as `sudo` cannot be approved at all, by the flag or the file:
-elevate the tool (`sudo solmq-conn-util ...`), not the commands it issues.
-`env.yaml` is still
+**Authority lives with whoever runs the command.** There is no flag that approves a
+program: any program is taken, and the tool says aloud when it is not the standard
+one, so nothing hides. A privilege-escalation wrapper such as `sudo` is refused, in
+the file as anywhere: elevate the tool (`sudo solmq-conn-util ...`), not the commands
+it issues. `env.yaml` is still
 executable configuration: its command line runs with your privileges, and its
 context decides where, so review it like a Makefile. `generate` is the dry run.
 
@@ -217,14 +213,16 @@ is refused there (exit 2) as a flag that would do nothing, as `solace-util` does
 **The namespace is never in the manifest `remove` deletes, and the deploy creates
 it only when it is absent.** Deleting a Namespace cascades. A namespace holding
 anything the release does not own is never removed, on any path, with or without
-`--no-prompt`. The gate (`kube/nsgate`) runs after a successful remove in a fixed
+`--delete-namespace`. The gate (`kube/nsgate`) runs after a successful remove in a fixed
 order: cluster namespaces are protected; the listing and the occupants (this
 release's objects are passed by kind and name, with what they own); then the
-permission to delete namespaces, probed before anyone is asked; then the question,
-because consenting to a deployment's removal is not consenting to the
-namespace's; then the delete. Nothing in the gate fails the remove, which has
-already succeeded: a refusal, a listing that cannot be read, an occupant, a
-declined question, no terminal to ask on (`--no-prompt` answers it) and a failed
+permission to delete namespaces, probed before anyone is asked; then, on a
+terminal, a yes and then the typed namespace name, because consenting to a
+deployment's removal is not consenting to the namespace's (`--no-prompt` alone
+keeps the namespace; `--no-prompt --delete-namespace` goes straight on); then the
+delete. Nothing in the gate fails the remove, which has already succeeded: a
+refusal, a listing that cannot be read, an occupant, a declined question, no
+terminal to ask on (`--no-prompt --delete-namespace` answers it) and a failed
 delete each keep the namespace with a warning and exit 0. The deploy manifest
 carries no Namespace document either (`generate` still does, for a manual apply):
 the namespace is read, and only an absent one is created, on its own, when this
@@ -478,12 +476,18 @@ restarts a unit. Nothing is written before the answer:
    active exits non-zero), is not.
 3. If something changed and the unit is running, the deploy asks. A "no" exits 0
    having written nothing.
-4. Only the changed secrets are written, and the
-   unit only if it changed; `daemon-reload` runs only if something was written.
-   On podman 4.7 and newer secrets are loaded with
-   `podman.CreateSecret(..., replace)`, so a failed load leaves the previous
-   secret intact; below that it is `RemoveSecrets` then create.
-5. A unit that is not running is started. A running one is restarted when
+4. The unit is written if it changed and `daemon-reload` runs if something
+   changed. Then the program the unit runs is read (`systemctl show -p
+   ExecStart`, `systemd.Client.UnitProgram`) and held to `podman.cli`
+   (`podman.CheckSameProgram`, both resolved to real files): systemd starts the
+   unit with its own podman, and a secret created by another file lands in a
+   store the unit does not read. A mismatch, a program that cannot be resolved
+   or a failed read ends the deploy here, with the unit written and loaded, no
+   secret created and nothing started.
+5. Only the changed secrets are written. On podman 4.7 and newer they are
+   loaded with `podman.CreateSecret(..., replace)`, so a failed load leaves the
+   previous secret intact; below that it is `RemoveSecrets` then create.
+6. A unit that is not running is started. A running one is restarted when
    something changed, and left alone when nothing did: the deploy says so and
    names `solmq-conn-util restart` for a restart anyway.
 
@@ -847,9 +851,9 @@ preflight `info` and its one failure message, compose with its file on stdin, th
 lifecycle verbs, the container listing, exec, upload and logs) and read back with
 `containercli/inspect`, which decodes `container inspect` and strips control
 characters (`inspect.Printable`) from anything the engine supplied before it is
-printed. This module keeps the command allowlist and the `runner.Runner` calls;
-the package only builds `Cmd` values. Names read back from the engine are held to
-`containercli.ValidName` before they can reach an argv.
+printed. This module calls the clients through the `runner.Runner` it hands in. Names
+read back from the engine are held to `containercli.ValidName` before they can reach an
+argv.
 
 - **Combined** is what each helper that reports output uses: stdout and stderr merged
   in arrival order, returned even when the command fails.

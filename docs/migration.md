@@ -24,6 +24,7 @@ The keys are explained in [configuration.md](configuration.md).
 3. [Removed keys](#3-removed-keys)
 4. [New keys](#4-new-keys)
 5. [A whole file, before and after](#5-a-whole-file-before-and-after)
+6. [Flags, namespaces and secrets](#6-flags-namespaces-and-secrets)
 
 ## 1. What changes in how the file is read
 
@@ -170,7 +171,7 @@ Each of these is now an unknown key, and the load stops naming it.
 | `docker.image`, `podman.image`, `docker.timezone`, `podman.timezone` | use the top-level `image` and `timezone` |
 | `docker.secrets`, `podman.secrets`, `docker.stores`, `podman.stores` | delete them: credentials and selected stores are delivered with nothing to configure |
 | `docker.libs.mount-path`, `podman.libs.mount-path` | delete it: the jars are always at `/app/external/libs` |
-| `podman.command` | delete it: the program is always `podman` |
+| `podman.command` | delete it; `podman.cli` ([section 4](#4-new-keys)) is the new key for a program other than `podman` |
 | `podman.mode`, `podman.quadlet`, `podman.base-dir` | delete them: the unit's place is fixed ([configuration.md section 9.4](configuration.md#94-podman)) |
 | `management.exposure`, `security.enabled` | delete them: the exposure list is fixed and management security is always on |
 | `leader-election.solace` | rename the block `leaderElection.session` |
@@ -184,7 +185,8 @@ checked now and used by a later release.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `docker.compose` | unset | `plugin` or `standalone`; *later* |
+| `docker.compose` | unset | `plugin` (`docker compose`) or `standalone` (`docker-compose`); takes effect |
+| `podman.cli` | `podman` | the program for the tool's own podman calls; it must be the podman systemd runs the units with, which `deploy` checks after writing the unit and before creating any secret ([configuration.md section 9.1](configuration.md#91-keys-common-to-every-platform)) |
 | `docker.context` | unset | `--context` for every docker command |
 | `docker.imagePullPolicy`, `podman.imagePullPolicy` | `missing` | when the engine pulls the image |
 | `docker.readOnlyRoot`, `podman.readOnlyRoot` | `true` | a read-only root file system |
@@ -381,3 +383,48 @@ What moved:
 - The download image became a block.
 - `docker.command` split into `cli` and `context`; `ports` moved under
   `network` on docker and podman.
+
+## 6. Flags, namespaces and secrets
+
+- **`--allow-command` and `--command` are gone.** `--allow-command` (every verb
+  that runs a program) and `--command` (`status`, `logs`, `cli`) are no longer
+  flags, and a script passing either stops with an unknown-flag error (exit 2).
+  The program is now the `cli` key of the section (`kubernetes.cli`,
+  `docker.cli`, and the new `podman.cli`), which takes any single program: a
+  bare name or an absolute path, no whitespace, no shell or control character,
+  no leading `-`, run directly and never through a shell. Use `context` and
+  `contextFile` for what `--context` and `--kubeconfig` carried. The tool
+  prints an info line once per run when the program is not the standard one.
+  A privilege-escalation wrapper (`sudo`, `doas`) is still refused: run
+  `sudo solmq-conn-util` instead.
+- **U+0085 (NEL) is refused** in a checked value, where the earlier character
+  check let it through.
+- **`remove --no-prompt` keeps the namespace.** `remove` has a new
+  `--delete-namespace` flag, and a namespace is removed only when it is given.
+  `--no-prompt` alone keeps the namespace and prints the reason. A CI job that
+  relied on `remove --no-prompt` deleting an empty namespace must now pass
+  `--no-prompt --delete-namespace`. With a terminal the gate asks a yes, then
+  the namespace's own name typed back. Reading what the namespace holds needs
+  `list` on every namespaced kind; when one is refused the namespace is kept.
+  `--delete-namespace` exists for Kubernetes only: on a docker or podman remove
+  it is a usage error (exit 2), since those platforms have no namespace.
+- **A half-failed podman deploy is redeployed.** A deploy compares the running
+  container too (the unit digest label it carries and the secret ids it
+  recorded, against podman's store), so one that failed part-way is applied again
+  on the next `deploy`.
+- **A podman redeploy removes every secret the previous unit mounted that the
+  new one does not**, a credential's included; the earlier release removed only
+  the document and store secrets.
+- **A secret dropped from `env.yaml` stays elsewhere**, apart from what
+  `podman remove` and a podman redeploy remove. Only names the current file
+  derives are looked at. Remove a dropped one by hand: `podman secret rm <name>` on podman,
+  `kubectl delete secret <name> -n <namespace>` on kubernetes.
+- **Pods are found by name**, the deployment's name, and no longer by the
+  `app=<name>` label selector. A deployment with no pods reports
+  `no pods found for deployment/<name> in <namespace>`.
+- **`status --all` finds instances by three keys together**: the label
+  `app.kubernetes.io/managed-by=solmq-conn-util` the tool stamped at deploy, a
+  part of the default instance name (`connector`), and the image's own name
+  (`solace-pubsub-connector-ibmmq`, the last path element without tag or digest).
+  On kubernetes, if listing every namespace is refused it warns and looks in the
+  namespace of `env.yaml`.

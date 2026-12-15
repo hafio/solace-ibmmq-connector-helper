@@ -439,7 +439,7 @@ func TestCheckDocker(t *testing.T) {
 	d.CLI = "docker; rm -rf /"
 	d.Network.Ports = []string{"0:0"}
 	e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d, CheckDocker: true})
-	for _, sub := range []string{"env.yaml: docker.cli: must be empty or docker", `env.yaml: docker.network.ports[0] "0": is outside 1 to 65535`} {
+	for _, sub := range []string{"env.yaml: docker.cli: is a relative path", `env.yaml: docker.network.ports[0] "0": is outside 1 to 65535`} {
 		if !hasErr(e, sub) {
 			t.Errorf("want %q, got %v", sub, e)
 		}
@@ -564,26 +564,6 @@ func TestSafeHostPathAllowsWindowsShortNames(t *testing.T) {
 		if safeHostPath(bad) {
 			t.Errorf("safeHostPath(%q) = true, want false", bad)
 		}
-	}
-}
-
-// TestCheckCommandMultiToken pins the command line built from the client keys
-// (docker.cli, then --context with docker.context): fine when every token is
-// safe, while an unsafe token the module's check lets through is flagged by
-// the guard.
-func TestCheckCommandMultiToken(t *testing.T) {
-	d := dockerOK()
-	d.Context = "prod"
-	if got := d.CommandLine().String(); got != "docker --context prod" {
-		t.Errorf("CommandLine() = %q, want docker --context prod", got)
-	}
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d, CheckDocker: true}); hasErr(e, "docker.cli =") || hasErr(e, "docker.context =") {
-		t.Errorf("safe multi-token command should pass, got %v", e)
-	}
-	d2 := dockerOK()
-	d2.Context = "$(evil)"
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Docker: d2, CheckDocker: true}); !hasErr(e, "docker.context = \"$(evil)\" contains \"$\", which is not allowed in a command token") {
-		t.Errorf("want unsafe-token error, got %v", e)
 	}
 }
 
@@ -1630,7 +1610,7 @@ func TestCheckKubeSpreadAndAffinity(t *testing.T) {
 	}
 }
 
-// TestSafeTokenCharset pins the one charset behind SafeToken: execguard's
+// TestSafeTokenCharset pins the one charset behind SafeToken: the module's
 // UnsafeChars plus '~', whitespace over all of Unicode, control characters
 // including C1, invisible format characters and invalid UTF-8.
 func TestSafeTokenCharset(t *testing.T) {

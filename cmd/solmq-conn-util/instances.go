@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/hafio/go-deploy-utility/containercli"
-	"github.com/hafio/go-deploy-utility/execguard"
 	"github.com/hafio/go-deploy-utility/exitcode"
+	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/rootless"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/runner"
@@ -46,10 +46,8 @@ type instanceRequest struct {
 	envPath  string
 	platform string
 	ns       string
-	command  string
 	pods     []string
 	conts    []string
-	approved execguard.Approvals
 	all      bool
 }
 
@@ -66,13 +64,23 @@ type instanceSession struct {
 	verb     string
 	env      *spec.Env
 	platform string
-	// command is the command line as resolved, kept alongside cmdArgv because
-	// Preflight takes the line and holds it to the guard itself.
-	command spec.Command
-	cmdArgv []string
-	ns      string
+	ns       string
 	// host is the run's host facts, which rootless reads the effective uid from.
 	host hostFacts
+	// kube is the kubectl client (kubernetes only); cont is the engine client
+	// (docker, or podman's own engine commands). Both are built with no writers, so
+	// the streams are discarded: .With(w, w) gives a copy that writes somewhere.
+	kube *kube.Client
+	cont *containercli.Client
+}
+
+// target is the Target of one instance, its streams on stdout and stderr: the pod
+// (the connector container of it) on kubernetes, the container on docker and podman.
+func (s instanceSession) target(stdout, stderr io.Writer, ref instanceRef) gdurunner.Target {
+	if s.platform == validate.PlatformKubernetes {
+		return s.kube.With(stdout, stderr).Pod(kube.Pod{Namespace: ref.namespace, Name: ref.name, Container: spec.ConnectorContainerName})
+	}
+	return s.cont.With(stdout, stderr).Container(ref.name)
 }
 
 // rootless is whether this session's podman engine is a rootless one, which only
@@ -92,8 +100,9 @@ func (s instanceSession) rootless() bool {
 
 // resolveInstanceSession loads env.yaml, settles the platform and the namespace,
 // rejects every operator-supplied name that could not safely reach an argv,
-// holds the names env.yaml supplies to a DNS-1123 label (fileNames), and parses
-// the platform binary through the same allowlist gate deploy uses.
+// holds the names env.yaml supplies to a DNS-1123 label (fileNames), and builds
+// the platform's clients from the env.yaml section (printing each client's notice
+// once, noteClients).
 //
 // Everything here can fail the whole run, and does so before a single process
 // is started. What it deliberately does not do is run the preflight probe: that
@@ -130,13 +139,20 @@ func resolveInstanceSession(t instanceRequest, a app) (instanceSession, error) {
 		}
 	}
 
-	command := instanceCommand(platform, t.command, e)
-	cmdArgv, err := runner.ParseCommand(platform, command, t.approved)
-	if err != nil {
-		return s, err
+	s = instanceSession{verb: t.verb, env: e, platform: platform, ns: ns, host: a.host}
+	// Once per run: a watch tick or a second target reuses this session.
+	noteClients(platform, e)
+	switch platform {
+	case validate.PlatformKubernetes:
+		s.kube, err = newKube(a.r, e.Kubernetes, nil)
+	case validate.PlatformDocker:
+		s.cont, err = newDocker(a.r, e.Docker, nil)
+	case validate.PlatformPodman:
+		s.cont, err = newPodmanEngine(a.r, e.Podman, runner.QuadletScope{UserMode: s.rootless()}, nil)
+	default:
+		err = fmt.Errorf("unknown platform %q", platform)
 	}
-
-	return instanceSession{verb: t.verb, env: e, platform: platform, command: command, cmdArgv: cmdArgv, ns: ns, host: a.host}, nil
+	return s, err
 }
 
 // fileNames holds each name status, logs and cli may put on a command line from
@@ -197,30 +213,6 @@ func loadInstanceEnv(envPath string, skipIfMissing bool) (*spec.Env, error) {
 	return spec.LoadEnv(data, os.UserHomeDir)
 }
 
-// instanceCommand resolves the command line to reach instances through: the
-// --command override if given (its entries named by the flag), else the one the
-// platform's section builds from its client keys (the section's CommandLine)
-// when the section is present, else the platform's own default -- needed here
-// because a run can happen with no section at all (explicit targets, or --all).
-func instanceCommand(platform, override string, e *spec.Env) spec.Command {
-	if override != "" {
-		return spec.OverrideCommand(commandFlagName, override)
-	}
-	if e == nil {
-		e = &spec.Env{}
-	}
-	switch platform {
-	case validate.PlatformKubernetes:
-		return e.Kubernetes.CommandLine()
-	case validate.PlatformDocker:
-		return e.Docker.CommandLine()
-	case validate.PlatformPodman:
-		return e.Podman.CommandLine()
-	default:
-		return spec.Command{}
-	}
-}
-
 // instanceNamespace resolves the kubernetes namespace to query: the --namespace
 // override if given, else the kubernetes section's namespace when
 // present, else "" (the CLI's current-context default). No effect on
@@ -237,68 +229,121 @@ func instanceNamespace(platform, override string, e *spec.Env) string {
 
 // ---- discovery ---------------------------------------------------------------
 
-// kubeDiscovery decides how pods are found, which is three different questions
-// depending on what the operator said: --all searches the whole cluster and
-// filters by image, named pods are taken as given, and otherwise the deployment
-// in env.yaml supplies a label selector.
+// allNameStem is the part of a default instance name that --all's name key looks
+// for: spec.DefaultConnectorName ("connector"), the default of docker.name,
+// podman.name and the kubernetes name, so an instance deployed with the defaults is
+// found by it whatever its other keys say.
+const allNameStem = spec.DefaultConnectorName
+
+// allLabel is the ownership label this tool stamps on everything it deploys
+// (app.kubernetes.io/managed-by, written by the module with spec.ToolName).
+const allLabel = "app.kubernetes.io/managed-by=" + spec.ToolName
+
+// findPods is --all on kubernetes: one read of the pods of every namespace (kube.Find),
+// kept when the pod carries the ownership label, has a name holding allNameStem, or
+// runs an image named statusreport.ImageMatch, as a List document. A cluster that
+// refuses the every-namespace read gets a note and a read of the namespace the run
+// resolved (--namespace or kubernetes.namespace), when there is one.
+func findPods(s instanceSession) (doc string, notes []string, err error) {
+	f := kube.Find{Label: allLabel, NameContains: allNameStem, ImageNames: []string{statusreport.ImageMatch}}
+	out, _, err := s.kube.Find(bg(), "pod", f)
+	if err != nil && kube.IsForbidden(err) && s.ns != "" {
+		notes = append(notes, fmt.Sprintf("listing pods in every namespace is refused; looking in namespace %q only", s.ns))
+		f.Namespace = s.ns
+		out, _, err = s.kube.Find(bg(), "pod", f)
+	}
+	if err != nil {
+		return "", notes, fmt.Errorf("listing pods: %w", err)
+	}
+	return string(out), notes, nil
+}
+
+// kubePods reads the pods the run is about as a `get pods -o json` document, which is
+// three different questions depending on what the operator said: --all finds them in
+// every namespace (findPods), named pods are read as given, and otherwise the
+// deployment in env.yaml supplies their names (kube.Client.Pods: by name, no selector).
 //
-// group is the deployment name when there is one -- the report's heading, and
-// empty for the other two branches, where no single workload owns the results.
-func kubeDiscovery(s instanceSession, pods []string, all bool) (selector, match, group string, err error) {
+// group is the deployment name when there is one -- the report's heading, and empty
+// for the other two branches, where no single workload owns the results. notes carries
+// what --all had to work around.
+func kubePods(s instanceSession, pods []string, all bool) (doc, group string, notes []string, err error) {
 	switch {
 	case all:
-		// Cluster-wide, filtered by image: the operator named nothing, so the
-		// image reference is the only thing that identifies an instance.
-		return "", statusreport.ImageMatch, "", nil
+		doc, notes, err = findPods(s)
+		return doc, "", notes, err
 	case len(pods) > 0:
-		return "", "", "", nil
-	default:
-		if s.env == nil || s.env.Kubernetes == nil {
-			return "", "", "", exitcode.Usagef("no kubernetes: section in env.yaml to discover pods from; %s", namingHint(s))
-		}
-		name := s.env.Kubernetes.Name
-		return "app=" + name, "", name, nil
+		doc, err = getPods(s, pods)
+		return doc, "", nil, err
 	}
+	if s.env == nil || s.env.Kubernetes == nil {
+		return "", "", nil, exitcode.Usagef("no kubernetes: section in env.yaml to discover pods from; %s", namingHint(s))
+	}
+	name := s.env.Kubernetes.Name
+	if s.ns == "" {
+		return "", name, nil, exitcode.Usagef("no namespace to look for the pods of deployment/%s in; set kubernetes.namespace in env.yaml or pass %s", name, namespaceFlagName)
+	}
+	names, _, perr := s.kube.Pods(bg(), "deployment", name, s.ns)
+	if perr != nil {
+		return "", name, nil, fmt.Errorf("listing pods: %w", perr)
+	}
+	if len(names) == 0 {
+		return "", name, nil, noPodsFound(name, s.ns, false)
+	}
+	doc, err = getPods(s, names)
+	return doc, name, nil, err
+}
+
+// getPods reads the named pods in the session's namespace as one JSON document.
+func getPods(s instanceSession, names []string) (string, error) {
+	out, _, err := s.kube.Get(bg(), kube.GetOptions{Namespace: s.ns, Output: "json"}, append([]string{"pods"}, names...)...)
+	if err != nil {
+		return "", fmt.Errorf("listing pods: %w", err)
+	}
+	return string(out), nil
 }
 
 // noPodsFound explains an empty pod list in the terms of whichever branch
-// produced it, so the message names the fix rather than the symptom.
-func noPodsFound(selector, ns string, all bool) error {
+// produced it, so the message names the fix rather than the symptom. It cannot say
+// whether the deployment has no pods or does not exist (the module cannot tell them
+// apart by name), so it claims neither.
+func noPodsFound(workload, ns string, all bool) error {
 	switch {
 	case all:
-		return fmt.Errorf("no pod anywhere in the cluster is running an image matching %q", statusreport.ImageMatch)
-	case selector != "":
-		return fmt.Errorf("no pods found for selector %q in namespace %q; pass --pod explicitly", selector, ns)
+		return fmt.Errorf("no pod anywhere in the cluster matched the %s label, a name holding %q or the image %q", allLabel, allNameStem, statusreport.ImageMatch)
+	case workload != "":
+		return fmt.Errorf("no pods found for deployment/%s in namespace %q; pass --pod explicitly", workload, ns)
 	default:
 		return fmt.Errorf("none of the named pods exist in namespace %q", ns)
 	}
 }
 
-// engineNames decides which docker/podman containers are meant: every one
-// running a matching image under --all, the named ones, or the single container
-// the section in env.yaml describes.
+// engineNames decides which docker/podman containers are meant: every one found by
+// --all, the named ones, or the single container the section in env.yaml describes.
 //
-// notes carries the containers --all found but had to skip. Names come back
-// from the engine there rather than from the operator, so they are re-checked
-// before they can reach an argv (containercli.ValidName), and a skip is said out
-// loud rather than silently narrowing the result.
-func engineNames(r gdurunner.Runner, s instanceSession, conts []string, all bool) (names, notes []string, err error) {
+// --all is containercli.Client.Find with the three keys together: the ownership
+// label, a name holding allNameStem and the image name statusreport.ImageMatch,
+// stopped containers included on purpose (an instance that died is what a search
+// like this is for).
+//
+// notes carries the containers --all found but had to skip. Names come back from the
+// engine there rather than from the operator, so they are re-checked before they can
+// reach a command (containercli.SafeNames), and a skip is said out loud rather than
+// silently narrowing the result.
+func engineNames(s instanceSession, conts []string, all bool) (names, notes []string, err error) {
 	switch {
 	case all:
-		out, lerr := runner.EngineList(bg(), r, s.cmdArgv, false)
+		rows, _, lerr := s.cont.Find(bg(), containercli.Find{Label: allLabel, NameContains: allNameStem, ImageNames: []string{statusreport.ImageMatch}})
 		if lerr != nil {
-			return nil, nil, lerr
+			return nil, nil, fmt.Errorf("listing containers: %w", lerr)
 		}
-		for _, row := range containercli.ByImage(containercli.ParseList(out), statusreport.ImageMatch) {
-			if containercli.ValidName(row.Name) {
-				names = append(names, row.Name)
-			} else {
-				// %q escapes whatever control character the engine put in the name.
-				notes = append(notes, fmt.Sprintf("skipping container %q: its name contains an unsafe character (docker and podman names are [A-Za-z0-9][A-Za-z0-9_.-]*)", row.Name))
-			}
+		var unsafe []containercli.Row
+		names, unsafe = containercli.SafeNames(rows)
+		for _, row := range unsafe {
+			// %q escapes whatever control character the engine put in the name.
+			notes = append(notes, fmt.Sprintf("skipping container %q: its name contains an unsafe character (docker and podman names are [A-Za-z0-9][A-Za-z0-9_.-]*)", row.Name))
 		}
 		if len(names) == 0 {
-			return nil, notes, fmt.Errorf("no container on this host is running an image matching %q", statusreport.ImageMatch)
+			return nil, notes, fmt.Errorf("no container on this host matched the %s label, a name holding %q or the image %q", allLabel, allNameStem, statusreport.ImageMatch)
 		}
 		return names, notes, nil
 	case len(conts) > 0:
@@ -363,13 +408,13 @@ func namingHint(s instanceSession) string {
 	if s.verb == verbLogs || s.verb == verbShell {
 		return "pass " + flag + " explicitly"
 	}
-	return "pass " + flag + " explicitly, or " + allFlagName + " to search by image"
+	return "pass " + flag + " explicitly, or " + allFlagName + " to search by label, name and image"
 }
 
 // instanceRef is one instance a verb could address.
 //
 // There is no container field: every kubernetes exec and log read names
-// spec.ConnectorContainerName outright (see runner.ExecArgv), so which
+// spec.ConnectorContainerName outright (see instanceSession.target), so which
 // container to reach is a constant rather than something discovery has to carry
 // back.
 type instanceRef struct {
@@ -405,29 +450,25 @@ func sortInstances(insts []statusreport.Instance) {
 }
 
 // instanceCandidates enumerates every instance the session can see with no name
-// filter -- the selector from env.yaml, or (status only) --all's image search --
+// filter -- the pods of the deployment in env.yaml, or (status only) --all's find --
 // sorted by name.
 //
 // It is what both the logs picker and index resolution index into, so the two
 // cannot disagree about which instance is number 0.
-func instanceCandidates(r gdurunner.Runner, s instanceSession, all bool) ([]instanceRef, error) {
+func instanceCandidates(s instanceSession, all bool) ([]instanceRef, error) {
 	if s.platform == validate.PlatformKubernetes {
-		selector, match, _, err := kubeDiscovery(s, nil, all)
+		doc, group, _, err := kubePods(s, nil, all)
 		if err != nil {
 			return nil, err
 		}
-		doc, derr := runner.KubernetesPodsJSON(bg(), r, s.cmdArgv, s.ns, selector, nil, all)
-		if derr != nil {
-			return nil, derr
-		}
 		// ParsePods is asked only for names here, so the clock it measures ages
 		// against is never read; a zero time keeps the call honest about that.
-		insts, perr := statusreport.ParsePods(doc, time.Time{}, match)
+		insts, perr := statusreport.ParsePods(doc, time.Time{})
 		if perr != nil {
 			return nil, fmt.Errorf("reading the pod list: %w", perr)
 		}
 		if len(insts) == 0 {
-			return nil, noPodsFound(selector, s.ns, all)
+			return nil, noPodsFound(group, s.ns, all)
 		}
 		refs := make([]instanceRef, 0, len(insts))
 		for _, inst := range insts {
@@ -444,7 +485,7 @@ func instanceCandidates(r gdurunner.Runner, s instanceSession, all bool) ([]inst
 	// Notes from --all's unsafe-name skip are dropped here on purpose: this
 	// enumeration answers "which instances exist", and the collect run that
 	// follows reports them where they belong, against the report itself.
-	names, _, err := engineNames(r, s, nil, all)
+	names, _, err := engineNames(s, nil, all)
 	if err != nil {
 		return nil, err
 	}
@@ -488,12 +529,12 @@ func anyIndex(names []string) bool {
 // candidate is actually named "0". That is why an all-digit value forces the
 // enumeration -- the name check needs the list to check against. When no entry
 // looks like an index, nothing is fetched and the names pass straight through.
-func resolveIndexes(r gdurunner.Runner, s instanceSession, names []string, all bool) ([]string, error) {
+func resolveIndexes(s instanceSession, names []string, all bool) ([]string, error) {
 	if !anyIndex(names) {
 		return names, nil
 	}
 	flag := podOrContainerFlag(s.platform)
-	refs, err := instanceCandidates(r, s, all)
+	refs, err := instanceCandidates(s, all)
 	if err != nil {
 		return nil, fmt.Errorf("%s was given an index, which needs the list of instances to index into: %w", flag, err)
 	}
@@ -574,7 +615,7 @@ type pickerLine struct {
 // `get pods <name>` call on kubernetes was to learn which container to name,
 // and the namespace it also read back was the one the query was already scoped
 // by.
-func resolveOneInstance(r gdurunner.Runner, sess instanceSession, named string, line pickerLine) (instanceRef, bool, error) {
+func resolveOneInstance(sess instanceSession, named string, line pickerLine) (instanceRef, bool, error) {
 	var ref instanceRef
 	flag := podOrContainerFlag(sess.platform)
 
@@ -584,7 +625,7 @@ func resolveOneInstance(r gdurunner.Runner, sess instanceSession, named string, 
 		return instanceRef{name: named, namespace: sess.ns}, true, nil
 	}
 
-	refs, cerr := instanceCandidates(r, sess, false)
+	refs, cerr := instanceCandidates(sess, false)
 	if cerr != nil {
 		if named != "" {
 			return ref, false, fmt.Errorf("%s was given an index, which needs the list of instances to index into: %w", flag, cerr)

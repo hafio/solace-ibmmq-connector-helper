@@ -916,25 +916,3 @@ func TestRenderExtraHosts(t *testing.T) {
 		t.Errorf("no extra hosts set, so no key may be written:\n%s", out)
 	}
 }
-
-// TestTeardownNamesTheProjectAndServiceOnly pins the file remove hands `docker
-// compose down`: the project and its one service by name, as Render writes them,
-// and nothing else -- no config, no secret, no environment -- so down reads no
-// credential and needs nothing of the env file past docker.name and
-// docker.projectName.
-func TestTeardownNamesTheProjectAndServiceOnly(t *testing.T) {
-	d := &spec.Docker{}
-	d.Name, d.ProjectName = "solmq", "connectors"
-	want := "name: \"connectors\"\n" +
-		"services:\n" +
-		"  \"solmq\":\n" +
-		"    image: scratch\n" +
-		"    container_name: \"solmq\"\n"
-	if got := Teardown(d); got != want {
-		t.Errorf("Teardown =\n%s\nwant:\n%s", got, want)
-	}
-	d.ProjectName = ""
-	if got := Teardown(d); strings.HasPrefix(got, "name:") || !strings.HasPrefix(got, "services:\n  \"solmq\":\n") {
-		t.Errorf("no projectName, no name: line:\n%s", got)
-	}
-}

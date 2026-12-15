@@ -16,8 +16,9 @@ import (
 
 // probeRunner answers the probes a rootless podman deploy makes on a Linux host,
 // by what each command is rather than by its position: loginctl's linger state,
-// the enable call, and podman's uid and gid maps. Every other command succeeds
-// with no output. The zero answers describe a healthy host.
+// the enable call, and podman's uid and gid maps (one `podman info` that prints
+// both, joined by '|'). Every other command succeeds with no output. The zero
+// answers describe a healthy host.
 type probeRunner struct {
 	noAttach
 	calls []fakeCall
@@ -53,11 +54,11 @@ func (p *probeRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ io.Write
 		return p.lingerErr
 	case c.Argv[0] == "loginctl" && c.Argv[1] == "enable-linger":
 		return p.enableErr
-	case strings.Contains(joined, "UIDMap"):
-		scriptOut(stdout, stock(p.uidMap))
-		return p.mapErr
-	case strings.Contains(joined, "GIDMap"):
-		scriptOut(stdout, stock(p.gidMap))
+	case slices.Contains(c.Argv, "ExecStart"):
+		scriptOut(stdout, unitExecStart)
+		return nil
+	case strings.Contains(joined, "UIDMap") && strings.Contains(joined, "GIDMap"):
+		scriptOut(stdout, stock(p.uidMap)+"|"+stock(p.gidMap)+"\n")
 		return p.mapErr
 	}
 	return nil
@@ -70,7 +71,8 @@ func (p *probeRunner) ran(prefix ...string) bool {
 	})
 }
 
-// idProbes counts the podman info calls that asked for an id map.
+// idProbes counts the podman info calls that asked for the id maps: one call
+// answers both the uid map and the gid map.
 func (p *probeRunner) idProbes() int {
 	n := 0
 	for _, c := range p.calls {
@@ -121,7 +123,8 @@ func unitWritten(quadletDir string) bool {
 // before it writes anything: a user that lingers is left alone, one that does
 // not is enabled for its own account, a refused enable names what an
 // administrator runs, and a probe that cannot run is an error. Every loginctl and
-// systemctl call carries the repaired session, and no podman call does.
+// systemctl call carries the repaired session, and so does every podman call,
+// since the clients all take the scope's session.
 func TestDeployPodmanRootlessLinger(t *testing.T) {
 	for _, c := range []struct {
 		name       string
@@ -137,7 +140,7 @@ func TestDeployPodmanRootlessLinger(t *testing.T) {
 		{"enable refused: the administrator form", &probeRunner{linger: "no", enableErr: errors.New("exit status 1")}, 1,
 			[]string{"linger is not enabled for alice (Linger=no)", "sudo loginctl enable-linger alice"}, true, false},
 		{"probe fails: an error naming the command", &probeRunner{lingerErr: errors.New("exit status 1")}, 1,
-			[]string{"cannot read the linger state with `loginctl show-user 1000 --property=Linger`"}, false, false},
+			[]string{"cannot read the linger state: loginctl show-user: exit status 1"}, false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			home := t.TempDir()
@@ -162,15 +165,8 @@ func TestDeployPodmanRootlessLinger(t *testing.T) {
 				t.Errorf("nothing may be stored once linger is refused, got %+v", c.r.calls)
 			}
 			for i, call := range c.r.calls {
-				switch call.argv[0] {
-				case "loginctl", "systemctl":
-					if !reflect.DeepEqual(call.env, derivedSession) {
-						t.Errorf("call %d %v env = %v, want the session %v", i, call.argv, call.env, derivedSession)
-					}
-				default:
-					if call.env != nil {
-						t.Errorf("call %d %v must not carry the session, got %v", i, call.argv, call.env)
-					}
+				if !reflect.DeepEqual(call.env, derivedSession) {
+					t.Errorf("call %d %v env = %v, want the session %v", i, call.argv, call.env, derivedSession)
 				}
 			}
 			// Linger is settled after the preflight and before the first secret.
@@ -229,18 +225,18 @@ func TestPodmanRunAsAgainstTheSubIDRanges(t *testing.T) {
 	}{
 		{"inside the range", "", &probeRunner{}, files, nil, 1},
 		{"uid outside the range", "70000:0", &probeRunner{}, files,
-			[]string{"podman.runAs subuid 70000 is outside this user's subuid ranges (0:1 1:65536).", fix,
+			[]string{"podman.runAs 70000:0: container uid 70000 is outside this user's subuid ranges (0:1 1:65536).", fix,
 				"podman system migrate", "or to default"}, 1},
 		{"gid outside the range", "1000:70000", &probeRunner{}, files,
-			[]string{"podman.runAs subgid 70000 is outside this user's subgid ranges (0:1 1:65536)."}, 2},
+			[]string{"podman.runAs 1000:70000: container gid 70000 is outside this user's subgid ranges (0:1 1:65536)."}, 1},
 		{"no allocation at all", "1000:0", &probeRunner{noMaps: true}, files,
-			[]string{`this user has no subuid allocation, so podman.runAs "1000:0" cannot work`}, 1},
+			[]string{"podman.runAs 1000:0: this user has no subuid allocation, so container uid 1000 cannot be mapped"}, 1},
 		{"id 0 needs no range", "0:0", &probeRunner{noMaps: true}, files, nil, 0},
 		{"default needs no range", "default", &probeRunner{noMaps: true}, files, nil, 0},
 		{"unreadable files: the range is not computed", "70000:0", &probeRunner{}, nil,
 			[]string{"--add-subuids 100000-170000 --add-subgids 100000-170000 alice   # /etc/subuid unreadable: check this does not overlap"}, 1},
 		{"probe fails", "1000:0", &probeRunner{mapErr: errors.New("exit status 125")}, files,
-			[]string{`cannot check podman.runAs 1000:0 against this user's subuid ranges`, "exit status 125"}, 1},
+			[]string{`cannot check podman.runAs 1000:0 against this user's subuid and subgid ranges`, "exit status 125"}, 1},
 	} {
 		section := podmanEnv()
 		if c.runAs != "" {

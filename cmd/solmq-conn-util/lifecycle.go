@@ -1,12 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
-	"strings"
 
-	"github.com/hafio/go-deploy-utility/execguard"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/kube"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
@@ -41,7 +40,7 @@ func checkInstanceName(field, v string) error {
 //
 //   - kubernetes: stop scales the Deployment to 0, start back to
 //     kubernetes.replicas, restart is `rollout restart`.
-//   - docker: `<command line> stop|start|restart <docker.name>`; a created store is
+//   - docker: `<docker> stop|start|restart <docker.name>`; a created store is
 //     decoded again on every start.
 //   - podman: `systemctl [--user] stop|start|restart <name>.service`.
 func runLifecycle(action string, args []string, a app) int {
@@ -49,14 +48,9 @@ func runLifecycle(action string, args []string, a app) int {
 	fs := verbFlagSet(action)
 	env := envFlag(fs)
 	platform := platformFlag(fs)
-	allow := allowCommandFlag(fs)
 	pos, err := collectFlagsAndDirs(fs, args)
 	if err != nil {
 		return flagExit(action, err)
-	}
-	approvals, aerr := approvalsFrom(*allow)
-	if aerr != nil {
-		return usageExit(aerr)
 	}
 	if len(pos) > 0 {
 		fmt.Fprintf(os.Stderr, "%s: unexpected argument %q (the platform is selected with --platform)\n", action, pos[0])
@@ -71,7 +65,8 @@ func runLifecycle(action string, args []string, a app) int {
 	if perr != nil {
 		return usageExit(perr)
 	}
-	var out string
+	noteClients(name, e)
+	out := &capture{}
 	switch name {
 	case validate.PlatformKubernetes:
 		k := e.Kubernetes
@@ -83,27 +78,49 @@ func runLifecycle(action string, args []string, a app) int {
 				return usageExit(err)
 			}
 		}
+		kc, cerr := newKube(r, k, out)
+		if cerr != nil {
+			return errExit(cerr)
+		}
 		kprobes, kerr := runner.KubernetesProbes(action, k.Namespace, nil, false)
 		if kerr != nil {
 			return errExit(kerr)
 		}
-		if code, ok := preflight(r, action, name, k.CommandLine(), false, kprobes, approvals); !ok {
+		if code, ok := preflight(action, name, kc, nil, kprobes, out); !ok {
 			return code
 		}
-		out, err = runner.KubernetesLifecycle(bg(), r, k.CommandLine(), action, k.Namespace, k.Name, k.ReplicaCount(), approvals)
+		switch action {
+		case runner.ActionStop:
+			_, err = kc.Scale(bg(), "deployment", k.Name, k.Namespace, 0)
+		case runner.ActionStart:
+			_, err = kc.Scale(bg(), "deployment", k.Name, k.Namespace, k.ReplicaCount())
+		default:
+			_, err = kc.RolloutRestart(bg(), "deployment", k.Name, k.Namespace)
+		}
 		// start and restart wait for the pods to roll; stop has nothing to wait for.
 		if err == nil && action != runner.ActionStop {
-			out, err = waitForRollout(r, k, out, approvals)
+			err = waitForRollout(kc, k, out)
 		}
 	case validate.PlatformDocker:
 		d := e.Docker
 		if err := checkInstanceName("docker.name", d.Name); err != nil {
 			return usageExit(err)
 		}
-		if code, ok := preflight(r, action, name, d.CommandLine(), false, nil, approvals); !ok {
+		dc, cerr := newDocker(r, d, out)
+		if cerr != nil {
+			return errExit(cerr)
+		}
+		if code, ok := preflight(action, name, nil, dc, nil, out); !ok {
 			return code
 		}
-		out, err = runner.DockerLifecycle(bg(), r, d.CommandLine(), action, d.Name, approvals)
+		switch action {
+		case runner.ActionStop:
+			_, err = dc.Stop(bg(), d.Name)
+		case runner.ActionStart:
+			_, err = dc.Start(bg(), d.Name)
+		default:
+			_, err = dc.Restart(bg(), d.Name)
+		}
 	default:
 		p := e.Podman
 		if err := checkInstanceName("podman.name", p.Name); err != nil {
@@ -113,33 +130,49 @@ func runLifecycle(action string, args []string, a app) int {
 		if serr != nil {
 			return errExit(serr)
 		}
-		if code, ok := preflight(r, action, name, p.CommandLine(), sc.UserMode, nil, approvals); !ok {
+		ec, eerr := newPodmanEngine(r, p, sc, out)
+		if eerr != nil {
+			return errExit(eerr)
+		}
+		sd, derr := newSystemd(r, sc, out)
+		if derr != nil {
+			return errExit(derr)
+		}
+		if code, ok := preflight(action, name, nil, ec, nil, out); !ok {
 			return code
 		}
-		out, err = runner.PodmanLifecycle(bg(), r, sc, action, gen.PodmanServiceName(p.Name))
+		service := gen.PodmanServiceName(p.Name)
+		switch action {
+		case runner.ActionStop:
+			_, err = sd.Stop(bg(), service)
+		case runner.ActionStart:
+			_, err = sd.Start(bg(), service)
+		default:
+			_, err = sd.Restart(bg(), service)
+		}
 	}
-	return report(action, name, out, err)
+	return report(action, name, out.Take(), err)
 }
 
-// waitForRollout waits until the Deployment has rolled out (kube.RolloutStatus, up
-// to kube.RolloutTimeout), after a deploy's apply and after start and restart. out
-// is what the command printed so far; the wait's output is appended to it, so the
-// one ok:/error: line at the end still reports everything.
+// waitForRollout waits until the Deployment has rolled out (kube.Client.RolloutStatus, up
+// to kube.DefaultRolloutTimeout), after a deploy's apply and after start and restart. What
+// the wait printed lands in out, the capture the client writes to, so the one ok:/error:
+// line at the end still reports everything.
 //
 // The wait is a convenience, and the change is already applied: when kubectl refuses
-// it (kube.Forbidden) the result is a warning and a success, since a rollout this
-// identity may not watch is no failed deploy. A timeout or a rollout that fails is an
-// error, exit 1.
-func waitForRollout(r gdurunner.Runner, k *spec.Kubernetes, out string, approvals execguard.Approvals) (string, error) {
+// it (runner.ErrRefused) the result is a warning written to out and a success, since a
+// rollout this identity may not watch is no failed deploy. A timeout or a rollout that
+// fails is an error, exit 1.
+func waitForRollout(kc *kube.Client, k *spec.Kubernetes, out *capture) error {
 	name, ns := k.Name, k.Namespace
-	wout, werr := runner.KubernetesRolloutStatus(bg(), r, k.CommandLine(), ns, name, approvals)
-	out = strings.TrimSpace(out + "\n" + wout)
+	_, werr := kc.RolloutStatus(bg(), "deployment", name, ns, kube.DefaultRolloutTimeout)
 	switch {
 	case werr == nil:
-		return out, nil
-	case kube.Forbidden(wout):
-		return out + fmt.Sprintf("\nwarning: the wait for deployment/%s to roll out was refused, so it was not watched; "+
-			"the change was applied", name), nil
+		return nil
+	case errors.Is(werr, gdurunner.ErrRefused):
+		fmt.Fprintf(out, "\nwarning: the wait for deployment/%s to roll out was refused, so it was not watched; "+
+			"the change was applied\n", name)
+		return nil
 	}
-	return out, fmt.Errorf("deployment/%s did not finish rolling out: %w", name, werr)
+	return fmt.Errorf("deployment/%s did not finish rolling out: %w", name, werr)
 }

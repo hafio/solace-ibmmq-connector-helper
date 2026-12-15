@@ -14,7 +14,7 @@ import (
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/envblock"
-	"github.com/hafio/go-deploy-utility/execguard"
+	"github.com/hafio/go-deploy-utility/podman"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
@@ -333,6 +333,17 @@ func (l *liveRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ io.Writer
 	return nil
 }
 
+// liveClient is the podman client of the tests below, built over l with no output
+// kept, as the deploy and validate paths build theirs (newPodman).
+func liveClient(t *testing.T, l *liveRunner) *podman.Client {
+	t.Helper()
+	pc, err := newPodman(l, &spec.Podman{}, runner.QuadletScope{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pc
+}
+
 // podmanRes builds a podman.resources block: memory and cpuset are the module's
 // keys, and cpu the tool's own beside them.
 func podmanRes(cpu, cpuset, memory string) spec.ContainerResources {
@@ -415,7 +426,7 @@ func TestPodmanLiveChecks(t *testing.T) {
 
 	t.Run("nothing asked, nothing run", func(t *testing.T) {
 		l := &liveRunner{}
-		errs, warns := podmanLiveChecks(l, &spec.Podman{}, nil, rootless, execguard.Approvals{}, true)
+		errs, warns := podmanLiveChecks(liveClient(t, l), &spec.Podman{}, nil, rootless, true)
 		if len(errs)+len(warns) != 0 || len(l.calls) != 0 {
 			t.Errorf("errs=%v warns=%v calls=%v", errs, warns, l.calls)
 		}
@@ -423,7 +434,7 @@ func TestPodmanLiveChecks(t *testing.T) {
 	t.Run("resources run one info", func(t *testing.T) {
 		l := &liveRunner{host: hostInfoJSON(4, "cpu", "memory")}
 		p := &spec.Podman{Resources: podmanRes("1", "0", "1g")}
-		errs, warns := podmanLiveChecks(l, p, nil, rootless, execguard.Approvals{}, false)
+		errs, warns := podmanLiveChecks(liveClient(t, l), p, nil, rootless, false)
 		if len(warns) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "podman.resources.cpuset needs the cpuset cgroup controller") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
@@ -434,21 +445,21 @@ func TestPodmanLiveChecks(t *testing.T) {
 	t.Run("rootful skips the controllers", func(t *testing.T) {
 		l := &liveRunner{host: hostInfoJSON(4)}
 		p := &spec.Podman{Resources: podmanRes("", "", "1g")}
-		if errs, warns := podmanLiveChecks(l, p, nil, runner.QuadletScope{}, execguard.Approvals{}, false); len(errs)+len(warns) != 0 {
+		if errs, warns := podmanLiveChecks(liveClient(t, l), p, nil, runner.QuadletScope{}, false); len(errs)+len(warns) != 0 {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
 	})
 	t.Run("an unreadable host is a warning", func(t *testing.T) {
 		l := &liveRunner{hostErr: fmt.Errorf("exit status 125")}
 		p := &spec.Podman{Resources: podmanRes("", "", "1g")}
-		errs, warns := podmanLiveChecks(l, p, nil, rootless, execguard.Approvals{}, false)
-		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "podman.resources was not checked against this host: podman info: exit status 125") {
+		errs, warns := podmanLiveChecks(liveClient(t, l), p, nil, rootless, false)
+		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "podman.resources was not checked against this host: podman info: ") || !strings.Contains(warns[0], "exit status 125") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
 	})
 	t.Run("extraHosts below the floor is an error when validating", func(t *testing.T) {
 		l := &liveRunner{version: "5.2.1"}
-		errs, warns := podmanLiveChecks(l, &spec.Podman{}, hosts, rootless, execguard.Approvals{}, true)
+		errs, warns := podmanLiveChecks(liveClient(t, l), &spec.Podman{}, hosts, rootless, true)
 		if len(warns) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "extraHosts: podman 5.2 is older than 5.3: a unit written for 5.3 may not load on this host; upgrade podman to 5.3 or newer; or remove extraHosts") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
@@ -458,7 +469,7 @@ func TestPodmanLiveChecks(t *testing.T) {
 	})
 	t.Run("extraHosts below the floor is a warning on deploy", func(t *testing.T) {
 		l := &liveRunner{version: "4.9.4-rhel"}
-		errs, warns := podmanLiveChecks(l, &spec.Podman{}, hosts, rootless, execguard.Approvals{}, false)
+		errs, warns := podmanLiveChecks(liveClient(t, l), &spec.Podman{}, hosts, rootless, false)
 		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "extraHosts: podman 4.9 is older than 5.3") || !strings.Contains(warns[0], "The deploy goes on") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
@@ -466,21 +477,21 @@ func TestPodmanLiveChecks(t *testing.T) {
 	t.Run("extraHosts from the floor passes", func(t *testing.T) {
 		for _, v := range []string{"5.3.0", "v5.8.2", "6.0.0-rc1"} {
 			l := &liveRunner{version: v}
-			if errs, warns := podmanLiveChecks(l, &spec.Podman{}, hosts, rootless, execguard.Approvals{}, true); len(errs)+len(warns) != 0 {
+			if errs, warns := podmanLiveChecks(liveClient(t, l), &spec.Podman{}, hosts, rootless, true); len(errs)+len(warns) != 0 {
 				t.Errorf("version %q: errs=%v warns=%v", v, errs, warns)
 			}
 		}
 	})
 	t.Run("an unreadable version is a warning", func(t *testing.T) {
 		l := &liveRunner{versionErr: fmt.Errorf("exit status 1")}
-		errs, warns := podmanLiveChecks(l, &spec.Podman{}, hosts, rootless, execguard.Approvals{}, true)
+		errs, warns := podmanLiveChecks(liveClient(t, l), &spec.Podman{}, hosts, rootless, true)
 		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "extraHosts was not checked against this host's podman (the unit's AddHost= needs podman 5.3): podman version: exit status 1") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
 	})
 	t.Run("a version that cannot be told is a warning", func(t *testing.T) {
 		l := &liveRunner{version: "unknown"}
-		errs, warns := podmanLiveChecks(l, &spec.Podman{}, hosts, rootless, execguard.Approvals{}, true)
+		errs, warns := podmanLiveChecks(liveClient(t, l), &spec.Podman{}, hosts, rootless, true)
 		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "extraHosts was not checked against this host's podman (the unit's AddHost= needs podman 5.3): podman: the podman version could not be read") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}

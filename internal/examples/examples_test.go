@@ -109,6 +109,31 @@ func TestShippedExamplesValidate(t *testing.T) {
 	}
 }
 
+// TestEnvPodmanCLIExampleValidWhenUncommented keeps the commented podman.cli
+// example shipped in env.yaml honest: uncommented, the line loads as the section's
+// cli and the file still validates with no error.
+func TestEnvPodmanCLIExampleValidWhenUncommented(t *testing.T) {
+	dir := t.TempDir()
+	req := shippedExamplesRequest(t, dir)
+	writeExampleStores(t, dir)
+	const commented, live = "  # cli: podman  ", "  cli: podman    "
+	text := string(req.Env.Data)
+	if strings.Count(text, commented) != 1 {
+		t.Fatalf("env.yaml no longer carries the one commented podman cli line, found %d", strings.Count(text, commented))
+	}
+	req.Env.Data = []byte(strings.Replace(text, commented, live, 1))
+	env, err := spec.LoadEnv(req.Env.Data, testResolver(dir).Home)
+	if err != nil {
+		t.Fatalf("the example with podman.cli uncommented must load: %v", err)
+	}
+	if env.Podman == nil || env.Podman.CLI != "podman" {
+		t.Errorf("podman.cli = %+v, want podman", env.Podman)
+	}
+	if errs, _ := gen.Validate(req, testResolver(dir)); len(errs) != 0 {
+		t.Fatalf("the example with podman.cli uncommented must validate, got: %v", errs)
+	}
+}
+
 // TestWorkflow0TransformExampleValidWhenUncommented keeps the transform
 // example shipped in workflow-0.yaml honest: uncommented -- every line from
 // "# transform:" to the end of the file loses its "# " -- the set still

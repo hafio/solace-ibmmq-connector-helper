@@ -3,14 +3,18 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/envblock"
+	"github.com/hafio/go-deploy-utility/exitcode"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/dockergen"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
@@ -211,8 +215,8 @@ func TestDeployDockerDeclinedRunsNothing(t *testing.T) {
 	}
 }
 
-// A listing that cannot be read is an error, exit 1, naming the container: with no
-// answer the deploy cannot say whether it would restart a running service, and it
+// A listing that cannot be read is an error, exit 1, with what the engine said: with
+// no answer the deploy cannot say whether it would restart a running service, and it
 // must not guess.
 func TestDeployDockerFailedRunningProbeIsAnError(t *testing.T) {
 	envPath := dockerSpec(t)
@@ -221,7 +225,7 @@ func TestDeployDockerFailedRunningProbeIsAnError(t *testing.T) {
 	if code != 1 || asked != "" {
 		t.Fatalf("exit=%d, asked %q, want 1 and no question:\n%s", code, asked, stderr)
 	}
-	for _, w := range []string{"solmq-conn", "Cannot connect to the Docker daemon"} {
+	for _, w := range []string{"the container listing failed", "Cannot connect to the Docker daemon"} {
 		if !strings.Contains(stderr, w) {
 			t.Errorf("stderr should carry %q, got:\n%s", w, stderr)
 		}
@@ -269,14 +273,40 @@ func TestDeployKubernetesNeverPromptsAndRefusesNoPrompt(t *testing.T) {
 
 // podmanDeployRunner answers what a podman redeploy asks, by what each command is:
 // the client version, the value stored under each secret (stored, by secret name; a
-// name not in the map is a missing secret, which fails) and the unit's state. Every
-// other command succeeds with no output.
+// name not in the map is a missing secret, which fails), the store's id of each secret
+// (ids, read by `secret inspect` without --showsecret), the unit's state, and the
+// running container (`container inspect`: its digest label and the secrets and ids it
+// was created with). Every other command succeeds with no output.
 type podmanDeployRunner struct {
 	noAttach
 	calls   []fakeCall
 	stored  map[string]string
 	state   string
 	version string // "" answers 5.8.2
+
+	// ids is the secret store's id of each name; nil gives every stored secret the id
+	// "id-<name>". idsErr fails the read of the ids.
+	ids    map[string]string
+	idsErr bool
+
+	// The running container: its deploy-digest label ("" for none), the secrets it was
+	// created with (name to the id it recorded), and whether the inspect fails.
+	digest    string
+	refs      map[string]string
+	noInspect bool
+
+	// The program the unit runs (`systemctl show -p ExecStart`): "" answers
+	// /usr/bin/podman; execErr fails the read.
+	program string
+	execErr bool
+}
+
+// execStart is the `systemctl show -p ExecStart` answer.
+func (p *podmanDeployRunner) execStart() string {
+	if p.program == "" {
+		return unitExecStart
+	}
+	return "ExecStart={ path=" + p.program + " ; argv[]=" + p.program + " run ; ignore_errors=no }\n"
 }
 
 func (p *podmanDeployRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ io.Writer) error {
@@ -288,25 +318,99 @@ func (p *podmanDeployRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ i
 			v = "5.8.2"
 		}
 		scriptOut(stdout, v+"\n")
-	case containsToken(c.Argv, "secret") && containsToken(c.Argv, "inspect"):
+	case containsToken(c.Argv, "secret") && containsToken(c.Argv, "inspect") && containsToken(c.Argv, "--showsecret"):
 		v, ok := p.stored[c.Argv[len(c.Argv)-1]]
 		if !ok {
-			return errors.New("no such secret")
+			return exitcode.Exited("podman", 125)
 		}
 		scriptOut(stdout, v+"\n")
+	case containsToken(c.Argv, "secret") && containsToken(c.Argv, "inspect"):
+		return p.readIDs(stdout, c.Argv)
+	case containsToken(c.Argv, "container") && containsToken(c.Argv, "inspect"):
+		if p.noInspect {
+			return exitcode.Exited("podman", 125)
+		}
+		scriptOut(stdout, p.inspectJSON())
+	case containsToken(c.Argv, "ExecStart"):
+		if p.execErr {
+			return exitcode.Exited("systemctl", 1)
+		}
+		scriptOut(stdout, p.execStart())
 	case containsToken(c.Argv, "is-active"):
 		scriptOut(stdout, p.state+"\n")
 		if p.state != "active" && p.state != "reloading" {
-			return errors.New("exit status 3")
+			return exitcode.Exited("systemctl", 3)
 		}
 	}
 	return nil
+}
+
+// storeID is the secret store's id of name, and whether the store holds it.
+func (p *podmanDeployRunner) storeID(name string) (string, bool) {
+	if p.ids != nil {
+		id, ok := p.ids[name]
+		return id, ok
+	}
+	if _, ok := p.stored[name]; !ok {
+		return "", false
+	}
+	return "id-" + name, true
+}
+
+// readIDs answers `secret inspect --format "{{.Spec.Name}} {{.ID}}" <names...>`: one
+// "name id" line for each name the store holds, and a failed exit when one is missing,
+// as podman does.
+func (p *podmanDeployRunner) readIDs(stdout io.Writer, argv []string) error {
+	if p.idsErr {
+		return exitcode.Exited("podman", 125)
+	}
+	missing := false
+	for _, n := range argv[slices.Index(argv, "--format")+2:] {
+		if id, ok := p.storeID(n); ok {
+			scriptOut(stdout, n+" "+id+"\n")
+		} else {
+			missing = true
+		}
+	}
+	if missing {
+		return exitcode.Exited("podman", 125)
+	}
+	return nil
+}
+
+// inspectJSON is `podman container inspect solmq-conn` for the running container.
+func (p *podmanDeployRunner) inspectJSON() string {
+	labels := `{}`
+	if p.digest != "" {
+		labels = fmt.Sprintf(`{%q:%q}`, spec.LabelDeployDigestKey, p.digest)
+	}
+	names := make([]string, 0, len(p.refs))
+	for n := range p.refs {
+		names = append(names, n)
+	}
+	slices.Sort(names)
+	secrets := make([]string, len(names))
+	for i, n := range names {
+		secrets[i] = fmt.Sprintf(`{"Name":%q,"ID":%q}`, n, p.refs[n])
+	}
+	return `[{"Name":"solmq-conn","State":{"Status":"running"},"Config":{"Image":"img:1","Labels":` + labels +
+		`,"Secrets":[` + strings.Join(secrets, ",") + `]}}]`
 }
 
 // did reports whether any call began with prefix.
 func (p *podmanDeployRunner) did(prefix ...string) bool {
 	for _, c := range p.calls {
 		if len(c.argv) >= len(prefix) && reflect.DeepEqual(c.argv[:len(prefix)], prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// removesSecret reports whether a `podman secret rm` named name.
+func removesSecret(calls []fakeCall, name string) bool {
+	for _, c := range calls {
+		if len(c.argv) > 3 && c.argv[1] == "secret" && c.argv[2] == "rm" && containsToken(c.argv, name) {
 			return true
 		}
 	}
@@ -372,13 +476,34 @@ func (r podmanRedeploy) unit(t *testing.T) string {
 	return string(b)
 }
 
+// digestLabelRE finds the deploy digest the unit stamps on its container, in the unit
+// the first deploy wrote.
+var digestLabelRE = regexp.MustCompile(`Label="` + regexp.QuoteMeta(spec.LabelDeployDigestKey) + `=([0-9a-f]+)"`)
+
+// running is the runner of a redeploy whose unit is in state and whose container, when
+// it runs, is exactly what the first deploy created: the unit's own digest and every
+// secret under the id the store holds now. A test changes the one thing it is about.
+func (r podmanRedeploy) running(t *testing.T, state string) *podmanDeployRunner {
+	t.Helper()
+	m := digestLabelRE.FindStringSubmatch(r.unit(t))
+	if m == nil {
+		t.Fatalf("the unit carries no deploy digest label:\n%s", r.unit(t))
+	}
+	p := &podmanDeployRunner{stored: r.stored, state: state, digest: m[1], refs: map[string]string{}, ids: map[string]string{}}
+	for n := range r.stored {
+		p.refs[n], p.ids[n] = "id-"+n, "id-"+n
+	}
+	return p
+}
+
 // An unchanged deploy of a running unit writes nothing and restarts nothing: the
-// unit matches the file on disk, every stored secret reads back as this value, so
+// unit matches the file on disk, every stored secret reads back as this value, and the
+// running container carries this unit's digest and the secrets the store holds now, so
 // there is nothing to ask and nothing to do -- and it says how to restart.
 func TestDeployPodmanUnchangedRunningIsLeftAlone(t *testing.T) {
 	r := deployedPodman(t)
 	before := r.unit(t)
-	p := &podmanDeployRunner{stored: r.stored, state: "active"}
+	p := r.running(t, "active")
 	code, stderr, asked := r.run(t, p, false, "")
 	if code != 0 || asked != "" {
 		t.Fatalf("exit=%d, asked %q; want 0 and no question (no terminal is needed):\n%s", code, asked, stderr)
@@ -398,13 +523,17 @@ func TestDeployPodmanUnchangedRunningIsLeftAlone(t *testing.T) {
 	if !p.did("systemctl", "--user", "is-active", "solmq-conn.service") {
 		t.Errorf("the unit's state is always read, got %+v", p.calls)
 	}
+	if !p.did("podman", "container", "inspect", "solmq-conn") {
+		t.Errorf("a running unit's container is compared with the unit, got %+v", p.calls)
+	}
 }
 
 // An unchanged deploy of a unit that is not running starts it: nothing is written
-// and nothing is reloaded, but a stopped service is brought up.
+// and nothing is reloaded, but a stopped service is brought up. There is no running
+// container to compare, so none is inspected.
 func TestDeployPodmanUnchangedStoppedIsStarted(t *testing.T) {
 	r := deployedPodman(t)
-	p := &podmanDeployRunner{stored: r.stored, state: "inactive"}
+	p := r.running(t, "inactive")
 	code, stderr, asked := r.run(t, p, false, "")
 	if code != 0 || asked != "" {
 		t.Fatalf("exit=%d, asked %q:\n%s", code, asked, stderr)
@@ -412,9 +541,10 @@ func TestDeployPodmanUnchangedStoppedIsStarted(t *testing.T) {
 	if !p.did("systemctl", "--user", "start", "solmq-conn.service") {
 		t.Errorf("a stopped unit is started, got %+v", p.calls)
 	}
-	for _, prefix := range [][]string{{"podman", "secret", "create"}, {"systemctl", "--user", "daemon-reload"}, {"systemctl", "--user", "restart"}} {
+	for _, prefix := range [][]string{{"podman", "secret", "create"}, {"systemctl", "--user", "daemon-reload"}, {"systemctl", "--user", "restart"},
+		{"podman", "container", "inspect"}} {
 		if p.did(prefix...) {
-			t.Errorf("nothing changed, yet the deploy ran %v", prefix)
+			t.Errorf("nothing changed and nothing runs, yet the deploy ran %v", prefix)
 		}
 	}
 }
@@ -422,7 +552,8 @@ func TestDeployPodmanUnchangedStoppedIsStarted(t *testing.T) {
 // One changed secret asks, names the secret (never a value), writes only
 // that secret -- the unchanged ones are skipped -- leaves the unchanged unit as it is,
 // reloads and restarts. A secret with no label, or one that does not exist, is a
-// change too.
+// change too. The secret is stored through the client's CreateSecret: one `secret create
+// --replace` with the instance's ownership labels, the value on stdin alone.
 func TestDeployPodmanChangedSecretAsksThenWritesOnlyIt(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -438,13 +569,14 @@ func TestDeployPodmanChangedSecretAsksThenWritesOnlyIt(t *testing.T) {
 			for k, v := range r.stored {
 				stored[k] = v
 			}
-			p := &podmanDeployRunner{stored: c.stale(stored), state: "active"}
+			p := r.running(t, "active")
+			p.stored = c.stale(stored)
 			code, stderr, asked := r.run(t, p, true, "y\n")
 			if code != 0 {
 				t.Fatalf("exit=%d:\n%s", code, stderr)
 			}
 			if !strings.Contains(asked, "solmq-conn.service is running") || !strings.Contains(asked, "the secrets solmq-conn-application.yml") ||
-				strings.Contains(asked, "its unit") {
+				strings.Contains(asked, "its unit") || strings.Contains(asked, "its running container") {
 				t.Errorf("the question should name the service and only the changed secret, got %q", asked)
 			}
 			if strings.Contains(asked+stderr, r.stored["solmq-conn-application.yml"]) {
@@ -458,8 +590,17 @@ func TestDeployPodmanChangedSecretAsksThenWritesOnlyIt(t *testing.T) {
 				t.Error("the stored value is the one the first deploy rendered")
 			}
 			for _, c := range p.calls {
-				if len(c.argv) > 3 && c.argv[2] == "create" && containsToken(c.argv, got["solmq-conn-application.yml"]) {
-					t.Error("a value must never reach argv")
+				if len(c.argv) > 3 && c.argv[2] == "create" {
+					if containsToken(c.argv, got["solmq-conn-application.yml"]) {
+						t.Error("a value must never reach argv")
+					}
+					owned := false
+					for _, tok := range c.argv {
+						owned = owned || strings.HasPrefix(tok, "deploy.solace.com/instance=")
+					}
+					if !containsToken(c.argv, "--replace") || !owned {
+						t.Errorf("the secret is created with --replace and the ownership labels, got %v", c.argv)
+					}
 				}
 			}
 			if !p.did("systemctl", "--user", "daemon-reload") || !p.did("systemctl", "--user", "restart", "solmq-conn.service") || p.did("systemctl", "--user", "start") {
@@ -472,13 +613,87 @@ func TestDeployPodmanChangedSecretAsksThenWritesOnlyIt(t *testing.T) {
 	}
 }
 
+// The running container is compared with what this deploy would start, and any
+// difference asks first, naming the container and nothing else (the unit and every
+// stored value are unchanged): another digest or none (a deploy that died half-way
+// left a container the unit no longer describes), a secret the store holds under another
+// id than the container was created with (replaced since), a secret the container uses
+// that the store no longer holds, and a store or a container that cannot be read, each
+// of which counts as changed. A yes reloads and restarts, and stores no secret.
+func TestDeployPodmanRunningContainerDifferingAsksAndRestarts(t *testing.T) {
+	const app = "solmq-conn-application.yml"
+	for _, c := range []struct {
+		name   string
+		mutate func(p *podmanDeployRunner)
+	}{
+		{"a different digest", func(p *podmanDeployRunner) { p.digest = "0000" }},
+		{"no digest label", func(p *podmanDeployRunner) { p.digest = "" }},
+		{"a secret replaced since", func(p *podmanDeployRunner) { p.refs[app] = "an-older-id" }},
+		{"a secret gone from the store", func(p *podmanDeployRunner) { delete(p.ids, app) }},
+		{"the store cannot be read", func(p *podmanDeployRunner) { p.idsErr = true }},
+		{"the inspect fails", func(p *podmanDeployRunner) { p.noInspect = true }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := deployedPodman(t)
+			before := r.unit(t)
+			p := r.running(t, "active")
+			c.mutate(p)
+			code, stderr, asked := r.run(t, p, true, "y\n")
+			if code != 0 {
+				t.Fatalf("exit=%d:\n%s", code, stderr)
+			}
+			if !strings.Contains(asked, "solmq-conn.service is running and its running container changed, so it will be restarted") ||
+				strings.Contains(asked, "its unit") || strings.Contains(asked, "the secrets") {
+				t.Errorf("the question should name only the running container, got %q", asked)
+			}
+			if !p.did("podman", "container", "inspect", "solmq-conn") {
+				t.Errorf("the container is inspected, got %+v", p.calls)
+			}
+			// The one removal is the idempotent cleanup of the logback secret this spec does
+			// not mount; no secret is created or replaced.
+			if len(creates(p.calls)) != 0 || removesSecret(p.calls, "solmq-conn-application.yml") {
+				t.Errorf("no secret changed, yet the store was written: %+v", p.calls)
+			}
+			if !p.did("systemctl", "--user", "daemon-reload") || !p.did("systemctl", "--user", "restart", "solmq-conn.service") {
+				t.Errorf("a differing running container is reloaded and restarted, got %+v", p.calls)
+			}
+			if r.unit(t) != before {
+				t.Error("the unit did not change and must not be rewritten")
+			}
+		})
+	}
+}
+
+// A differing running container is a change like any other: with no terminal and no
+// --no-prompt the question cannot be asked, exit 1 naming the flag with nothing
+// restarted, and --no-prompt approves it.
+func TestDeployPodmanRunningContainerDifferingNonTTYAndNoPrompt(t *testing.T) {
+	r := deployedPodman(t)
+	p := r.running(t, "active")
+	p.digest = "0000"
+	code, stderr, _ := r.run(t, p, false, "")
+	if code != 1 || !strings.Contains(stderr, noPromptFlagName) || !strings.Contains(stderr, "the redeploy") {
+		t.Fatalf("exit=%d, want 1 naming %s:\n%s", code, noPromptFlagName, stderr)
+	}
+	if p.did("systemctl", "--user", "restart") || p.did("systemctl", "--user", "daemon-reload") {
+		t.Errorf("nothing may be reloaded or restarted: %+v", p.calls)
+	}
+
+	p = r.running(t, "active")
+	p.digest = "0000"
+	if code, stderr, asked := r.run(t, p, false, "", noPromptFlagName); code != 0 || asked != "" || !p.did("systemctl", "--user", "restart", "solmq-conn.service") {
+		t.Errorf("--no-prompt approves: exit=%d, asked %q, calls %+v\n%s", code, asked, p.calls, stderr)
+	}
+}
+
 // Reading a value back needs podman 4.7: below it, or with a version that cannot be
 // read, every secret counts as changed and none is probed. A matching value on 4.7
 // and newer is skipped, and a probe that fails (above, "no such secret") is a change.
 func TestDeployPodmanOlderPodmanCountsEverySecretChangedAndProbesNone(t *testing.T) {
 	for _, v := range []string{"4.6.2", "not a version"} {
 		r := deployedPodman(t)
-		p := &podmanDeployRunner{stored: r.stored, state: "inactive", version: v}
+		p := r.running(t, "inactive")
+		p.version = v
 		code, stderr, asked := r.run(t, p, false, "")
 		if code != 0 || asked != "" {
 			t.Fatalf("version %q: exit=%d, asked %q:\n%s", v, code, asked, stderr)
@@ -496,6 +711,12 @@ func TestDeployPodmanOlderPodmanCountsEverySecretChangedAndProbesNone(t *testing
 				t.Errorf("version %q: no --replace below 4.7: %v", v, c.argv)
 			}
 		}
+		// Below 4.7 the client removes a secret before it creates it again.
+		for name := range r.stored {
+			if !p.did("podman", "secret", "rm", "--ignore", name) {
+				t.Errorf("version %q: %s is removed before it is created again, got %+v", v, name, p.calls)
+			}
+		}
 	}
 }
 
@@ -503,7 +724,7 @@ func TestDeployPodmanOlderPodmanCountsEverySecretChangedAndProbesNone(t *testing
 // is read before any comparison.
 func TestDeployPodmanReadsTheVersionThenEachSecretBack(t *testing.T) {
 	r := deployedPodman(t)
-	p := &podmanDeployRunner{stored: r.stored, state: "active"}
+	p := r.running(t, "active")
 	if code, stderr, _ := r.run(t, p, false, ""); code != 0 {
 		t.Fatalf("exit=%d:\n%s", code, stderr)
 	}
@@ -527,10 +748,10 @@ func TestDeployPodmanReadsTheVersionThenEachSecretBack(t *testing.T) {
 // A changed unit alone asks too, and is the one thing written: no secret is touched.
 func TestDeployPodmanChangedUnitAsksAndWritesOnlyIt(t *testing.T) {
 	r := deployedPodman(t)
+	p := r.running(t, "reloading") // read before the unit is replaced below
 	if err := os.WriteFile(r.unitPath, []byte("[Container]\nImage=old\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	p := &podmanDeployRunner{stored: r.stored, state: "reloading"}
 	code, stderr, asked := r.run(t, p, true, "yes\n")
 	if code != 0 || !strings.Contains(asked, "its unit changed") {
 		t.Fatalf("exit=%d, asked %q:\n%s", code, asked, stderr)
@@ -626,14 +847,19 @@ func TestPodmanChangeSummary(t *testing.T) {
 	for _, c := range []struct {
 		unit    bool
 		secrets []podmanSecret
+		running bool
 		want    string
 	}{
-		{true, nil, "its unit"},
-		{false, two, "the secrets a, b"},
-		{true, two[:1], "its unit and the secrets a"},
+		{true, nil, false, "its unit"},
+		{false, two, false, "the secrets a, b"},
+		{true, two[:1], false, "its unit and the secrets a"},
+		// The running container is named only when it is the one thing that differs.
+		{false, nil, true, "its running container"},
+		{true, nil, true, "its unit"},
+		{false, two, true, "the secrets a, b"},
 	} {
-		if got := podmanChangeSummary(c.unit, c.secrets); got != c.want {
-			t.Errorf("podmanChangeSummary(%v, %v) = %q, want %q", c.unit, c.secrets, got, c.want)
+		if got := podmanChangeSummary(c.unit, c.secrets, c.running); got != c.want {
+			t.Errorf("podmanChangeSummary(%v, %v, %v) = %q, want %q", c.unit, c.secrets, c.running, got, c.want)
 		}
 	}
 }
@@ -662,5 +888,54 @@ func TestSessionRootless(t *testing.T) {
 		if got := c.s.rootless(); got != c.want {
 			t.Errorf("%s: rootless() = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// A podman deploy holds podman.cli to the program the unit runs before it creates a
+// secret or starts anything: the unit is written and loaded, its ExecStart program is
+// read (`systemctl show -p ExecStart`), and a program that is another file, one that
+// cannot be resolved or a read that fails ends the deploy with no secret created and
+// nothing started, saying so. A podman.cli that is a link to the unit's program passes
+// (TestCliKeysTakeAnyProgramAndSayWhich, podman /opt/bin/podman-remote).
+func TestDeployPodmanRefusesAProgramOtherThanTheUnitsBeforeAnySecret(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		mutate func(p *podmanDeployRunner)
+		want   []string
+	}{
+		{"another program", func(p *podmanDeployRunner) { p.program = "/opt/bin/other" },
+			[]string{"podman.cli runs /usr/bin/podman, but systemd runs /opt/bin/other", "set podman.cli to /opt/bin/other"}},
+		{"a program that does not resolve", func(p *podmanDeployRunner) { p.program = "missing" },
+			[]string{`the program systemd runs for the units, "missing", cannot be resolved`}},
+		{"the program cannot be read", func(p *podmanDeployRunner) { p.execErr = true },
+			[]string{"cannot read the program solmq-conn.service runs, so podman.cli cannot be compared with it"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := deployedPodman(t)
+			stored := map[string]string{}
+			for k, v := range r.stored {
+				stored[k] = v
+			}
+			stored["solmq-conn-application.yml"] = "old" // a secret that would be replaced
+			p := r.running(t, "inactive")
+			p.stored = stored
+			c.mutate(p)
+			code, stderr, _ := r.run(t, p, false, "", "--no-prompt")
+			if code != 1 {
+				t.Fatalf("exit=%d, want 1:\n%s", code, stderr)
+			}
+			for _, w := range append(c.want, "the unit is in place but no secret was created and nothing was started") {
+				if !strings.Contains(stderr, w) {
+					t.Errorf("stderr should contain %q, got:\n%s", w, stderr)
+				}
+			}
+			if !p.did("systemctl", "--user", "show", "solmq-conn.service", "-p", "ExecStart") {
+				t.Errorf("the unit's program is read, got %+v", p.calls)
+			}
+			if len(creates(p.calls)) != 0 || p.did("podman", "secret", "rm") ||
+				p.did("systemctl", "--user", "start") || p.did("systemctl", "--user", "restart") {
+				t.Errorf("no secret command and no start after a refused program: %+v", p.calls)
+			}
+		})
 	}
 }

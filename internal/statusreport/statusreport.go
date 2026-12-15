@@ -29,10 +29,10 @@ import (
 // or removing one, or changing a value's meaning, requires a bump.
 const SchemaVersion = 1
 
-// ImageMatch is the substring --all looks for in a container's image reference
-// to decide whether it is a connector instance. A substring rather than a
-// pattern: the operator's registry host, namespace, and tag are all unknown
-// here, and the repository name is the only stable part of the reference.
+// ImageMatch is the image name --all looks for: the last path element of an image
+// reference, tag and digest removed, compared exactly (containercli.ImageName).
+// The operator's registry host, namespace and tag are all unknown here, and the
+// repository name is the only stable part of the reference.
 const ImageMatch = "solace-pubsub-connector-ibmmq"
 
 // Level selects how much of the collected model a rendering shows. The model

@@ -122,18 +122,20 @@ solmq-conn-util generate --platform kubernetes -e env.yaml  # the manifest set
 ## 4. deploy
 
 ```sh
-solmq-conn-util deploy --platform kubernetes -e env.yaml [--no-prompt] [--allow-command name]
+solmq-conn-util deploy --platform kubernetes -e env.yaml [--no-prompt]
 ```
 
 Generates for the resolved platform, then applies it through the section's
-command line (`<command>` below: `cli` with `--kubeconfig` and `--context` from
-`contextFile` and `context`, or `podman`):
+program (`<command>` below: the `cli` key, `kubectl`, `docker` or `podman` by default,
+with `--kubeconfig` and `--context` from `contextFile` and `context`). Any single
+program may be named, run directly and never through a shell; the tool prints an info
+line once per run when it is not the standard one:
 
 | Platform | Runs |
 |---|---|
 | kubernetes | asks `auth can-i create` of each kind it writes (below); reads every Secret you manage that the pod mounts and stops if one lacks a key; reads the namespace and creates it, on its own, only if it is absent; then `<command> apply -f -` with the manifest on stdin, which carries no Namespace document; then waits for the rollout |
 | docker | lists the running containers (`ps --all --no-trunc --filter status=running`) and, for a running one, reads its deploy digest label (`container inspect`); asks if compose would recreate it (below); then `<command> compose -f - --project-directory <env.yaml's folder> up -d`, with the compose file on stdin and credentials and the deploy digest in the child environment |
-| podman | resolves the scope (below), compares the unit and each secret with what is installed, asks if a running unit would restart (below), then writes only what changed, `systemctl [--user] daemon-reload` if anything was written, and `start`, or `restart` if the unit was running and something changed |
+| podman | resolves the scope (below), compares the unit and each secret with what is installed, asks if a running unit would restart (below), writes the unit if it changed, `systemctl [--user] daemon-reload` if anything changed, reads the program the unit runs (`systemctl show -p ExecStart`) and refuses unless `podman.cli` is that same program (below), then stores only the changed secrets, and `start`, or `restart` if the unit was running and something changed |
 
 Before anything is written or applied, a read-only preflight runs: `info` on
 docker and podman, and on kubernetes `auth can-i` for each write the verb is
@@ -202,6 +204,19 @@ deploy:
 Secrets are replaced in one `secret create --replace` on podman 4.7 and newer,
 and removed then created below that.
 
+**Same podman as systemd.** systemd starts the unit with the podman its quadlet
+generator belongs to, while `podman.cli` is what the tool's own `secret create`
+runs. They must be the same file, or the secrets land in a store the unit does
+not read. After the unit is written and systemd reloaded, and before any secret
+is created or anything started, the deploy reads the unit's program
+(`systemctl [--user] show <unit> -p ExecStart`), resolves it and `podman.cli`
+(default `podman`) through PATH and links, and stops with exit 1 when they are
+not the same file or either cannot be resolved. The error names both programs and
+the fix (set `podman.cli` to the unit's program, or leave it out) and says the
+unit is in place, no secret was created and nothing was started; run the deploy
+again once it is fixed. A wrapper script differs from the program it runs and is
+refused too.
+
 **What a redeploy restarts.** The platform decides, and an unchanged deploy
 changes nothing.
 
@@ -213,7 +228,11 @@ changes nothing.
 - Podman: the unit is compared with the file on disk and, on podman 4.7 and
   newer, each secret's stored value is read back (`secret inspect --showsecret`)
   and compared with the one about to be written; below 4.7 every secret counts
-  as changed. Only a change is written, and only a change restarts an active (or `reloading`) unit.
+  as changed. A running container is compared too: the unit digest label it
+  carries and the secret ids it recorded against the unit about to be written and
+  podman's store, so a deploy that failed half-way is redeployed next time (a
+  read that fails counts as changed). Only a change is written, and only a change
+  restarts an active (or `reloading`) unit.
   A unit that is not running is started. An unchanged, running unit is left
   alone, and the deploy says so and names `solmq-conn-util restart` for a restart
   anyway.
@@ -243,7 +262,7 @@ random only when the deployment has no secret at all.
 ## 5. remove
 
 ```sh
-solmq-conn-util remove --platform kubernetes -e env.yaml [--no-prompt]
+solmq-conn-util remove --platform kubernetes -e env.yaml [--no-prompt] [--delete-namespace]
 ```
 
 Tears down what `deploy` created, after asking. It derives what to delete from
@@ -255,14 +274,17 @@ is the one `deploy` builds from those keys, under the name it derives, never
 found by label, and one that is not there is not an error. A part the file
 leaves out is left out, so a file other than the one used to deploy removes
 what that file names, and an object it does not name stays.
+`--delete-namespace` is Kubernetes-only: docker and podman have no namespace, so
+`--delete-namespace` on those is a usage error (exit 2), never ignored.
 
 ```text
 remove kubernetes: this tears down deployment solmq-connector in namespace prod -- continue? [y/N]
 ```
 
 Anything but `y`/`yes` exits 0 having touched nothing. `--no-prompt` answers
-yes to both questions and is required when stdin is not a terminal for the first;
-the namespace question never fails a remove (below).
+this question and is required when stdin is not a terminal. It never removes a
+namespace by itself: that takes `--delete-namespace` (below), and the namespace
+question never fails a remove.
 
 - kubernetes: `kubernetes.namespace` must be stated (exit 2 otherwise, before
   the question): it is where the instance was deployed. Then one names-only list goes to `<command>
@@ -289,18 +311,20 @@ the namespace question never fails a remove (below).
   throughout; the namespace is kept with a message):
   1. the cluster namespaces (`default`, `kube-system`, `kube-public`,
      `kube-node-lease`) are never removed;
-  2. what is left in the namespace is listed in one `get`
-     (`all,persistentvolumeclaims,secrets,configmaps`). A listing that fails or
-     cannot be read keeps the namespace. Anything the release does not own is kept
+  2. what is left in the namespace is listed with one read per namespaced kind,
+     which needs `list` on every one of them. A listing that is refused, fails
+     or cannot be read keeps the namespace. Anything the release does not own is kept
      and the occupants listed, on every path; the release's own objects -- the
      set just deleted -- are matched by kind and name, with what they own, so a
      ConfigMap that merely shares the Deployment's name is an occupant;
   3. `auth can-i delete namespaces` is asked before the question, so nobody is
      asked and then refused; a refusal, or no answer, keeps the namespace with a
      warning;
-  4. an empty namespace is offered for removal as a separate question.
-     `--no-prompt` answers it. With no terminal and no `--no-prompt` the
-     namespace is kept with a warning that names the flag; a "no" keeps it;
+  4. an empty namespace is removed only on `--delete-namespace`. `--no-prompt`
+     alone keeps it and prints why. On a terminal the namespace takes a yes, then
+     its own name typed back; a "no" or a wrong name keeps it. With no terminal
+     it needs `--no-prompt --delete-namespace` together, else it is kept with a
+     warning that names the flags;
   5. `delete namespace <ns>`; if it fails the namespace is kept with a warning.
 - docker: `compose down` against `projectName`, with a compose file naming only
   the project and the `name` service; no credential or store source is needed.
@@ -313,6 +337,14 @@ the namespace question never fails a remove (below).
   the unit mounted, each once. With the unit already gone, a credential stated
   only in a workflow file is not known and its secret stays (`podman secret ls`
   lists it).
+
+A podman redeploy removes every secret the previous unit mounted that the new
+unit does not, a credential's too, after creating the new ones and before the
+start. Any other secret an earlier `env.yaml` created and the current one no
+longer names is never looked for, so it stays, apart from what `podman remove`
+removes above.
+Remove it by hand: `podman secret rm <name>` (podman) or
+`kubectl delete secret <name> -n <namespace>` (kubernetes).
 
 ## 6. start, stop, restart
 
@@ -349,7 +381,8 @@ solmq-conn-util status all          # both, container first
 | `all` | | both | |
 
 The target word is required. Instances are every pod matching the Deployment's
-`app=<name>` selector, or the configured container name, narrowed with
+name (pods are found by the Deployment's name, never by a label selector), or the
+configured container name, narrowed with
 `--pod` / `--container` (repeatable here) or widened with `--all`.
 
 ### 7.1 Container view
@@ -451,14 +484,13 @@ the `application` and `all` views only; with `container` they are a usage error.
 |---|---|
 | `--raw` | print each instance's health document in full under its block, as JSON. With `--output json` it is the `healthDocument` object. An instance whose script predates it gets a `status:` line instead. Not with the `container` view |
 | `-d`, `--details` | add the enrichment lines below. Costs one sampling call (`kubectl top`, `docker stats`), and four more actuator calls and a `java -version` inside each instance; kubernetes needs a metrics API |
-| `--all` | report every container whose image name contains `solace-pubsub-connector-ibmmq`: every namespace on kubernetes (a `NAMESPACE` column appears when they span several), every container on docker/podman, stopped ones included. Needs no `env.yaml` but still a `--platform`. Not with `--pod`/`--container` |
+| `--all` | report every instance found by any of three keys together: the label `app.kubernetes.io/managed-by=solmq-conn-util` stamped at deploy, a part of the default instance name (`connector`), or the image's own name `solace-pubsub-connector-ibmmq` (last path element, no tag or digest): every namespace on kubernetes (a `NAMESPACE` column appears when they span several), every container on docker/podman, stopped ones included. If listing every namespace is refused it warns and looks in the env file's namespace. Needs no `env.yaml` but still a `--platform`. Not with `--pod`/`--container` |
 | `-w`, `--watch` | re-render every 5s until Ctrl-C (exit 0); the 5s is the pause after each refresh, so a slow collection never shortens it. The previous report stays on screen while the next one is collected. On a terminal the screen is redrawn under an `Every 5s: ...` header; when stdout is not a terminal each refresh is appended under a `=== <time> ===` section line, with no escape bytes. A refresh that fails is reported on stderr as a warning naming the retry, and the next one still runs. The install prompt is asked at most once |
 | `--output json` | one document on stdout, notes on stderr. Fields are a compatibility contract under `schemaVersion`; empty fields are omitted. Not with `--watch` |
 | `-v`, `--verbose` | one `step:` line per engine call on stderr, with its elapsed time, instead of the spinner. Printed whether or not stderr is a terminal; nothing under `--watch` |
 | `--pod`, `--container` | limit to these instances, by name or by index into the listed (alphabetical) order; repeatable |
 | `--namespace` | kubernetes namespace (default: the deployment's) |
 | `--management-port`, `--user` | the actuator port and account the script uses (defaults: the configured port, `solmq-status`) |
-| `--command`, `--allow-command` | override the platform CLI, and approve a binary outside the allowlist (never `sudo` or another escalator) |
 
 `--details` adds, per instance:
 
@@ -563,7 +595,7 @@ exactly as for `status`. `--all` is not a `logs` flag.
 | `--since d` | a Go duration (`30s`, `10m`, `2h`), not a date |
 | `--timestamps` | prefix each line with the platform's time |
 | `--pod`, `--container` | one value, by name or by index. A second value is refused |
-| `--namespace`, `--command`, `--allow-command` | as `status` |
+| `--namespace` | as `status` |
 
 When several instances match and none is named, nothing is read. The matches
 are listed as commands to paste back, with the flags already typed, and the run
@@ -601,7 +633,7 @@ echo hi | solmq-conn-util cli -e env.yaml -- cat             # stdin is attached
 
 Opens a shell in one instance, for the questions `status` and `logs` cannot
 answer: did the truststore mount, what is in `/app/external/libs`, which
-`application.yml` is loaded. Same resolution, allowlist, preflight and picker
+`application.yml` is loaded. Same resolution, program, preflight and picker
 as `logs`; on kubernetes nothing is asked up front, and a refused exec is kubectl's
 own message. The picker keeps a one-shot command behind its `--`.
 

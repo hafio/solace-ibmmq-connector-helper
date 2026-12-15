@@ -89,6 +89,9 @@ type Input struct {
 type Unit struct {
 	Filename string // e.g. "solmq-connector.container"
 	Content  string
+	// Digest is the unit's deploy digest, the value of its digest label: deploy compares
+	// it with the label the running container carries (podman.Changed).
+	Digest string
 }
 
 // RenderQuadlet returns the .container quadlet unit, written by the module
@@ -136,7 +139,7 @@ func RenderQuadlet(in Input) (Unit, error) {
 	if err != nil {
 		return Unit{}, err
 	}
-	return Unit{Filename: f.Name, Content: string(f.Content)}, nil
+	return Unit{Filename: f.Name, Content: string(f.Content), Digest: f.Digest}, nil
 }
 
 // secretList is every file the unit mounts from podman's secret store, in unit

@@ -79,7 +79,10 @@ func checkTargets(add, warn func(string, string, ...any), ctx Context, resolved 
 	// secret on docker, podman's secret store on podman. What docker and podman
 	// cannot deliver is a store kept only in a kubernetes Secret.
 	if d := ctx.Docker; ctx.CheckDocker && d != nil {
-		checkCommandLine(add, ctx, PlatformDocker, d.CommandLine(), refused, "docker.cli", "docker.context")
+		if strings.Contains(d.Context, "$") && !refused["docker.context"] {
+			add(fileEnv, "docker.context: holds '$', which is no part of a context name; the tool never expands a "+
+				"variable reference (the value is not shown)")
+		}
 		checkContainerTarget(add, ctx, PlatformDocker, d.Libs, d.Resources)
 		checkRunAsRoot(warn, PlatformDocker, d.RunAs)
 		checkClusterOnlyStores(add, PlatformDocker, resolved, ctx.Defaults)
@@ -91,22 +94,6 @@ func checkTargets(add, warn func(string, string, ...any), ctx Context, resolved 
 		if ctx.Lint {
 			checkRootlessRange(warn, p.RunAs)
 		}
-	}
-}
-
-// checkCommandLine holds the command line the runner will run (the section's
-// CommandLine) to the shared command guard, with the --allow-command approvals,
-// so a context or context file the guard would refuse at deploy is refused here
-// first, named by its key (GuardCommand). It stays quiet when the module refused
-// a client key: that key has its problem already.
-func checkCommandLine(add func(string, string, ...any), ctx Context, platform string, cmd spec.Command, refused map[string]bool, keys ...string) {
-	for _, k := range keys {
-		if refused[k] {
-			return
-		}
-	}
-	if err := GuardCommand(platform, cmd, ctx.AllowCommands); err != nil {
-		add(fileEnv, "%s", err)
 	}
 }
 
@@ -213,9 +200,6 @@ func checkMemoryFloor(add func(string, string, ...any), key, v string) {
 // checkKube runs the tool's own kubernetes rules, after the module's check.
 func checkKube(add, warn func(string, string, ...any), ctx Context, resolved []spec.Workflow, refused map[string]bool) {
 	k := ctx.Kube
-	checkCommandLine(add, ctx, PlatformKubernetes, k.CommandLine(), refused,
-		"kubernetes.cli", "kubernetes.contextFile", "kubernetes.context")
-
 	// Every object the tool creates is named after kubernetes.name, and each of
 	// those names must still be a valid DNS-1123 label -- caught here rather than
 	// by the API server mid-apply. Which ones exist depends on what the config

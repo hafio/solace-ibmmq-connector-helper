@@ -5,9 +5,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/hafio/go-deploy-utility/execguard"
+	"github.com/hafio/go-deploy-utility/podman"
 	"github.com/hafio/go-deploy-utility/rootless"
-	gdurunner "github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/systemd"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/runner"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
@@ -21,21 +21,24 @@ type hostFacts struct {
 	scope    runner.ScopeEnv
 	readFile func(string) ([]byte, error)
 	userName func() string
+	// resolveProgram turns podman.cli, and the program the deployed unit runs, into the
+	// real files they name: liveHost sets podman.OSResolver, and a test gives its own.
+	resolveProgram podman.Resolver
 }
 
 // liveHost reads the facts above from this process and machine; it is what
 // liveApp puts in app.host.
 func liveHost() hostFacts {
-	return hostFacts{scope: runner.LiveScopeEnv(), readFile: os.ReadFile, userName: currentUserName}
+	return hostFacts{scope: runner.LiveScopeEnv(), readFile: os.ReadFile, userName: currentUserName, resolveProgram: podman.OSResolver()}
 }
 
 // ensureLinger makes the rootless user's manager outlive its login, enabling
 // linger for the user's own account when it is off. Deploy runs it before it
 // writes anything, because a unit that stops at logout and never starts at boot
 // is a deploy that looks finished and is not.
-func ensureLinger(r gdurunner.Runner, sc runner.QuadletScope, h hostFacts) error {
+func ensureLinger(sd *systemd.Client, sc runner.QuadletScope, h hostFacts) error {
 	name := h.userName()
-	enabled, err := runner.EnsureLinger(bg(), r, sc, name)
+	enabled, err := runner.EnsureLinger(bg(), sd, sc.Euid, name)
 	if err != nil {
 		return err
 	}
@@ -47,8 +50,8 @@ func ensureLinger(r gdurunner.Runner, sc runner.QuadletScope, h hostFacts) error
 
 // checkLinger is ensureLinger for validate, which changes nothing: it refuses a
 // user that does not linger, and a probe that cannot run.
-func checkLinger(r gdurunner.Runner, sc runner.QuadletScope) error {
-	state, err := runner.ProbeLinger(bg(), r, sc)
+func checkLinger(sd *systemd.Client, sc runner.QuadletScope) error {
+	state, err := runner.ProbeLinger(bg(), sd, sc.Euid)
 	if err != nil {
 		return err
 	}
@@ -61,27 +64,21 @@ func checkLinger(r gdurunner.Runner, sc runner.QuadletScope) error {
 // mapped and the unit would not start. podman is asked for the mapping rather
 // than the files read, since a range can also come from an NSS source such as
 // SSSD. runAs: default and id 0 need no range. Deploy and validate share it.
-func checkSubIDs(r gdurunner.Runner, p *spec.Podman, ra spec.RunAsID, h hostFacts, approvals execguard.Approvals) error {
+func checkSubIDs(pc *podman.Client, p *spec.Podman, ra spec.RunAsID, h hostFacts) error {
 	if ra.Image {
 		return nil
 	}
+	if ra.UID == 0 && ra.GID == 0 {
+		return nil // id 0 is the invoking user or group itself
+	}
 	asWritten := spec.NormalizeRunAs(p.RunAs)
-	for _, c := range []struct {
-		file string
-		gid  bool
-		id   int
-	}{{"subuid", false, ra.UID}, {"subgid", true, ra.GID}} {
-		if c.id == 0 {
-			continue // id 0 is the invoking user or group itself
-		}
-		out, err := runner.PodmanIDMap(bg(), r, p.CommandLine(), c.gid, approvals)
-		if err != nil {
-			return fmt.Errorf("cannot check podman.runAs %s against this user's %s ranges: %w; fix what stopped "+
-				"podman, or set podman.runAs: default", asWritten, c.file, err)
-		}
-		if err := rootless.CheckIDMap(out, c.file, c.id, "podman.runAs", asWritten); err != nil {
-			return subIDRefusal(err, ra, h)
-		}
+	maps, _, err := pc.IDMap(bg())
+	if err != nil {
+		return fmt.Errorf("cannot check podman.runAs %s against this user's subuid and subgid ranges: %w; fix what "+
+			"stopped podman, or set podman.runAs: default", asWritten, err)
+	}
+	if ierr := rootless.CheckIDMaps(maps, ra.UID, ra.GID); ierr != nil {
+		return subIDRefusal(fmt.Errorf("podman.runAs %s: %w", asWritten, ierr), ra, h)
 	}
 	return nil
 }
@@ -110,15 +107,12 @@ func subIDRefusal(cause error, ra spec.RunAsID, h hostFacts) error {
 // rootlessHostErrors are validate's host errors for a rootless podman unit on
 // Linux: linger off or unreadable, and a run-as outside the subordinate ranges.
 // Both are reported, not just the first.
-func rootlessHostErrors(r gdurunner.Runner, p *spec.Podman, ra spec.RunAsID, sc runner.QuadletScope, h hostFacts) []error {
+func rootlessHostErrors(sd *systemd.Client, pc *podman.Client, p *spec.Podman, ra spec.RunAsID, sc runner.QuadletScope, h hostFacts) []error {
 	var errs []error
-	if err := checkLinger(r, sc); err != nil {
+	if err := checkLinger(sd, sc); err != nil {
 		errs = append(errs, err)
 	}
-	// validate takes no --allow-command, so a command that needs an approval is
-	// refused here and reported as the host error it is.
-	var noApprovals execguard.Approvals
-	if err := checkSubIDs(r, p, ra, h, noApprovals); err != nil {
+	if err := checkSubIDs(pc, p, ra, h); err != nil {
 		errs = append(errs, err)
 	}
 	return errs

@@ -21,7 +21,6 @@ _solmq_conn_util_flag_arg() {
   case "$1" in
     -e|--e|-env|--env) printf 'file' ;;
     -o|--o|-out|--out) printf 'file' ;;
-    -allow-command|--allow-command) printf 'name' ;;
     -platform|--platform) printf 'name' ;;
     -url|--url) printf 'name' ;;
     -version|--version) printf 'name' ;;
@@ -32,7 +31,6 @@ _solmq_conn_util_flag_arg() {
     -namespace|--namespace) printf 'name' ;;
     -management-port|--management-port) printf 'name' ;;
     -user|--user) printf 'name' ;;
-    -command|--command) printf 'name' ;;
     -tail|--tail) printf 'name' ;;
     -since|--since) printf 'name' ;;
     *) printf '' ;;
@@ -68,14 +66,14 @@ _solmq_conn_util_sets() {
 _solmq_conn_util_flags() {
   case "$1" in
     generate) printf '--platform -e --env -o --out' ;;
-    deploy) printf '--no-prompt --platform -e --env --allow-command' ;;
-    remove) printf '--no-prompt --platform -e --env --allow-command' ;;
-    start) printf '--platform -e --env --allow-command' ;;
-    stop) printf '--platform -e --env --allow-command' ;;
-    restart) printf '--platform -e --env --allow-command' ;;
-    status) printf '-d --details -w --watch -v --verbose --all --output --install --raw --platform -e --env --pod --container --namespace --management-port --user --command --allow-command' ;;
-    logs) printf '--follow --previous --tail --since --timestamps --platform -e --env --pod --container --namespace --command --allow-command' ;;
-    cli) printf '--platform -e --env --pod --container --namespace --command --allow-command' ;;
+    deploy) printf '--no-prompt --platform -e --env' ;;
+    remove) printf '--no-prompt --delete-namespace --platform -e --env' ;;
+    start) printf '--platform -e --env' ;;
+    stop) printf '--platform -e --env' ;;
+    restart) printf '--platform -e --env' ;;
+    status) printf '-d --details -w --watch -v --verbose --all --output --install --raw --platform -e --env --pod --container --namespace --management-port --user' ;;
+    logs) printf '--follow --previous --tail --since --timestamps --platform -e --env --pod --container --namespace' ;;
+    cli) printf '--platform -e --env --pod --container --namespace' ;;
     validate) printf '-e --env' ;;
     examples) printf '-f --force' ;;
     download) printf '-e --env --url --version --omit-lib-file --include-provided -f --force' ;;

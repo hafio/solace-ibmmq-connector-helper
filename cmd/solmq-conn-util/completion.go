@@ -19,8 +19,7 @@ import "strings"
 //	                                `download jar` has one today: `mq`/`syslog`)
 //	word 4 after a verb+target+set  a directory (PosArg), when the verb has one
 //	a value after -e/--env, -o/--out    a filesystem path
-//	a value after --allow-command   nothing: it is a free-form binary name, and
-//	                                approvalsFrom rejects anything path-shaped
+//	a value after a free-form flag  nothing (--pod, --user, --url, ...: argName)
 //	a word starting with -          that verb's flags
 //
 // Positions are counted only after skipping flag words and their values, because
@@ -789,8 +788,7 @@ func renderFishCompletion() string {
 
 	add("# Flags, scoped to the verbs that accept them (recognizing any alias too).")
 	add("# -r means the flag takes a value; -F completes a file for it.")
-	add("# --allow-command takes a value but not a filename, so it gets -r without -F")
-	add("# and offers nothing.")
+	add("# A free-form value (a name, not a filename) gets -r without -F and offers nothing.")
 	for _, v := range verbs {
 		for _, f := range v.Flags {
 			spec := "complete -c solmq-conn-util -n " + fishQuote("__fish_seen_subcommand_from "+fishSeenNames(v)) +
@@ -821,7 +819,7 @@ func fishSeenNames(v completionVerb) string {
 }
 
 // fishFlagSpec renders a flag as fish's selectors: a short+long pair becomes
-// "-s e -l env", a flag with no short form just "-l allow-command".
+// "-s e -l env", a flag with no short form just "-l platform".
 func fishFlagSpec(f completionFlag) string {
 	long := strings.TrimLeft(f.Long, "-")
 	short := strings.TrimLeft(f.Short, "-")

@@ -196,16 +196,6 @@ func (k *Kubernetes) ReplicaCount() int {
 // service.ports lists a port, and not otherwise.
 func (k *Kubernetes) HasService() bool { return k != nil && len(k.Service.Ports) > 0 }
 
-// CommandLine is the kubernetes command line: kubernetes.cli (kubectl when
-// unset), with --kubeconfig when contextFile is stated and --context when
-// context is. Nil-safe.
-func (k *Kubernetes) CommandLine() Command {
-	if k == nil {
-		return SectionCommand("kubernetes", DefaultKubeCommand, "", "")
-	}
-	return SectionCommand("kubernetes", orDefault(k.CLI, DefaultKubeCommand), k.ContextFile, k.Context)
-}
-
 // CredentialsSecretName is the credentials Secret the pod mounts, and whether
 // the tool creates it: the existing: name when the operator manages it,
 // otherwise the derived <name>-credentials, which the tool builds from the

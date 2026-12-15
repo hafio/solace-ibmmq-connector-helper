@@ -33,7 +33,7 @@ func TestMovedKeysReportedByTheModule(t *testing.T) {
 		set           func(*Context)
 		want, old     string
 	}{
-		{"docker.cli", d, func(c *Context) { c.Docker.CLI = "lima" }, "docker.cli: must be empty or docker", "docker.command"},
+		{"docker.cli", d, func(c *Context) { c.Docker.CLI = "sudo" }, "docker.cli: is a privilege-escalation wrapper", "docker.command"},
 		{"docker.compose", d, func(c *Context) { c.Docker.Compose = "v1" }, "docker.compose: must be empty, plugin or standalone", ""},
 		{"docker.context", d, func(c *Context) { c.Docker.Context = "-x" }, "docker.context: starts with '-'", `docker.context = "`},
 		{"docker.projectName", d, func(c *Context) { c.Docker.ProjectName = "Bad" }, "docker.projectName: is not a compose project name", "docker.project-name"},
@@ -55,7 +55,7 @@ func TestMovedKeysReportedByTheModule(t *testing.T) {
 		{"podman.resources.memory", p, func(c *Context) { c.Podman.Resources.Memory = "1Gi" }, "podman.resources.memory: must be a number with an optional unit", "is not a container memory size"},
 		{"podman.resources.cpu", p, func(c *Context) { c.Podman.Resources.CPU = "0" }, "podman.resources.cpu: is zero", "is zero: write a number above 0"},
 		{"podman.resources.cpuset", p, func(c *Context) { c.Podman.Resources.CPUSet = "0,,1" }, "podman.resources.cpuset: must be a list of CPU numbers", "is not a CPU list"},
-		{"kubernetes.cli", k, func(c *Context) { c.Kube.CLI = "lima" }, "kubernetes.cli: must be empty, kubectl or oc", "kubernetes.command"},
+		{"kubernetes.cli", k, func(c *Context) { c.Kube.CLI = "sudo" }, "kubernetes.cli: is a privilege-escalation wrapper", "kubernetes.command"},
 		{"kubernetes.contextFile", k, func(c *Context) { c.Kube.ContextFile = "./$(id)/kc" }, "kubernetes.contextFile contains a character from the unsafe set", `kubernetes.contextFile = "`},
 		{"kubernetes.context", k, func(c *Context) { c.Kube.Context = "prod x" }, "kubernetes.context: is not a context name", `kubernetes.context = "`},
 		{"kubernetes.name", k, func(c *Context) { c.Kube.Name = "Bad_Name" }, "kubernetes.name: must be a DNS label", "deployment.name"},

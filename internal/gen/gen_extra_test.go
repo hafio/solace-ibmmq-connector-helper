@@ -174,27 +174,6 @@ func TestPodmanFileSecretNames(t *testing.T) {
 	}
 }
 
-// TestPodmanUnitStoreSecrets pins how deploy and remove learn which store
-// secrets the instance's previous unit mounted: its own Secret= lines carrying
-// the container's store prefix -- never a credential, a document, or another
-// instance's store.
-func TestPodmanUnitStoreSecrets(t *testing.T) {
-	unit := "[Container]\n" +
-		"Secret=c-application.yml,type=mount,target=/app/external/application.yml\n" +
-		"Secret=c-tls-mq-ca,type=mount,target=" + spec.DefaultStoresMountPath + "/mq-ca\n" +
-		"Secret=c-SOL_PASSWORD,type=mount,target=/run/secrets/SOL_PASSWORD\n" +
-		"  Secret=c-tls-solace-client,type=mount,target=" + spec.DefaultStoresMountPath + "/solace-client\n" +
-		"Secret=c-tls-,type=mount,target=/x\n" +
-		"Secret=other-tls-x,type=mount,target=/y\n"
-	got := PodmanUnitStoreSecrets(unit, "c")
-	if want := []string{"c-tls-mq-ca", "c-tls-solace-client"}; !slices.Equal(got, want) {
-		t.Errorf("PodmanUnitStoreSecrets = %q, want %q", got, want)
-	}
-	if got := PodmanUnitStoreSecrets("", "c"); got != nil {
-		t.Errorf("no unit, no secrets: %q", got)
-	}
-}
-
 // TestPodmanUnitSecrets pins what remove reads from the instance's own unit
 // before deleting it: every Secret= line named after the container -- a
 // credential, a document, a store -- in the unit's order, and never another

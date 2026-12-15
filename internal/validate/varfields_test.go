@@ -296,6 +296,7 @@ func varFieldSetters() map[string]varSetter {
 	set("docker.resources.cpu", func(c *Context) { c.Docker.Resources.CPU = varRef })
 	set("docker.resources.cpuset", func(c *Context) { c.Docker.Resources.CPUSet = varRef })
 	set("docker.libs.dir", func(c *Context) { c.Docker.Libs.Dir = varRef })
+	set("podman.cli", func(c *Context) { c.Podman.CLI = varRef })
 	set("podman.name", func(c *Context) { c.Podman.Name = varRef })
 	set("podman.restart", func(c *Context) { c.Podman.Restart = varRef })
 	set("podman.imagePullPolicy", func(c *Context) { c.Podman.ImagePullPolicy = varRef })

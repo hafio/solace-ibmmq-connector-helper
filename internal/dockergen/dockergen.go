@@ -5,8 +5,7 @@
 // filesystem, no globals, no network -- the caller resolves credentials to their
 // stable names and stores/libs to host bind mounts, then this package fills the
 // description and the module writes the file, holding every value to compose's
-// grammar first. Teardown, the file remove hands compose, stays the tool's own:
-// the module has no project-only form.
+// grammar first.
 package dockergen
 
 import (
@@ -20,7 +19,6 @@ import (
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/statusscript"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/storescript"
-	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/yamlwriter"
 )
 
 // Instance is the connector's rendered config: what the service carries beside
@@ -136,30 +134,6 @@ func Render(in Input) (string, error) {
 		return "", err
 	}
 	return string(out), nil
-}
-
-// teardownImage is the image Teardown's one service names. compose takes no
-// service without an image, and `down` never pulls, runs or reads it.
-const teardownImage = "scratch"
-
-// Teardown is the compose file remove hands `docker compose down`: the project
-// and its one service by name alone -- docker.projectName and docker.name -- so
-// it is built from those two keys and needs nothing else of the env file. down
-// finds the container by its project and service and removes it with the
-// project's network; the configs and secrets the deployed file declares are
-// content and environment, which leave nothing on the engine to remove, so this
-// file declares none and down reads no credential. It stays the tool's own:
-// the module's compose renderer writes only a full, checked service.
-func Teardown(d *spec.Docker) string {
-	w := &yamlwriter.Writer{}
-	if d.ProjectName != "" {
-		w.Line(0, "name: "+compose.Quote(d.ProjectName))
-	}
-	w.Line(0, "services:")
-	w.Line(2, compose.Quote(d.Name)+":")
-	w.Line(4, "image: "+teardownImage)
-	w.Line(4, "container_name: "+compose.Quote(d.Name))
-	return w.String()
 }
 
 // secretList is the service's secrets in the order both the service block and

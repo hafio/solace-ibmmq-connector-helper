@@ -4,7 +4,21 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/hafio/go-deploy-utility/containercli"
+	"github.com/hafio/go-deploy-utility/containercli/inspect"
+	"github.com/hafio/go-deploy-utility/kube"
 )
+
+// parseInspect decodes an engine's inspect answer the way containercli.Client.Inspect
+// does and reports it, so the fixtures below stay the raw documents the engines print.
+func parseInspect(doc string) ([]Instance, error) {
+	cs, err := inspect.Decode(doc)
+	if err != nil {
+		return nil, err
+	}
+	return InstancesFromInspect(cs, now), nil
+}
 
 // The documents below are the shapes the engines actually answer with, trimmed
 // to the fields this package reads. They are the fixtures every parse case
@@ -86,7 +100,7 @@ const podListJSON = `{
 }`
 
 func TestParsePodsReadsBothHalvesOfARealPair(t *testing.T) {
-	insts, err := ParsePods(podListJSON, now, "")
+	insts, err := ParsePods(podListJSON, now)
 	if err != nil {
 		t.Fatalf("ParsePods: %v", err)
 	}
@@ -148,7 +162,7 @@ func TestParsePodsReadsBothHalvesOfARealPair(t *testing.T) {
 }
 
 func TestParsePodsComponentsComeFromWhatThePodReferences(t *testing.T) {
-	insts, err := ParsePods(podListJSON, now, "")
+	insts, err := ParsePods(podListJSON, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +217,7 @@ func TestParsePodsSingleObjectDocument(t *testing.T) {
 	doc := `{"kind":"Pod","metadata":{"name":"pod-a","namespace":"prod"},
 	  "spec":{"containers":[{"name":"connector","image":"solace/x:1"}]},
 	  "status":{"phase":"Running","containerStatuses":[{"name":"connector","ready":true,"restartCount":0,"state":{"running":{"startedAt":"2026-08-21T11:00:00Z"}}}]}}`
-	insts, err := ParsePods(doc, now, "")
+	insts, err := ParsePods(doc, now)
 	if err != nil {
 		t.Fatalf("ParsePods: %v", err)
 	}
@@ -244,7 +258,7 @@ func TestParsePodsPendingAndTerminatedStates(t *testing.T) {
 		},
 	}
 	for _, c := range cases {
-		insts, err := ParsePods(c.doc, now, "")
+		insts, err := ParsePods(c.doc, now)
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
@@ -263,7 +277,7 @@ func TestParsePodsReadinessIsOnlyAVerdictWhenAProbeExists(t *testing.T) {
 	// container runs, which says nothing the state column has not already said.
 	doc := `{"kind":"Pod","metadata":{"name":"p"},"spec":{"containers":[{"name":"connector"}]},
 	  "status":{"phase":"Running","containerStatuses":[{"name":"connector","ready":true,"state":{"running":{"startedAt":"2026-08-21T11:00:00Z"}}}]}}`
-	insts, err := ParsePods(doc, now, "")
+	insts, err := ParsePods(doc, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +295,7 @@ func TestParsePodsPicksTheConnectorContainer(t *testing.T) {
 	  "status":{"phase":"Running","containerStatuses":[
 	    {"name":"sidecar","ready":true,"restartCount":99,"state":{"running":{"startedAt":"2026-08-21T11:00:00Z"}}},
 	    {"name":"connector","ready":true,"restartCount":1,"image":"solace/x:1","state":{"running":{"startedAt":"2026-08-21T11:00:00Z"}}}]}}`
-	insts, err := ParsePods(doc, now, "")
+	insts, err := ParsePods(doc, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,7 +314,7 @@ func TestParsePodsSeveralContainersNoneNamedConnector(t *testing.T) {
 	doc := `{"kind":"Pod","metadata":{"name":"p"},"spec":{"containers":[{"name":"a"},{"name":"b"}]},
 	  "status":{"phase":"Running","containerStatuses":[
 	    {"name":"a","ready":true,"restartCount":3},{"name":"b","ready":false,"restartCount":4}]}}`
-	insts, err := ParsePods(doc, now, "")
+	insts, err := ParsePods(doc, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,39 +327,38 @@ func TestParsePodsSeveralContainersNoneNamedConnector(t *testing.T) {
 	}
 }
 
+// TestParsePodsImageFilterIsWhatAllSearchesBy: the --all filter is the module's
+// kube.Find now, so the parse keeps every pod it is given. It is handed the List
+// document Find answers (the matched items, byte for byte), which reads like the
+// kubectl answer.
 func TestParsePodsImageFilterIsWhatAllSearchesBy(t *testing.T) {
-	doc := `{"items":[
+	doc := `{"apiVersion":"v1","kind":"List","items":[
 	  {"metadata":{"name":"ours"},"spec":{"containers":[{"name":"connector","image":"reg.internal/solace/solace-pubsub-connector-ibmmq:2.14.1"}]},"status":{"phase":"Running"}},
 	  {"metadata":{"name":"theirs"},"spec":{"containers":[{"name":"app","image":"nginx:1.27"}]},"status":{"phase":"Running"}}]}`
-	insts, err := ParsePods(doc, now, ImageMatch)
+	insts, err := ParsePods(doc, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(insts) != 1 || insts[0].Name != "ours" {
-		t.Fatalf("the filter should keep only the connector pod, got %+v", insts)
+	if len(insts) != 2 || insts[0].Name != "ours" || insts[1].Name != "theirs" {
+		t.Fatalf("the parse keeps every pod it is given, in order, got %+v", insts)
 	}
-	// Without a filter, both are reported: the filter is --all's, not the
-	// parser's own opinion.
-	all, err := ParsePods(doc, now, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(all) != 2 {
-		t.Errorf("unfiltered parse should keep both, got %d", len(all))
+	empty, err := ParsePods(`{"apiVersion":"v1","kind":"List","items":[]}`, now)
+	if err != nil || len(empty) != 0 {
+		t.Errorf("a Find that matched nothing is an empty report, got %+v, %v", empty, err)
 	}
 }
 
 func TestParsePodsErrorsAndSkips(t *testing.T) {
-	if _, err := ParsePods("", now, ""); err == nil {
+	if _, err := ParsePods("", now); err == nil {
 		t.Error("an empty response is an error, not an empty report")
 	}
-	if _, err := ParsePods("not json", now, ""); err == nil {
+	if _, err := ParsePods("not json", now); err == nil {
 		t.Error("an undecodable response is an error")
 	}
 	// One unreadable item in a list is skipped so the rest of the report
 	// survives -- skip the item, not the run.
 	doc := `{"items":[ "not-an-object", {"metadata":{"name":"pod-a"},"status":{"phase":"Running"}} ]}`
-	insts, err := ParsePods(doc, now, "")
+	insts, err := ParsePods(doc, now)
 	if err != nil {
 		t.Fatalf("one bad item must not fail the parse: %v", err)
 	}
@@ -442,11 +455,12 @@ func TestApplyTop(t *testing.T) {
 	}
 	// --containers rows: pod, container, cpu, memory. A sidecar row for the same
 	// pod must not win over the connector's.
-	out := "pod-a   sidecar     900m   900Mi\n" +
-		"pod-a   connector   120m   512Mi\n" +
-		"pod-b   connector   50m    64Mi\n" +
-		"\n"
-	ApplyTop(insts, out)
+	rows := []kube.TopRow{
+		{Pod: "pod-a", Container: "sidecar", CPU: "900m", Memory: "900Mi"},
+		{Pod: "pod-a", Container: "connector", CPU: "120m", Memory: "512Mi"},
+		{Pod: "pod-b", Container: "connector", CPU: "50m", Memory: "64Mi"},
+	}
+	ApplyTop(insts, "", rows)
 
 	a := insts[0].Container
 	if a.CPU.Used != "120m" || a.CPU.Percent != "12%" {
@@ -463,6 +477,27 @@ func TestApplyTop(t *testing.T) {
 	// A pod the metrics API said nothing about keeps no usage at all.
 	if insts[2].Container.CPU != nil {
 		t.Errorf("pod-none should have no usage, got %+v", insts[2].Container.CPU)
+	}
+}
+
+// TestApplyTopTouchesOnlyTheNamespaceItWasGiven covers --all across namespaces:
+// each kube.Client.Top call answers one namespace, and a pod name two namespaces
+// share must take its usage from its own namespace's call.
+func TestApplyTopTouchesOnlyTheNamespaceItWasGiven(t *testing.T) {
+	insts := []Instance{
+		{Name: "pod-a", Namespace: "prod", Container: &Container{}},
+		{Name: "pod-a", Namespace: "dev", Container: &Container{}},
+	}
+	ApplyTop(insts, "prod", []kube.TopRow{{Pod: "pod-a", Container: "connector", CPU: "120m", Memory: "512Mi"}})
+	if insts[0].Container.CPU == nil || insts[0].Container.CPU.Used != "120m" {
+		t.Errorf("the prod pod should carry the prod sample, got %+v", insts[0].Container.CPU)
+	}
+	if insts[1].Container.CPU != nil || insts[1].Container.Memory != nil {
+		t.Errorf("the dev pod must not take the prod sample, got %+v", insts[1].Container)
+	}
+	ApplyTop(insts, "dev", []kube.TopRow{{Pod: "pod-a", Container: "connector", CPU: "7m", Memory: "64Mi"}})
+	if insts[1].Container.CPU == nil || insts[1].Container.CPU.Used != "7m" || insts[0].Container.CPU.Used != "120m" {
+		t.Errorf("each namespace keeps its own sample, got prod %+v dev %+v", insts[0].Container.CPU, insts[1].Container.CPU)
 	}
 }
 
@@ -493,9 +528,9 @@ const dockerInspectJSON = `[
 ]`
 
 func TestParseInspectDocker(t *testing.T) {
-	insts, err := ParseInspect(dockerInspectJSON, now, "")
+	insts, err := parseInspect(dockerInspectJSON)
 	if err != nil {
-		t.Fatalf("ParseInspect: %v", err)
+		t.Fatalf("InstancesFromInspect: %v", err)
 	}
 	if len(insts) != 1 {
 		t.Fatalf("got %d instances", len(insts))
@@ -589,7 +624,7 @@ func TestParseInspectStatesAndHealthSpellings(t *testing.T) {
 		{"no healthcheck at all", `[{"Name":"c","State":{"Status":"running"},"Config":{"Image":"i"}}]`, StateRunning, NotApplicable, "", false},
 	}
 	for _, c := range cases {
-		insts, err := ParseInspect(c.doc, now, "")
+		insts, err := parseInspect(c.doc)
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
@@ -609,35 +644,35 @@ func TestParseInspectStatesAndHealthSpellings(t *testing.T) {
 	}
 }
 
+// TestParseInspectFilterAndErrors: the --all filter and the decode errors are the
+// module's (containercli.Client.Find and Inspect), so what is left here is that
+// InstancesFromInspect reports every container it is given, in order.
 func TestParseInspectFilterAndErrors(t *testing.T) {
 	doc := `[{"Name":"/ours","State":{"Status":"running"},"Config":{"Image":"solace/solace-pubsub-connector-ibmmq:2.14.1"}},
 	         {"Name":"/theirs","State":{"Status":"running"},"Config":{"Image":"redis:7"}}]`
-	insts, err := ParseInspect(doc, now, ImageMatch)
+	insts, err := parseInspect(doc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(insts) != 1 || insts[0].Name != "ours" {
+	if len(insts) != 2 || insts[0].Name != "ours" || insts[1].Name != "theirs" {
 		t.Errorf("got %+v", insts)
 	}
-	if _, err := ParseInspect("", now, ""); err == nil {
-		t.Error("an empty response is an error")
-	}
-	if _, err := ParseInspect("{not an array}", now, ""); err == nil {
-		t.Error("an undecodable response is an error")
+	if got := InstancesFromInspect(nil, now); len(got) != 0 {
+		t.Errorf("no containers is no instances, got %+v", got)
 	}
 }
 
 func TestParseImageDigest(t *testing.T) {
-	doc := `[{"Id":"sha256:local","RepoDigests":["solace/x@sha256:9f2a1c","solace/x@sha256:other"]}]`
-	if got := ParseImageDigest(doc); got != "sha256:9f2a1c" {
+	img := inspect.Image{RepoDigests: []string{"solace/x@sha256:9f2a1c", "solace/x@sha256:other"}}
+	if got := ImageDigest(img); got != "sha256:9f2a1c" {
 		t.Errorf("got %q, want the first repo digest", got)
 	}
 	// An image built locally and never pushed carries none, which is not an
 	// error: the digest line is simply left out.
-	if got := ParseImageDigest(`[{"Id":"sha256:local","RepoDigests":[]}]`); got != "" {
+	if got := ImageDigest(inspect.Image{}); got != "" {
 		t.Errorf("got %q, want empty", got)
 	}
-	if got := ParseImageDigest(`nope`); got != "" {
+	if got := ImageDigest(inspect.Image{RepoDigests: []string{"no-digest-here"}}); got != "" {
 		t.Errorf("got %q, want empty", got)
 	}
 }
@@ -647,9 +682,9 @@ func TestApplyStats(t *testing.T) {
 		{Name: "solmq-connector", Container: &Container{CPU: &Resource{Limit: "1 cpu"}, Memory: &Resource{Limit: "1Gi"}}},
 		{Name: "unsampled", Container: &Container{}},
 	}
-	// The tab-separated template both engines render the same way.
-	out := "solmq-connector\t0.15%\t512MiB / 1GiB\t50.00%\n\t\t\t\n"
-	ApplyStats(insts, out)
+	// The rows containercli.Client.Stats read from the template both engines render.
+	rows := []containercli.StatRow{{Name: "solmq-connector", CPUPerc: "0.15%", MemUsage: "512MiB / 1GiB", MemPerc: "50.00%"}}
+	ApplyStats(insts, rows)
 
 	c := insts[0].Container
 	if c.CPU.Used != "0.15%" || c.CPU.Limit != "1 cpu" {
@@ -675,7 +710,7 @@ func TestParseInspectDropsControlCharacters(t *testing.T) {
 	  "Mounts":[{"Type":"bind","Source":"/srv/\u001bx","Destination":"/app/\u0007y"},{"Type":"volume","Name":"v\u001bol","Destination":"/d"}],
 	  "NetworkSettings":{"Networks":{"net\u001bw":{}}},
 	  "Secrets":[{"Name":"sec\u001bret"}]}]`
-	insts, err := ParseInspect(doc, now, "")
+	insts, err := parseInspect(doc)
 	if err != nil {
 		t.Fatal(err)
 	}

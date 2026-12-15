@@ -12,9 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/hafio/go-deploy-utility/execguard"
 	"github.com/hafio/go-deploy-utility/podman"
-	gdurunner "github.com/hafio/go-deploy-utility/runner"
 
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/runner"
@@ -182,9 +180,9 @@ func podmanHostChecks(plan gen.PodmanPlan, sc runner.QuadletScope) []string {
 // the spec is wrong. docker has no counterpart: docker.context may name a
 // remote engine, so the host this tool can probe need not be the host the
 // container lands on.
-func podmanLiveChecks(r gdurunner.Runner, p *spec.Podman, hosts []spec.ExtraHost, sc runner.QuadletScope, approvals execguard.Approvals, validating bool) (errs []error, warns []string) {
+func podmanLiveChecks(pc *podman.Client, p *spec.Podman, hosts []spec.ExtraHost, sc runner.QuadletScope, validating bool) (errs []error, warns []string) {
 	if res := p.Resources; res.Memory != "" || res.CPU != "" || res.CPUSet != "" {
-		info, err := runner.PodmanHost(bg(), r, p.CommandLine(), approvals)
+		info, err := runner.PodmanHost(bg(), pc)
 		if err != nil {
 			warns = append(warns, fmt.Sprintf("podman.resources was not checked against this host: %v", err))
 		} else {
@@ -192,7 +190,7 @@ func podmanLiveChecks(r gdurunner.Runner, p *spec.Podman, hosts []spec.ExtraHost
 		}
 	}
 	if len(hosts) > 0 {
-		e, w := podmanFloorCheck(r, p, approvals, validating)
+		e, w := podmanFloorCheck(pc, validating)
 		errs, warns = append(errs, e...), append(warns, w...)
 	}
 	return errs, warns
@@ -202,8 +200,8 @@ func podmanLiveChecks(r gdurunner.Runner, p *spec.Podman, hosts []spec.ExtraHost
 // extraHosts (podman.Floor), as podmanLiveChecks describes: below it an error
 // when validating and a warning otherwise, a version that cannot be read or
 // told a warning either way.
-func podmanFloorCheck(r gdurunner.Runner, p *spec.Podman, approvals execguard.Approvals, validating bool) (errs []error, warns []string) {
-	version, err := runner.PodmanVersion(bg(), r, p.CommandLine(), approvals)
+func podmanFloorCheck(pc *podman.Client, validating bool) (errs []error, warns []string) {
+	version, err := pc.Version(bg())
 	if err != nil {
 		return nil, []string{fmt.Sprintf("extraHosts was not checked against this host's podman (the unit's AddHost= needs podman %s): %v", podman.Floor, err)}
 	}

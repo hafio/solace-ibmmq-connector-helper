@@ -1,17 +1,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
-	"sort"
 	"strings"
 
-	"github.com/hafio/go-deploy-utility/execguard"
+	"github.com/hafio/go-deploy-utility/kube"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
-	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/runner"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
-	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/statusreport"
-	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/validate"
 )
 
 // probeOperatorSecrets checks, before a kubernetes deploy applies anything,
@@ -26,39 +23,18 @@ import (
 // at start if something is missing. Any other failure to read it is a warning
 // too, naming what kubectl said; the preflight probe has already shown the
 // cluster is reachable.
-func probeOperatorSecrets(r gdurunner.Runner, k *spec.Kubernetes, probes []gen.SecretProbe, approvals execguard.Approvals) (errs []error, warns []string) {
-	argv, err := runner.ParseCommand(validate.PlatformKubernetes, k.CommandLine(), approvals)
-	if err != nil {
-		return []error{err}, nil
-	}
+func probeOperatorSecrets(kc *kube.Client, k *spec.Kubernetes, probes []gen.SecretProbe) (errs []error, warns []string) {
 	ns := k.Namespace
 	for _, p := range probes {
-		doc, gerr := runner.KubernetesGetJSON(bg(), r, argv, ns, "secret", p.Name)
-		if gerr != nil {
-			switch msg := gerr.Error(); {
-			case strings.Contains(msg, "NotFound") || strings.Contains(msg, "not found"):
-				errs = append(errs, fmt.Errorf("the Secret %s, which %s names, does not exist in namespace %s; create it before deploying -- the pod would wait for it in ContainerCreating", p.Name, p.Field, ns))
-			case strings.Contains(msg, "Forbidden") || strings.Contains(msg, "forbidden"):
-				warns = append(warns, fmt.Sprintf("cannot read the Secret %s (which %s names) to check its keys: the deploying identity may not get Secrets in %s; the pod will report a missing key at start", p.Name, p.Field, ns))
-			default:
-				warns = append(warns, fmt.Sprintf("could not check the Secret %s (which %s names): %s", p.Name, p.Field, firstLine(msg)))
-			}
-			continue
-		}
-		keys, ok := statusreport.SecretDataKeys(doc)
-		if !ok {
-			warns = append(warns, fmt.Sprintf("could not check the Secret %s (which %s names): kubectl returned something that is not a Secret", p.Name, p.Field))
-			continue
-		}
-		var missing []string
-		for _, key := range p.Keys {
-			if !keys[key] {
-				missing = append(missing, key)
-			}
-		}
-		if len(missing) > 0 {
-			sort.Strings(missing)
-			errs = append(errs, fmt.Errorf("the Secret %s, which %s names, lacks the key(s) %s the pod reads; add them before deploying -- the pod would wait for them in ContainerCreating", p.Name, p.Field, strings.Join(missing, ", ")))
+		_, err := kc.CheckSecretKeys(bg(), ns, p.Name, p.Keys...)
+		switch {
+		case err == nil:
+		case errors.Is(err, gdurunner.ErrNotFound):
+			errs = append(errs, fmt.Errorf("the Secret %s, which %s names, does not exist in namespace %s or lacks a key the pod reads (%v); create it, or add the key(s) %s, before deploying -- the pod would wait for it in ContainerCreating", p.Name, p.Field, ns, err, strings.Join(p.Keys, ", ")))
+		case errors.Is(err, gdurunner.ErrRefused):
+			warns = append(warns, fmt.Sprintf("cannot read the Secret %s (which %s names) to check its keys: the deploying identity may not get Secrets in %s; the pod will report a missing key at start", p.Name, p.Field, ns))
+		default:
+			warns = append(warns, fmt.Sprintf("could not check the Secret %s (which %s names): %s", p.Name, p.Field, firstLine(err.Error())))
 		}
 	}
 	return errs, warns

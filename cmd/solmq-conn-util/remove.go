@@ -6,8 +6,9 @@ import (
 	"path/filepath"
 
 	"github.com/hafio/go-deploy-utility/containerart/compose"
+	"github.com/hafio/go-deploy-utility/containercli"
+	"github.com/hafio/go-deploy-utility/kube"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
-	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/dockergen"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/podmangen"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/runner"
@@ -18,7 +19,7 @@ import (
 // This file is remove: the instance an env.yaml names, torn down by name. Only
 // validate, generate and deploy need the whole env file; remove reads the file
 // runAction decoded strictly and derives what to delete from the keys it
-// states (gen.KubernetesRemoveSet, dockergen.Teardown, gen.PodmanRemoveSecrets),
+// states (gen.KubernetesRemoveSet, compose.Teardown, gen.PodmanRemoveSecrets),
 // renders nothing, resolves no credential and opens no store. Neither the shared
 // module's check nor the tool's own rules run, so a file holding only the names
 // is enough, a part it leaves out is left out of the teardown, and a value
@@ -66,7 +67,7 @@ func checkRemoveNames(platform string, e *spec.Env) error {
 }
 
 // removeKubernetes deletes the objects the file names (gen.KubernetesRemoveSet)
-// with one `kubectl delete -f - --ignore-not-found`, after asking delete of
+// with one kube.Client.Delete (`delete -f - --ignore-not-found`), after asking delete of
 // exactly the kinds in that set, then offers the namespace (removeNamespace),
 // counting the same set as the instance's own. A file without
 // kubernetes.namespace was refused by checkRemoveNames: remove deletes where the
@@ -81,37 +82,48 @@ func removeKubernetes(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 	if merr != nil {
 		return usageExitEach(merr)
 	}
-	base, berr := runner.ParseCommand(validate.PlatformKubernetes, k.CommandLine(), o.approvals)
-	if berr != nil {
-		return report(o.action, tgtKubernetes, "", berr)
+	out := &capture{}
+	kc, cerr := newKube(r, k, out)
+	if cerr != nil {
+		return errExit(cerr)
 	}
 	kprobes, kerr := runner.KubernetesProbes(o.action, set.Namespace, set.Objects, set.PV != "")
 	if kerr != nil {
 		return errExit(kerr)
 	}
-	if code, ok := preflight(r, o.action, validate.PlatformKubernetes, k.CommandLine(), false, kprobes, o.approvals); !ok {
+	if code, ok := preflight(o.action, validate.PlatformKubernetes, kc, nil, kprobes, out); !ok {
 		return code
 	}
-	out, rerr := runner.Kubernetes(bg(), r, k.CommandLine(), o.action, manifest, o.approvals)
-	if code := report(o.action, tgtKubernetes, out, rerr); code != 0 {
+	// The set holds no Namespace and no CustomResourceDefinition, which Delete refuses.
+	_, rerr := kc.Delete(bg(), []byte(manifest), kube.DeleteOptions{})
+	if code := report(o.action, tgtKubernetes, out.Take(), rerr); code != 0 {
 		// A failed teardown leaves the namespace alone: whatever did not come
 		// down is still in there.
 		return code
 	}
-	return removeNamespace(r, o, k, set.Objects, base)
+	return removeNamespace(kc, o, k, set.Objects)
 }
 
 // removeDocker takes the compose project down with a file naming only the
-// project and its service (dockergen.Teardown): `docker compose down` removes
+// project and its service (compose.Teardown): `docker compose down` removes
 // the container and the project's network, and reads no credential. It reads
 // docker.name, docker.projectName and the client keys.
 func removeDocker(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 	d := e.Docker
-	if code, ok := preflight(r, o.action, validate.PlatformDocker, d.CommandLine(), false, nil, o.approvals); !ok {
+	file, terr := compose.Teardown(d.ProjectName, d.Name)
+	if terr != nil {
+		return usageExitEach(terr)
+	}
+	out := &capture{}
+	dc, derr := newDocker(r, d, out)
+	if derr != nil {
+		return errExit(derr)
+	}
+	if code, ok := preflight(o.action, validate.PlatformDocker, nil, dc, nil, out); !ok {
 		return code
 	}
-	out, rerr := runner.Docker(bg(), r, d.CommandLine(), o.action, dockergen.Teardown(d), envDirOf(o.envPath), nil, o.approvals)
-	return report(o.action, tgtDocker, out, rerr)
+	_, rerr := dc.ComposeDown(bg(), containercli.ComposeOptions{File: file, Project: d.ProjectName, Dir: envDirOf(o.envPath)})
+	return report(o.action, tgtDocker, out.Take(), rerr)
 }
 
 // removePodman stops the service, removes its unit and reloads the generator,
@@ -130,7 +142,20 @@ func removePodman(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 	if serr != nil {
 		return errExit(serr)
 	}
-	if code, ok := preflight(r, o.action, validate.PlatformPodman, p.CommandLine(), sc.UserMode, nil, o.approvals); !ok {
+	out := &capture{}
+	ec, eerr := newPodmanEngine(r, p, sc, out)
+	if eerr != nil {
+		return errExit(eerr)
+	}
+	pc, perr := newPodman(r, p, sc, out)
+	if perr != nil {
+		return errExit(perr)
+	}
+	sd, derr := newSystemd(r, sc, out)
+	if derr != nil {
+		return errExit(derr)
+	}
+	if code, ok := preflight(o.action, validate.PlatformPodman, nil, ec, nil, out); !ok {
 		return code
 	}
 	unitFile := podmangen.UnitFilename(p.Name)
@@ -139,11 +164,10 @@ func removePodman(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 		unit = string(b)
 	}
 	names := gen.PodmanRemoveSecrets(e, unit)
-	out, rerr := runner.PodmanRemove(bg(), r, sc, []string{gen.PodmanServiceName(p.Name)}, []string{unitFile})
-	so, serr2 := runner.PodmanSecretRemove(bg(), r, p.CommandLine(), names, o.approvals)
-	out += so
+	rerr := runner.PodmanRemove(bg(), sd, sc.Dir, []string{gen.PodmanServiceName(p.Name)}, []string{unitFile})
+	_, serr2 := pc.RemoveSecrets(bg(), names...)
 	if rerr == nil {
 		rerr = serr2
 	}
-	return report(o.action, tgtPodman, out, rerr)
+	return report(o.action, tgtPodman, out.Take(), rerr)
 }

@@ -21,16 +21,14 @@ import (
 
 const bt = "`" // backtick, for building markdown code spans without raw-string clashes
 
-// allowCommandFlagName is the repeatable deploy/remove/status/logs flag's plain
-// name (no backticks): the cliFlag key used in cliVerb.Flags, and the literal
-// usageText() must contain.
-const allowCommandFlagName = "--allow-command"
-
-// allowCommandSpan is the markdown code span for --allow-command, and
-// clientKeysText names the env.yaml keys a platform section builds its command
-// line from; both are reused across the deploy/remove/status/logs Detail text.
-const allowCommandSpan = bt + allowCommandFlagName + bt
+// clientKeysText names the env.yaml keys a platform section names its client by
+// (the program and its context keys); it is reused across the
+// deploy/remove/status/logs Detail text.
 const clientKeysText = "client keys (" + bt + "cli" + bt + " and its context keys)"
+
+// clientProgramText is what the cli keys take, said once for the Detail text of every verb
+// that reaches an engine: any program, said aloud by the client, never a wrapper.
+const clientProgramText = "The " + bt + "cli" + bt + " keys (" + bt + "kubernetes.cli" + bt + ", " + bt + "docker.cli" + bt + ", " + bt + "podman.cli" + bt + ") take any single program: a bare name looked up on the PATH, or an absolute path, run directly and never through a shell. When it is not the standard one (" + bt + "kubectl" + bt + ", " + bt + "docker" + bt + ", " + bt + "podman" + bt + ") the client prints an info line saying which program runs in its place. A privilege wrapper such as " + bt + "sudo" + bt + " is refused: run " + bt + "sudo solmq-conn-util" + bt + " instead. On podman the key reaches only this tool's own calls (secrets, inspect, logs, ps, the version floor): systemd starts the unit with the podman its generator belongs to."
 
 // platformFlagName is generate/deploy/remove/status/logs's platform selector (no
 // short alias): the cliFlag key, and the literal usageText() must contain.
@@ -53,9 +51,9 @@ const installFlagName = "--install"
 const rawFlagName = "--raw"
 
 // noPromptFlagName is the prompt skip of remove and deploy (no short alias). It
-// names what it does -- ask nothing -- which covers both questions a teardown
-// asks (the confirmation, and whether to remove a namespace that turned out
-// empty) and the one a redeploy asks before it restarts a running service.
+// names what it does -- ask nothing -- which covers the teardown confirmation
+// and the one a redeploy asks before it restarts a running service. It does not
+// delete a namespace: that takes deleteNamespaceFlagName as well.
 //
 // Deliberately not -f/--force: cliFlags is keyed by Short across every verb, and
 // -f already means "overwrite existing files" for examples/download. One key
@@ -64,6 +62,14 @@ const noPromptFlagName = "--no-prompt"
 
 // noPromptSpan is the markdown code span for --no-prompt, for the remove and deploy Detail.
 const noPromptSpan = bt + noPromptFlagName + bt
+
+// deleteNamespaceFlagName is remove's namespace deletion (no short alias). With
+// --no-prompt it deletes an empty namespace without asking; without it a terminal is
+// asked for a yes and the typed name.
+const deleteNamespaceFlagName = "--delete-namespace"
+
+// deleteNamespaceSpan is the markdown code span for --delete-namespace.
+const deleteNamespaceSpan = bt + deleteNamespaceFlagName + bt
 
 // urlFlagName is download's repeatable explicit-URL override (no short
 // alias): when given, no Maven resolution happens at all.
@@ -93,9 +99,7 @@ const versionSpan = bt + versionFlagName + bt
 const omitLibFileSpan = bt + omitLibFileFlagName + bt
 const includeProvidedSpan = bt + includeProvidedFlagName + bt
 
-// status's remaining flags (no short alias). commandFlagName overrides the
-// platform CLI binary for status; it is distinct from clientKeysText, the
-// env.yaml keys these flags read a default from.
+// status's remaining flags (no short alias).
 const (
 	detailsFlagShort       = "-d"
 	detailsFlagName        = "--details"
@@ -110,7 +114,6 @@ const (
 	namespaceFlagName      = "--namespace"
 	managementPortFlagName = "--management-port"
 	userFlagName           = "--user"
-	commandFlagName        = "--command"
 )
 
 // logs's own flags (no short aliases). followFlagName deliberately has no -f:
@@ -123,7 +126,7 @@ const (
 	sinceFlagName      = "--since"
 )
 
-// Flag spans for the logs Detail text, mirroring allowCommandSpan's shape.
+// Flag spans for the logs Detail text, mirroring noPromptSpan's shape.
 var (
 	followSpan     = bt + followFlagName + bt
 	previousSpan   = bt + previousFlagName + bt
@@ -147,9 +150,9 @@ const statusTargetArgBracket = "<" + statusTargetContainer + "|" + statusTargetA
 // usage line) prepends statusTargetArgBracket to this; TargetArgs (a resolved
 // target's own invocation line) is just this, so the target word is not
 // followed by the placeholder it already answered.
-const statusFlagArgs = "[" + detailsFlagName + "] [" + watchFlagName + "] [" + verboseFlagName + "] [" + allFlagName + "] [" + outputFlagName + " table|json] [" + installFlagName + "] [" + rawFlagName + "] " + platformArgBracket + " [-e env.yaml] [" + podFlagName + " name] [" + containerFlagName + " name] [" + namespaceFlagName + " ns] [" + managementPortFlagName + " port] [" + userFlagName + " name] [" + commandFlagName + " name] [" + allowCommandFlagName + " name]"
+const statusFlagArgs = "[" + detailsFlagName + "] [" + watchFlagName + "] [" + verboseFlagName + "] [" + allFlagName + "] [" + outputFlagName + " table|json] [" + installFlagName + "] [" + rawFlagName + "] " + platformArgBracket + " [-e env.yaml] [" + podFlagName + " name] [" + containerFlagName + " name] [" + namespaceFlagName + " ns] [" + managementPortFlagName + " port] [" + userFlagName + " name]"
 
-// Flag spans for the status Detail text, mirroring allowCommandSpan's shape so
+// Flag spans for the status Detail text, mirroring noPromptSpan's shape so
 // each flag is spelled once in code.
 var (
 	detailsSpan = bt + detailsFlagShort + bt + "/" + bt + detailsFlagName + bt
@@ -273,10 +276,6 @@ var cliFlags = []cliFlag{
 	{Short: "-e", Long: "--env", AppliesTo: "all except " + bt + "examples" + bt + "/" + bt + "version" + bt + "/" + bt + "auto-complete" + bt + "/" + bt + "help" + bt, Meaning: "config file, relative or absolute path (default: " + bt + "env.yaml" + bt + ")", Arg: argFile, Usage: "config file (default: env.yaml)"},
 	{Short: "-o", Long: "--out", AppliesTo: bt + "generate" + bt, Meaning: "write output to a file (default: stdout)", Arg: argFile, Usage: "write output to a file (default: stdout)"},
 	{Short: "-f", Long: "--force", AppliesTo: bt + "examples" + bt + "/" + bt + "download" + bt, Meaning: "overwrite existing files", Arg: argNone, Usage: "overwrite existing files"},
-	// argName, not argFile: the value must be a bare, PATH-resolved binary name
-	// (approvalsFrom rejects a path), so offering filenames would suggest
-	// exactly what the flag refuses.
-	{Short: allowCommandFlagName, Long: allowCommandFlagName, AppliesTo: bt + "deploy" + bt + "/" + bt + "remove" + bt + "/" + bt + "start" + bt + "/" + bt + "stop" + bt + "/" + bt + "restart" + bt + "/" + bt + "status" + bt + "/" + bt + "logs" + bt + "/" + bt + "cli" + bt, Meaning: "approve an extra command binary for a " + bt + commandFlagName + bt + " override; repeatable. The " + bt + "env.yaml" + bt + " cli keys take only " + bt + "docker" + bt + ", " + bt + "kubectl" + bt + " or " + bt + "oc" + bt, Arg: argName, Usage: "approve an extra command binary for a " + commandFlagName + " override (repeatable)"},
 	// argName: the model has no enumerated-value kind (only argNone/argFile/
 	// argName), so this value offers no shell suggestions even though it is one
 	// of three fixed words. Adding a kind means teaching all four renderers.
@@ -289,18 +288,18 @@ var cliFlags = []cliFlag{
 	{Short: includeProvidedFlagName, Long: includeProvidedFlagName, AppliesTo: bt + "download" + bt, Meaning: "download the whole closure even where the connector image already provides a jar, instead of omitting it", Arg: argNone, Usage: "download the whole closure even where the image already ships a jar"},
 	{Short: installFlagName, Long: installFlagName, AppliesTo: bt + "status" + bt, Meaning: "install the status script on every instance without prompting", Arg: argNone, Usage: "install the status script on every instance without prompting"},
 	{Short: rawFlagName, Long: rawFlagName, AppliesTo: bt + "status" + bt, Meaning: "print the health document of each instance in full, as the instance answered it, under its application block; with " + bt + "--output json" + bt + " it is the " + bt + "healthDocument" + bt + " object", Arg: argNone, Usage: "print the health document of each instance in full"},
-	{Short: noPromptFlagName, Long: noPromptFlagName, AppliesTo: bt + "deploy" + bt + "/" + bt + "remove" + bt, Meaning: "approve without asking anything -- what a script or CI job passes, since the prompts refuse to read a non-TTY rather than hang. On " + bt + "remove" + bt + " it covers both questions: the teardown confirmation, and whether to remove a namespace that turned out to be empty (with no terminal to ask it on, the namespace is kept with a warning and the remove still succeeds). On " + bt + "deploy" + bt + " it approves restarting or recreating a docker or podman service that is running and whose artifact or secrets changed; kubernetes deploy asks nothing, so the flag is refused there (exit 2). It cannot authorise more than that: a namespace holding anything this release does not own is never removed, with or without it", Arg: argNone, Usage: "approve without asking (remove: the teardown; deploy: restarting a changed service)"},
+	{Short: deleteNamespaceFlagName, Long: deleteNamespaceFlagName, AppliesTo: bt + "remove" + bt, Meaning: "with " + noPromptSpan + ", remove the namespace after the teardown without asking, once it holds nothing this release does not own; without " + noPromptSpan + " a terminal is asked for a yes and then the name of the namespace typed back, and a run with no terminal keeps the namespace. On its own with " + noPromptSpan + " left off it adds nothing a terminal does not ask anyway. Kubernetes only: it is refused on docker and podman (exit 2). A cluster namespace, or one holding anything else, is never removed", Arg: argNone, Usage: "with --no-prompt, remove the namespace too, when it holds nothing this release does not own"},
+	{Short: noPromptFlagName, Long: noPromptFlagName, AppliesTo: bt + "deploy" + bt + "/" + bt + "remove" + bt, Meaning: "approve without asking anything -- what a script or CI job passes, since the prompts refuse to read a non-TTY rather than hang. On " + bt + "remove" + bt + " it answers the teardown confirmation only; it no longer removes a namespace, which takes " + deleteNamespaceSpan + " as well (without that the namespace is kept with a warning and the remove still succeeds). On " + bt + "deploy" + bt + " it approves restarting or recreating a docker or podman service that is running and whose artifact or secrets changed; kubernetes deploy asks nothing, so the flag is refused there (exit 2). It cannot authorise more than that: a namespace holding anything this release does not own is never removed, with or without it", Arg: argNone, Usage: "approve without asking (remove: the teardown; deploy: restarting a changed service)"},
 	{Short: detailsFlagShort, Long: detailsFlagName, AppliesTo: bt + "status" + bt, Meaning: "add the enrichment lines each view can report: worker node, CPU/memory use against allocation, image digest and referenced components; app version, java version, config path and heap", Arg: argNone, Usage: "add node, cpu/memory, digest, components; application version, java, config, heap"},
 	{Short: watchFlagShort, Long: watchFlagName, AppliesTo: bt + "status" + bt, Meaning: "re-render the report every 5s until interrupted (Ctrl-C)", Arg: argNone, Usage: "re-render the report every 5s until interrupted"},
 	{Short: verboseFlagShort, Long: verboseFlagName, AppliesTo: bt + "status" + bt, Meaning: "print one line per collection step, naming the call and how long it took, instead of the spinner a terminal gets by default. Both go to stderr, never to stdout, so the report stays byte-identical either way; the step lines are printed whether or not stderr is a terminal, which is what makes " + bt + "2>steps.log" + bt + " useful for finding which call is slow. Nothing is printed under " + bt + watchFlagName + bt, Arg: argNone, Usage: "print one line per collection step with its elapsed time, instead of the spinner"},
-	{Short: allFlagName, Long: allFlagName, AppliesTo: bt + "status" + bt, Meaning: "reach every connector instance found by image name (" + bt + statusreport.ImageMatch + bt + ") instead of the ones " + bt + "env.yaml" + bt + " describes -- every namespace on kubernetes, every container on docker/podman; cannot be combined with " + bt + podFlagName + bt + "/" + bt + containerFlagName + bt, Arg: argNone, Usage: "reach every instance found by image name instead of the ones env.yaml describes"},
+	{Short: allFlagName, Long: allFlagName, AppliesTo: bt + "status" + bt, Meaning: "reach every connector instance found by the label this tool stamped at deploy, a part of the name (" + bt + allNameStem + bt + ") or the name of the image itself (" + bt + statusreport.ImageMatch + bt + ") instead of the ones " + bt + "env.yaml" + bt + " describes -- every namespace on kubernetes, every container on docker/podman; cannot be combined with " + bt + podFlagName + bt + "/" + bt + containerFlagName + bt, Arg: argNone, Usage: "reach every instance found by the label this tool stamps, a name part or the image name instead of the ones env.yaml describes"},
 	{Short: outputFlagName, Long: outputFlagName, AppliesTo: bt + "status" + bt, Meaning: "output format: " + bt + "table" + bt + " (default) or " + bt + "json" + bt + ", one machine-readable document per run; " + bt + "json" + bt + " cannot be combined with " + bt + watchFlagName + bt, Arg: argName, Usage: "table (default) or json"},
 	{Short: podFlagName, Long: podFlagName, AppliesTo: bt + "status" + bt + "/" + bt + "logs" + bt + "/" + bt + "cli" + bt, Meaning: "the kubernetes pod to reach, by name or by index into the listed order (alphabetical, the order " + bt + "status" + bt + " prints); a name always wins over the index reading. Repeatable on " + bt + "status" + bt + "; on " + bt + "logs" + bt + " and " + bt + "cli" + bt + ", which reach one instance, it may be given once. Default: every running pod on " + bt + "status" + bt + ", and on " + bt + "logs" + bt + "/" + bt + "cli" + bt + " the matching instances are listed instead. No effect on docker/podman", Arg: argName, Usage: "the kubernetes pod, by name or index (repeatable on status, once on logs)"},
 	{Short: containerFlagName, Long: containerFlagName, AppliesTo: bt + "status" + bt + "/" + bt + "logs" + bt + "/" + bt + "cli" + bt, Meaning: "the docker/podman container to reach, by name or by index into the listed order (alphabetical, the order " + bt + "status" + bt + " prints); a name always wins over the index reading. Repeatable on " + bt + "status" + bt + "; on " + bt + "logs" + bt + " and " + bt + "cli" + bt + ", which reach one instance, it may be given once. Default: every running container on " + bt + "status" + bt + ", and on " + bt + "logs" + bt + "/" + bt + "cli" + bt + " the one the section in env.yaml names. No effect on kubernetes", Arg: argName, Usage: "the docker/podman container, by name or index (repeatable on status, once on logs)"},
 	{Short: namespaceFlagName, Long: namespaceFlagName, AppliesTo: bt + "status" + bt + "/" + bt + "logs" + bt + "/" + bt + "cli" + bt, Meaning: "kubernetes namespace to query (default: the namespace of the deployment in env.yaml); no effect on docker/podman", Arg: argName, Usage: "kubernetes namespace to query"},
 	{Short: managementPortFlagName, Long: managementPortFlagName, AppliesTo: bt + "status" + bt, Meaning: "actuator management port to reach inside each instance (default: the configured management port)", Arg: argName, Usage: "actuator management port inside each instance"},
 	{Short: userFlagName, Long: userFlagName, AppliesTo: bt + "status" + bt, Meaning: "actuator account the status script authenticates as (default " + bt + spec.StatusUserName + bt + ")", Arg: argName, Usage: "actuator account the status script authenticates as (default solmq-status)"},
-	{Short: commandFlagName, Long: commandFlagName, AppliesTo: bt + "status" + bt + "/" + bt + "logs" + bt + "/" + bt + "cli" + bt, Meaning: "override the platform CLI binary (" + bt + "kubectl" + bt + "/" + bt + "oc" + bt + ", " + bt + "docker" + bt + ", or " + bt + "podman" + bt + ") used to reach each instance, instead of the command line the section builds from its " + clientKeysText + "; the override replaces that whole line", Arg: argName, Usage: "override the platform CLI binary used to reach each instance"},
 	{Short: followFlagName, Long: followFlagName, AppliesTo: bt + "logs" + bt, Meaning: "keep the log open and print new lines as they arrive, until interrupted (Ctrl-C); reads one instance, so it cannot be combined with " + bt + allFlagName + bt + " or " + bt + previousFlagName + bt, Arg: argNone, Usage: "keep the log open and print new lines until interrupted"},
 	{Short: previousFlagName, Long: previousFlagName, AppliesTo: bt + "logs" + bt, Meaning: "read the log of the previous container instead of the running one -- what a pod that is restarting printed before it died; kubernetes only, since neither docker nor podman keeps a prior run under the same name", Arg: argNone, Usage: "read the log of the previous container instead of the running one (kubernetes only)"},
 	{Short: tailFlagName, Long: tailFlagName, AppliesTo: bt + "logs" + bt, Meaning: "read only the last N lines, or " + bt + "all" + bt + " for the whole log (default: " + bt + "all" + bt + ")", Arg: argName, Usage: "read only the last N lines, or all (default: all)"},
@@ -324,68 +323,68 @@ var cliVerbs = []cliVerb{
 		},
 	},
 	{
-		Name: "deploy", Args: platformArgBracket + " [" + noPromptFlagName + "] [-e env.yaml] [" + allowCommandFlagName + " name]",
-		Flags: []string{noPromptFlagName, platformFlagName, "-e", allowCommandFlagName}, PosArg: posNone, Aliases: []string{"dp"},
+		Name: "deploy", Args: platformArgBracket + " [" + noPromptFlagName + "] [-e env.yaml]",
+		Flags: []string{noPromptFlagName, platformFlagName, "-e"}, PosArg: posNone, Aliases: []string{"dp"},
 		Synopsis:   "deploy [flags]",
 		Summary:    "Generate for a platform, then apply it",
 		Example:    "solmq-conn-util deploy --platform kubernetes -e env.yaml",
 		TreeSuffix: bt + platformArgBracket + bt + " " + bt + "[" + noPromptFlagName + "]" + bt,
-		Detail: "Generates for the platform, then applies it by shelling out to the command line the section builds from its " + clientKeysText + " (" + bt + "kubectl" + bt + "/" + bt + "oc" + bt + ", " + bt + "docker" + bt + ", or " + bt + "podman" + bt + " + " + bt + "systemctl" + bt + ") through an argv slice -- never a shell. The env file must contain the matching section.\n\n" +
-			"That command line is " + bt + "kubernetes.cli" + bt + " (" + bt + "kubectl" + bt + " or " + bt + "oc" + bt + ") followed by " + bt + "--kubeconfig" + bt + " with " + bt + "kubernetes.contextFile" + bt + " and " + bt + "--context" + bt + " with " + bt + "kubernetes.context" + bt + ", each when stated; " + bt + "docker.cli" + bt + " (" + bt + "docker" + bt + ") followed by " + bt + "--context" + bt + " with " + bt + "docker.context" + bt + " when stated; and " + bt + "podman" + bt + " on podman. Each value is one argument, and a refusal names the key it came from (" + bt + "kubernetes.contextFile" + bt + ", " + bt + "docker.context" + bt + ", or " + bt + commandFlagName + bt + " for an override). Its first word must be a bare, allowlisted binary name (path-free, PATH-resolved), and the cli keys take no other, so " + allowCommandSpan + " has nothing to approve on deploy: it approves an extra binary in a " + bt + commandFlagName + bt + " override of " + bt + "status" + bt + ", " + bt + "logs" + bt + " and " + bt + "cli" + bt + ". A privilege-escalation wrapper such as " + bt + "sudo" + bt + " is never approved: run " + bt + "sudo solmq-conn-util" + bt + " instead. Before anything is written or applied, a read-only preflight must succeed, or the run stops: on docker and podman the engine's own info, and on kubernetes an " + bt + "auth can-i create" + bt + " of each kind the manifest writes (deployments, configmaps and, when it writes them, services, secrets, persistentvolumeclaims and, cluster-wide, persistentvolumes), all asked before the first write. A refusal names the missing permission, and a login hint is given when the cluster cannot be reached. " + platformResolutionPointer + "\n\n" +
-			"A redeploy leaves the decision to the platform and asks before anything is written. On docker, compose recreates the container when the file or any credential changed (a digest label records both) and leaves an unchanged one alone; on podman the unit and each secret are compared first, and only a change restarts the service. When a docker or podman service is running and would be recreated or restarted, " + bt + "deploy" + bt + " asks first, and answering anything but " + bt + "y" + bt + "/" + bt + "yes" + bt + " cancels and exits 0 having changed nothing, so the next deploy asks again. " +
+		Detail: "Generates for the platform, then applies it by shelling out to the program the section names with its " + clientKeysText + " (" + bt + "kubectl" + bt + "/" + bt + "oc" + bt + ", " + bt + "docker" + bt + ", or " + bt + "podman" + bt + " + " + bt + "systemctl" + bt + ") through an argv slice -- never a shell. The env file must contain the matching section.\n\n" +
+			"" + clientProgramText + " The arguments stay the platform's: " + bt + "--kubeconfig" + bt + " with " + bt + "kubernetes.contextFile" + bt + " and " + bt + "--context" + bt + " with " + bt + "kubernetes.context" + bt + " on kubernetes, and " + bt + "--context" + bt + " with " + bt + "docker.context" + bt + " on docker, each when stated; a refusal names the key it came from. Before anything is written or applied, a read-only preflight must succeed, or the run stops: on docker and podman the engine's own info, and on kubernetes an " + bt + "auth can-i create" + bt + " of each kind the manifest writes (deployments, configmaps and, when it writes them, services, secrets, persistentvolumeclaims and, cluster-wide, persistentvolumes), all asked before the first write. A refusal names the missing permission, and a login hint is given when the cluster cannot be reached. " + platformResolutionPointer + "\n\n" +
+			"A redeploy leaves the decision to the platform and asks before anything is written. On docker, compose recreates the container when the file or any credential changed (a digest label records both) and leaves an unchanged one alone; on podman the unit, each secret and, for a running service, the container itself (its digest label and the secret IDs it was created with) are compared first, and only a change restarts the service. When a docker or podman service is running and would be recreated or restarted, " + bt + "deploy" + bt + " asks first, and answering anything but " + bt + "y" + bt + "/" + bt + "yes" + bt + " cancels and exits 0 having changed nothing, so the next deploy asks again. " +
 			noPromptSpan + " approves without asking, which is what a script or CI job passes -- without it a non-TTY run fails fast with that hint rather than hanging. Kubernetes asks nothing -- " + bt + "kubectl apply" + bt + " and the rollout decide -- so " + noPromptSpan + " is refused there as a flag that would do nothing (exit 2).\n\n" +
 			"On kubernetes the manifest carries no Namespace document: the namespace is read first, and only one that does not exist is created, on its own and only when this identity may create namespaces (an existing one asks for no cluster-wide permission, and an absent one that cannot be created stops the deploy, naming who can create it). After the apply, " + bt + "deploy" + bt + " waits for the Deployment to roll out, up to 300 seconds: a wait the cluster refuses is a warning, since the change is applied, and a rollout that times out or fails exits 1.",
 	},
 	{
-		Name: "remove", Args: platformArgBracket + " [" + noPromptFlagName + "] [-e env.yaml] [" + allowCommandFlagName + " name]",
-		Flags: []string{noPromptFlagName, platformFlagName, "-e", allowCommandFlagName}, PosArg: posNone, Aliases: []string{"rm"},
+		Name: "remove", Args: platformArgBracket + " [" + noPromptFlagName + "] [" + deleteNamespaceFlagName + "] [-e env.yaml]",
+		Flags: []string{noPromptFlagName, deleteNamespaceFlagName, platformFlagName, "-e"}, PosArg: posNone, Aliases: []string{"rm"},
 		Synopsis:   "remove [flags]",
 		Summary:    "Tear down what deploy created for a platform",
 		Example:    "solmq-conn-util remove --platform kubernetes -e env.yaml",
-		TreeSuffix: bt + platformArgBracket + bt + " " + bt + "[" + noPromptFlagName + "]" + bt,
-		Detail: "Tears down what " + bt + "deploy" + bt + " created for the platform, the same way (through the command line the section builds from its " + clientKeysText + ", the same binary allowlist, " + allowCommandSpan + ", and the same read-only preflight before anything is torn down). " + platformResolutionPointer + "\n\n" +
+		TreeSuffix: bt + platformArgBracket + bt + " " + bt + "[" + noPromptFlagName + "]" + bt + " " + bt + "[" + deleteNamespaceFlagName + "]" + bt,
+		Detail: "Tears down what " + bt + "deploy" + bt + " created for the platform, the same way (through the program the section names with its " + clientKeysText + ", and the same read-only preflight before anything is torn down). " + platformResolutionPointer + "\n\n" +
 			"It reads env.yaml decoded strictly and derives what to delete from the keys the file states (see [What each command reads from env.yaml](#what-each-command-reads-from-envyaml)): nothing is rendered, no check runs, no credential is resolved and no TLS store opened, so it runs with no " + bt + "-env" + bt + " variable exported. Each object is the one " + bt + "deploy" + bt + " builds from those keys, under the name it derives -- never found by label -- and one that is not there is not an error. A part the file leaves out is left out of the teardown, and no workflow is read, so a file other than the one used to deploy removes what that file names, and an object it does not name stays (on kubernetes it then keeps the namespace)." + "\n\n" +
 			"On kubernetes " + bt + "kubernetes.namespace" + bt + " must be stated -- it is where the instance was deployed, and remove does not guess it (exit 2, before the question) -- and the set is: always the Deployment and the ConfigMap; the Service when " + bt + "kubernetes.service.ports" + bt + " lists a port; the libs volume claim when " + bt + "kubernetes.libs.pvc.create" + bt + " is stated, and its PersistentVolume when that block names " + bt + "nfs" + bt + "; " + bt + "<name>-image-pull" + bt + " when the " + bt + "image" + bt + " block states a registry account; " + bt + "<name>-stores" + bt + " when " + bt + "tls.stores" + bt + " lists a store the tool holds (" + bt + "create" + bt + " or " + bt + "existing.pkcs12" + bt + "); and " + bt + "<name>-credentials" + bt + " when env.yaml states a credential (a connection's username or password, the leader-election session's, a management user's or a store's password). A Secret named in " + bt + "kubernetes.secrets.credentials.existing" + bt + ", " + bt + "kubernetes.secrets.imagePull.existing" + bt + " or a store's " + bt + "existing.secret.name" + bt + " is never deleted. The set goes in one " + bt + "kubectl delete --ignore-not-found" + bt + ", after an " + bt + "auth can-i delete" + bt + " of exactly the kinds in it. On docker the compose project's container and network come down with " + bt + "docker compose down" + bt + "; a " + bt + "docker.projectName" + bt + " that is not a compose project name exits 2 before the question. On podman the unit is stopped and removed, then the instance's secrets are deleted from podman's store: those env.yaml names (each credential's, the document secrets, a store secret for each store the tool holds) and each one the deployed unit mounts, read before the unit is removed." + "\n\n" +
 			"Because it is the one verb that destroys rather than creates, it asks for confirmation first, naming what it is about to tear down -- the deployment and its namespace on kubernetes, the container on docker/podman -- so a run pointed at the wrong " + bt + "env.yaml" + bt + " is caught before anything is deleted. " +
 			"Answering anything but " + bt + "y" + bt + "/" + bt + "yes" + bt + " cancels and exits 0, having touched nothing at all: the question comes before even the preflight probe. " +
-			noPromptSpan + " skips the prompt, which is what a script or CI job passes -- without it a non-TTY run fails fast with that hint rather than hanging on a read that will never return.\n\n" +
+			noPromptSpan + " skips that confirmation, which is what a script or CI job passes -- without it a non-TTY run fails fast with that hint rather than hanging on a read that will never return. It no longer removes a namespace.\n\n" +
 			"On kubernetes the namespace is handled separately, and never as part of the manifest delete: deleting a Namespace cascades to every object inside it, including workloads this tool never deployed. " +
-			"So once the teardown succeeds, " + bt + "remove" + bt + " looks at what is left in the namespace. Anything this release does not own -- another deployment, a stateful set, a volume claim, a secret -- is listed and the namespace is kept. Only a namespace with nothing else in it is offered for removal, as its own separate question, and the permission to delete namespaces is checked before that question is asked, so nobody is asked one that would be refused.\n\n" +
-			"That is an invariant rather than a default: no flag removes a namespace that still holds someone else's work. The cluster namespaces (" + bt + "default" + bt + ", " + bt + "kube-system" + bt + ", " + bt + "kube-public" + bt + ", " + bt + "kube-node-lease" + bt + ") are never removed either, and a check that cannot run leaves the namespace alone rather than assuming it is empty. Nothing in this step fails the remove, which has already succeeded: a refused permission, a declined question, a question with no terminal to ask it on (" + noPromptSpan + " answers it) and a failed namespace delete each keep the namespace with a warning and exit 0.",
+			"So once the teardown succeeds, " + bt + "remove" + bt + " looks at what is left in the namespace. Anything this release does not own -- another deployment, a stateful set, a volume claim, a secret -- is listed and the namespace is kept. Only a namespace with nothing else in it is offered for removal, and only on a terminal: a yes, then the namespace's name typed back. " + noPromptSpan + " alone never removes a namespace; " + noPromptSpan + " " + deleteNamespaceSpan + " removes an empty one without asking, which is the form for a script. The permission to delete namespaces is checked before any question is asked, so nobody is asked one that would be refused.\n\n" +
+			"That is an invariant rather than a default: no flag removes a namespace that still holds someone else's work. The cluster namespaces (" + bt + "default" + bt + ", " + bt + "kube-system" + bt + ", " + bt + "kube-public" + bt + ", " + bt + "kube-node-lease" + bt + ") are never removed either, and a check that cannot run leaves the namespace alone rather than assuming it is empty. Nothing in this step fails the remove, which has already succeeded: a refused permission, a declined question, a declined question or a wrong name typed, no terminal to ask on (" + noPromptSpan + " " + deleteNamespaceSpan + " deletes without one), " + noPromptSpan + " without " + deleteNamespaceSpan + " and a failed namespace delete each keep the namespace with a warning and exit 0.",
 	},
 	{
-		Name: "start", Args: platformArgBracket + " [-e env.yaml] [" + allowCommandFlagName + " name]",
-		Flags: []string{platformFlagName, "-e", allowCommandFlagName}, PosArg: posNone,
+		Name: "start", Args: platformArgBracket + " [-e env.yaml]",
+		Flags: []string{platformFlagName, "-e"}, PosArg: posNone,
 		Synopsis:   "start [flags]",
 		Summary:    "Start the instance deploy created, as it stands",
 		Example:    "solmq-conn-util start --platform docker -e env.yaml",
 		TreeSuffix: bt + platformArgBracket + bt,
 		Detail: "Starts the instance " + bt + "deploy" + bt + " created for the platform, in place: on kubernetes the Deployment is scaled back to " + bt + "kubernetes.replicas" + bt + "; on docker the container is started (" + bt + "docker start" + bt + "), decoding any created store again; on podman the unit is started (" + bt + "systemctl [--user] start" + bt + "), which creates the container from it. " + platformResolutionPointer + "\n\n" +
-			"It reads " + bt + "env.yaml" + bt + " for the platform section's names and " + clientKeysText + " only: nothing is rendered or applied, no credential is resolved and no TLS store opened, so it runs with no " + bt + "-env" + bt + " variable exported. It shells out through the same binary allowlist and " + allowCommandSpan + ", after the same read-only preflight probe, as " + bt + "deploy" + bt + "; on kubernetes the probe asks to patch the Deployment. It asks nothing first: every one of the three is undone by another. On kubernetes, start and restart then wait for the Deployment to roll out (up to 300 seconds): a wait the cluster refuses is a warning, since the change is made, and one that times out or sees the rollout fail exits 1; stop makes no wait.",
+			"It reads " + bt + "env.yaml" + bt + " for the platform section's names and " + clientKeysText + " only: nothing is rendered or applied, no credential is resolved and no TLS store opened, so it runs with no " + bt + "-env" + bt + " variable exported. It runs the program the section's cli key names, after the same read-only preflight probe, as " + bt + "deploy" + bt + "; on kubernetes the probe asks to patch the Deployment. It asks nothing first: every one of the three is undone by another. On kubernetes, start and restart then wait for the Deployment to roll out (up to 300 seconds): a wait the cluster refuses is a warning, since the change is made, and one that times out or sees the rollout fail exits 1; stop makes no wait.",
 	},
 	{
-		Name: "stop", Args: platformArgBracket + " [-e env.yaml] [" + allowCommandFlagName + " name]",
-		Flags: []string{platformFlagName, "-e", allowCommandFlagName}, PosArg: posNone,
+		Name: "stop", Args: platformArgBracket + " [-e env.yaml]",
+		Flags: []string{platformFlagName, "-e"}, PosArg: posNone,
 		Synopsis:   "stop [flags]",
 		Summary:    "Stop the instance deploy created, keeping it to start again",
 		Example:    "solmq-conn-util stop --platform kubernetes -e env.yaml",
 		TreeSuffix: bt + platformArgBracket + bt,
 		Detail: "Stops the instance " + bt + "deploy" + bt + " created for the platform, keeping everything it needs to start again: on kubernetes the Deployment is scaled to 0 replicas (its ConfigMap and Secrets stay; a later " + bt + "deploy" + bt + " or " + bt + "start" + bt + " scales it back); on docker the container is stopped, and its restart policy leaves it stopped; on podman the unit is stopped, which removes its container. " + platformResolutionPointer + "\n\n" +
-			"It reads " + bt + "env.yaml" + bt + " for the platform section's names and " + clientKeysText + " only: nothing is rendered or applied, no credential is resolved and no TLS store opened, so it runs with no " + bt + "-env" + bt + " variable exported. It shells out through the same binary allowlist and " + allowCommandSpan + ", after the same read-only preflight probe, as " + bt + "deploy" + bt + "; on kubernetes the probe asks to patch the Deployment. It asks nothing first: every one of the three is undone by another. On kubernetes, start and restart then wait for the Deployment to roll out (up to 300 seconds): a wait the cluster refuses is a warning, since the change is made, and one that times out or sees the rollout fail exits 1; stop makes no wait.",
+			"It reads " + bt + "env.yaml" + bt + " for the platform section's names and " + clientKeysText + " only: nothing is rendered or applied, no credential is resolved and no TLS store opened, so it runs with no " + bt + "-env" + bt + " variable exported. It runs the program the section's cli key names, after the same read-only preflight probe, as " + bt + "deploy" + bt + "; on kubernetes the probe asks to patch the Deployment. It asks nothing first: every one of the three is undone by another. On kubernetes, start and restart then wait for the Deployment to roll out (up to 300 seconds): a wait the cluster refuses is a warning, since the change is made, and one that times out or sees the rollout fail exits 1; stop makes no wait.",
 	},
 	{
-		Name: "restart", Args: platformArgBracket + " [-e env.yaml] [" + allowCommandFlagName + " name]",
-		Flags: []string{platformFlagName, "-e", allowCommandFlagName}, PosArg: posNone,
+		Name: "restart", Args: platformArgBracket + " [-e env.yaml]",
+		Flags: []string{platformFlagName, "-e"}, PosArg: posNone,
 		Synopsis:   "restart [flags]",
 		Summary:    "Restart the instance, so it reloads its config and TLS stores",
 		Example:    "solmq-conn-util restart --platform kubernetes -e env.yaml",
 		TreeSuffix: bt + platformArgBracket + bt,
 		Detail: "Restarts the instance " + bt + "deploy" + bt + " created for the platform -- what makes the connector load a rotated TLS store or a changed " + bt + "application.yml" + bt + " where " + bt + "deploy" + bt + " does not restart it: on kubernetes it is " + bt + "kubectl rollout restart" + bt + ", which replaces the pods one at a time; on docker the container is restarted, decoding any created store again (a store a docker " + bt + "deploy" + bt + " changed has already recreated it); on podman the unit is restarted, which creates its container again from the unit. " + platformResolutionPointer + "\n\n" +
-			"It reads " + bt + "env.yaml" + bt + " for the platform section's names and " + clientKeysText + " only: nothing is rendered or applied, no credential is resolved and no TLS store opened, so it runs with no " + bt + "-env" + bt + " variable exported. It shells out through the same binary allowlist and " + allowCommandSpan + ", after the same read-only preflight probe, as " + bt + "deploy" + bt + "; on kubernetes the probe asks to patch the Deployment. It asks nothing first: every one of the three is undone by another. On kubernetes, start and restart then wait for the Deployment to roll out (up to 300 seconds): a wait the cluster refuses is a warning, since the change is made, and one that times out or sees the rollout fail exits 1; stop makes no wait.",
+			"It reads " + bt + "env.yaml" + bt + " for the platform section's names and " + clientKeysText + " only: nothing is rendered or applied, no credential is resolved and no TLS store opened, so it runs with no " + bt + "-env" + bt + " variable exported. It runs the program the section's cli key names, after the same read-only preflight probe, as " + bt + "deploy" + bt + "; on kubernetes the probe asks to patch the Deployment. It asks nothing first: every one of the three is undone by another. On kubernetes, start and restart then wait for the Deployment to roll out (up to 300 seconds): a wait the cluster refuses is a warning, since the change is made, and one that times out or sees the rollout fail exits 1; stop makes no wait.",
 	},
 	{
 		Name: "status", Args: statusTargetArgBracket + " " + statusFlagArgs, TargetArgs: statusFlagArgs,
-		Flags:  []string{detailsFlagShort, watchFlagShort, verboseFlagShort, allFlagName, outputFlagName, installFlagName, rawFlagName, platformFlagName, "-e", podFlagName, containerFlagName, namespaceFlagName, managementPortFlagName, userFlagName, commandFlagName, allowCommandFlagName},
+		Flags:  []string{detailsFlagShort, watchFlagShort, verboseFlagShort, allFlagName, outputFlagName, installFlagName, rawFlagName, platformFlagName, "-e", podFlagName, containerFlagName, namespaceFlagName, managementPortFlagName, userFlagName},
 		PosArg: posNone, Aliases: []string{"sts"},
 		Synopsis:   "status <container|application|all> [flags]",
 		Blurb:      "Report each instance: container (engine), application (connector), or all",
@@ -398,10 +397,10 @@ var cliVerbs = []cliVerb{
 			detailsSpan + " adds the enrichment lines to whichever view is being printed: worker node, CPU and memory use against allocation, the image digest, and the objects the workload references (secrets, config maps, volume claims, mounts) on the container side; app version, java version, the configuration file the report was read from, and JVM heap use on the application side. The one sampling query it needs (" + bt + "kubectl top" + bt + ", " + bt + "docker stats" + bt + "), and the four extra actuator calls and the JVM start the script makes for its half, are why those lines are opt-in: on kubernetes it also needs a metrics API in the cluster, and reports a note instead of the lines when there is none.\n\n" +
 			watchSpan + " re-renders the report every 5s until interrupted, and keeps the previous report on screen while the next one is collected. " + outputSpan + " " + bt + "json" + bt + " emits one machine-readable document per run instead of the tables, carrying every fact either view collected. " +
 			"Collection can take a while -- the application views run the status script in every instance, up to four at a time, and the script makes three actuator calls, or seven under " + detailsSpan + " -- so a spinner on stderr names the step being waited on whenever stderr is a terminal, and " + verboseSpan + " replaces it with one durable line per step carrying how long that step took, which is how a slow environment is diagnosed. Neither ever reaches stdout, and neither appears under " + watchSpan + ". " +
-			allSpan + " ignores the instance names in " + bt + "env.yaml" + bt + " and reports every connector instance it can find by image name (" + bt + statusreport.ImageMatch + bt + ") -- across every namespace on kubernetes, and every container, running or not, on docker/podman.\n\n" +
+			allSpan + " ignores the instance names in " + bt + "env.yaml" + bt + " and reports every connector instance it can find by any of three keys together: the label " + bt + allLabel + bt + " the tool stamped at deploy, a part of the name (" + bt + allNameStem + bt + ") and the image's own name (" + bt + statusreport.ImageMatch + bt + ", last path element, no tag or digest) -- across every namespace on kubernetes (when listing every namespace is refused it warns and looks in the namespace of " + bt + "env.yaml" + bt + "), and every container, running or not, on docker/podman. It only reads: every action stays by name.\n\n" +
 			"For the application views, " + bt + installFlagName + bt + " installs the status script without asking where it is missing; without it, a declined install prompt just skips the instances that lack it. " +
 			bt + rawFlagName + bt + " prints each instance's health document in full, as the instance answered it, which is what shows a connection the report cannot place. " +
-			bt + podFlagName + bt + " and " + bt + containerFlagName + bt + " (both repeatable) narrow which instances are reported; " + bt + namespaceFlagName + bt + " overrides the kubernetes namespace and " + bt + managementPortFlagName + bt + " the actuator port; " + bt + userFlagName + bt + " names the read-only actuator account the script authenticates as, for an instance whose config does not carry the reserved " + bt + spec.StatusUserName + bt + " account. " + bt + commandFlagName + bt + " overrides the platform CLI binary used to reach each instance, and " + allowCommandSpan + " approves an extra binary in that override. " + platformResolutionPointer,
+			bt + podFlagName + bt + " and " + bt + containerFlagName + bt + " (both repeatable) narrow which instances are reported; " + bt + namespaceFlagName + bt + " overrides the kubernetes namespace and " + bt + managementPortFlagName + bt + " the actuator port; " + bt + userFlagName + bt + " names the read-only actuator account the script authenticates as, for an instance whose config does not carry the reserved " + bt + spec.StatusUserName + bt + " account. " + platformResolutionPointer,
 		Targets: []cliTarget{
 			{
 				Name: statusTargetContainer, Aliases: []string{"cnt"},
@@ -421,14 +420,14 @@ var cliVerbs = []cliVerb{
 		},
 	},
 	{
-		Name: "logs", Args: "[" + followFlagName + "] [" + previousFlagName + "] [" + tailFlagName + " N] [" + sinceFlagName + " d] [" + timestampsFlagName + "] " + platformArgBracket + " [-e env.yaml] [" + podFlagName + " name|index] [" + containerFlagName + " name|index] [" + namespaceFlagName + " ns] [" + commandFlagName + " name] [" + allowCommandFlagName + " name]",
-		Flags:  []string{followFlagName, previousFlagName, tailFlagName, sinceFlagName, timestampsFlagName, platformFlagName, "-e", podFlagName, containerFlagName, namespaceFlagName, commandFlagName, allowCommandFlagName},
+		Name: "logs", Args: "[" + followFlagName + "] [" + previousFlagName + "] [" + tailFlagName + " N] [" + sinceFlagName + " d] [" + timestampsFlagName + "] " + platformArgBracket + " [-e env.yaml] [" + podFlagName + " name|index] [" + containerFlagName + " name|index] [" + namespaceFlagName + " ns]",
+		Flags:  []string{followFlagName, previousFlagName, tailFlagName, sinceFlagName, timestampsFlagName, platformFlagName, "-e", podFlagName, containerFlagName, namespaceFlagName},
 		PosArg: posNone, Aliases: []string{"lg"},
 		Synopsis:   "logs [flags]",
 		Summary:    "Print one instance log, where status says what but not why",
 		Example:    "solmq-conn-util logs " + tailFlagName + " 100 -e env.yaml",
 		TreeSuffix: bt + "[" + followFlagName + "]" + bt + " " + bt + "[" + previousFlagName + "]" + bt + " " + bt + platformArgBracket + bt,
-		Detail: "Prints what one connector instance of the resolved platform has written, read through the same read-only " + bt + "kubectl" + bt + "/" + bt + "docker" + bt + "/" + bt + "podman" + bt + " path " + bt + "status" + bt + " uses -- the same command line from the section's " + clientKeysText + ", the same binary allowlist, " + allowCommandSpan + ", and the same preflight, which on kubernetes asks for no permission up front (the read itself reports a refusal) -- and discovering the same instances from " + bt + "env.yaml" + bt + ", so the two verbs can never disagree about which ones they mean. " +
+		Detail: "Prints what one connector instance of the resolved platform has written, read through the same read-only " + bt + "kubectl" + bt + "/" + bt + "docker" + bt + "/" + bt + "podman" + bt + " path " + bt + "status" + bt + " uses -- the same program from the section's " + clientKeysText + " and the same preflight, which on kubernetes asks for no permission up front (the read itself reports a refusal) -- and discovering the same instances from " + bt + "env.yaml" + bt + ", so the two verbs can never disagree about which ones they mean. " +
 			"It is the answer to the question " + bt + "status" + bt + " leaves open: that view reports a restart count and an exit code, and this one reports the lines that preceded them.\n\n" +
 			"One instance is read per run. When discovery finds several and none was named, nothing is read: the matching instances are listed on stdout as commands that can be pasted back verbatim, carrying the flags already typed, and the run exits 0. " +
 			bt + podFlagName + bt + " and " + bt + containerFlagName + bt + " name the instance, and each may be given once -- a second is refused rather than silently losing the first. " +
@@ -436,18 +435,18 @@ var cliVerbs = []cliVerb{
 			previousSpan + " is the pairing that matters most -- it reads what the previous container printed before it died, which is the only place a crash loop explains itself; kubernetes keeps that log, docker and podman do not, so it is refused there rather than quietly ignored. " +
 			followSpan + " keeps the log open and prints new lines until interrupted (Ctrl-C, which is a clean exit, not a failure). " +
 			tailSpan + " limits how far back the read starts (" + bt + tailFlagName + " all" + bt + " is the default), " + sinceSpan + " limits it by age, and " + timestampsSpan + " prefixes each line with the time the platform recorded.\n\n" +
-			bt + namespaceFlagName + bt + " overrides the kubernetes namespace, " + bt + commandFlagName + bt + " overrides the platform CLI binary, and " + allowCommandSpan + " approves an extra one, the same as status. " +
+			bt + namespaceFlagName + bt + " overrides the kubernetes namespace, the same as status. " +
 			"The log itself goes to stdout and everything else to stderr, so " + bt + "logs > app.log" + bt + " captures the log and nothing but. " + platformResolutionPointer,
 	},
 	{
-		Name: "cli", Args: platformArgBracket + " [-e env.yaml] [" + podFlagName + " name|index] [" + containerFlagName + " name|index] [" + namespaceFlagName + " ns] [" + commandFlagName + " name] [" + allowCommandFlagName + " name] [-- command ...]",
-		Flags:      []string{platformFlagName, "-e", podFlagName, containerFlagName, namespaceFlagName, commandFlagName, allowCommandFlagName},
+		Name: "cli", Args: platformArgBracket + " [-e env.yaml] [" + podFlagName + " name|index] [" + containerFlagName + " name|index] [" + namespaceFlagName + " ns] [-- command ...]",
+		Flags:      []string{platformFlagName, "-e", podFlagName, containerFlagName, namespaceFlagName},
 		PosArg:     posNone,
 		Synopsis:   "cli [flags] [-- command ...]",
 		Summary:    "Open a shell inside one instance, or run one command in it",
 		Example:    "solmq-conn-util cli -e env.yaml",
 		TreeSuffix: bt + "[-- command ...]" + bt + " " + bt + platformArgBracket + bt,
-		Detail: "Opens an interactive shell inside one connector instance of the resolved platform, reached through the same read-only " + bt + "kubectl" + bt + "/" + bt + "docker" + bt + "/" + bt + "podman" + bt + " path " + bt + "status" + bt + " and " + bt + "logs" + bt + " use -- the same command line from the section's " + clientKeysText + ", the same binary allowlist, " + allowCommandSpan + ", the same preflight (on kubernetes it asks for no permission up front: the exec itself reports a refusal), and the same instance discovery from " + bt + "env.yaml" + bt + ", so the three verbs can never disagree about which instance they mean. " +
+		Detail: "Opens an interactive shell inside one connector instance of the resolved platform, reached through the same read-only " + bt + "kubectl" + bt + "/" + bt + "docker" + bt + "/" + bt + "podman" + bt + " path " + bt + "status" + bt + " and " + bt + "logs" + bt + " use -- the same program from the section's " + clientKeysText + ", the same preflight (on kubernetes it asks for no permission up front: the exec itself reports a refusal), and the same instance discovery from " + bt + "env.yaml" + bt + ", so the three verbs can never disagree about which instance they mean. " +
 			"It is where the questions " + bt + "status" + bt + " and " + bt + "logs" + bt + " cannot answer get settled: whether the truststore really mounted, what is actually in " + bt + "/app/external/libs" + bt + ", which " + bt + "application.yml" + bt + " the process is running. " + platformResolutionPointer + "\n\n" +
 			"Everything after " + bt + "--" + bt + " is run in the instance instead of a shell, non-interactively, which is the form for a script -- an interactive run with no terminal on stdin is refused with that as the next step rather than opening a session nobody can type into. " +
 			"The shell is " + bt + "sh" + bt + ": the connector image is Alpine, so its userland is busybox and there is no " + bt + "bash" + bt + " to ask for.\n\n" +
@@ -539,7 +538,7 @@ func verbBlurb(v cliVerb) string {
 }
 
 // flagSpan renders one flag as backtick-quoted markdown code spans: "`-e`,
-// `--env`" for a short+long pair, or just "`--allow-command`" when the flag has
+// `--env`" for a short+long pair, or just "`--platform`" when the flag has
 // no short alias (Short == Long).
 func flagSpan(f cliFlag) string {
 	if f.Short == f.Long {

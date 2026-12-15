@@ -185,3 +185,58 @@ func TestLifecycleRolloutWait(t *testing.T) {
 		t.Errorf("stop must not wait: exit %d, calls %+v", code, q.calls)
 	}
 }
+
+// A client key that names a program other than the standard one is said once before
+// the first command runs (noteClients: "info: <key>: running <cli> in place of
+// <standard>"), and the command then runs that program. A key the module refuses
+// (here a privilege-escalation wrapper) is a usage error, exit 2, before anything runs.
+func TestLifecycleNamesANonStandardCLIAndRefusesAWrapper(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "10.yaml", validWF)
+	envWith := func(cli string) string {
+		write(t, dir, "env.yaml", sharedEnv+strings.Replace(kubeEnv, "cli: kubectl", "cli: "+cli, 1))
+		return filepath.Join(dir, "env.yaml")
+	}
+
+	f := useFakeRunner(t)
+	code, stderr := runKube(t, testApp(f), envWith("/opt/bin/kubectl"), "stop")
+	if code != 0 || !strings.Contains(stderr, "info: kubernetes.cli: running /opt/bin/kubectl in place of kubectl") {
+		t.Errorf("exit=%d, want 0 with the info line:\n%s", code, stderr)
+	}
+	if len(f.calls) != 2 || f.calls[0].argv[0] != "/opt/bin/kubectl" || f.calls[1].argv[0] != "/opt/bin/kubectl" {
+		t.Errorf("every call runs the named program, got %+v", f.calls)
+	}
+
+	f = useFakeRunner(t)
+	if _, stderr := runKube(t, testApp(f), envWith("kubectl"), "stop"); strings.Contains(stderr, "info:") {
+		t.Errorf("the standard program is not announced:\n%s", stderr)
+	}
+
+	f = useFakeRunner(t)
+	code, stderr = runKube(t, testApp(f), envWith("sudo"), "stop")
+	if code != 2 || !strings.Contains(stderr, "privilege-escalation wrapper") || len(f.calls) != 0 {
+		t.Errorf("exit=%d, calls=%+v, want 2 naming the wrapper with nothing run:\n%s", code, f.calls, stderr)
+	}
+}
+
+// --allow-command and --command are gone from every verb: each is an unknown flag, a
+// usage error (exit 2), with nothing run.
+func TestLifecycleVerbsTakeNoCommandFlags(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	write(t, dir, "10.yaml", validWF)
+	for _, flag := range []string{"--allow-command", "--command"} {
+		for _, verb := range []string{"start", "stop", "restart", "deploy", "remove"} {
+			t.Run(verb+" "+flag, func(t *testing.T) {
+				f := useFakeRunner(t)
+				var code int
+				stderr := captureStderr(t, func() {
+					code = dispatch([]string{verb, "--platform", "docker", "-e", filepath.Join(dir, "env.yaml"), flag, "x"}, testApp(f))
+				})
+				if code != 2 || len(f.calls) != 0 || !strings.Contains(stderr, "flag provided but not defined") {
+					t.Errorf("exit=%d, calls=%+v, want 2 and an unknown-flag error:\n%s", code, f.calls, stderr)
+				}
+			})
+		}
+	}
+}

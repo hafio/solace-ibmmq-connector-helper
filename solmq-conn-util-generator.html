@@ -269,7 +269,7 @@ details[open]>summary::before{content:"- "}
   <div class="sec sec-t" id="s-k8s"><h3>Kubernetes</h3>
     <div class="tgl"><input type="checkbox" id="i-k8s-on" onchange="togOpt('i-k8s-on','k8s-fields')"><label for="i-k8s-on">Include the kubernetes section</label></div>
     <div class="opt-fields" id="k8s-fields">
-      <div class="f"><label>CLI</label><input id="i-k8s-cmd" value="kubectl"><div class="h">kubectl or oc.</div></div>
+      <div class="f"><label>CLI</label><input id="i-k8s-cmd" value="kubectl"><div class="h">One program, a bare name or an absolute path: kubectl, oc or another. Empty means kubectl.</div></div>
       <div class="fr">
         <div class="f"><label>Name</label><input id="i-k8s-name" placeholder="solmq-connector"><div class="h">Names the Deployment and every object the tool builds for it.</div></div>
         <div class="f"><label>Namespace</label><input id="i-k8s-ns" placeholder="solace-connectors"></div>
@@ -337,7 +337,7 @@ details[open]>summary::before{content:"- "}
     <div class="tgl"><input type="checkbox" id="i-dk-on" onchange="togOpt('i-dk-on','dk-fields')"><label for="i-dk-on">Include the docker section</label></div>
     <div class="opt-fields" id="dk-fields">
       <div class="fr">
-        <div class="f"><label>CLI</label><input id="i-dk-cmd" value="docker"><div class="h">docker, or empty for docker.</div></div>
+        <div class="f"><label>CLI</label><input id="i-dk-cmd" value="docker"><div class="h">One program, a bare name or an absolute path. Empty means docker.</div></div>
         <div class="f"><label>Container Name</label><input id="i-dk-name" value="connector"></div>
       </div>
       <div class="fr">
@@ -368,6 +368,7 @@ details[open]>summary::before{content:"- "}
     <div class="tgl"><input type="checkbox" id="i-pd-on" onchange="togOpt('i-pd-on','pd-fields')"><label for="i-pd-on">Include the podman section</label></div>
     <div class="opt-fields" id="pd-fields">
       <div class="fr">
+        <div class="f"><label>CLI</label><input id="i-pd-cmd" placeholder="podman"><div class="h">One program, a bare name or an absolute path, for the tool's own calls (secrets, inspect, logs, ps, the version floor). Systemd starts the unit with its own podman whatever this names. Empty means podman.</div></div>
         <div class="f"><label>Container Name</label><input id="i-pd-name" value="connector"></div>
       </div>
       <div class="h">Nothing here names a host directory: deploy loads application.yml, the status script, the logback config and the TLS stores into podman's secret store (by default a file under the deploying user's container storage), and the .container unit goes to the directory systemd loads for whoever runs the tool -- root system-wide, anyone else their own home.</div>
@@ -1354,8 +1355,8 @@ function readCred(p){
 function readCtr(p, section){
   return {
     section: section,
-    // Docker's cli key; podman has none.
-    command: section === 'docker' ? (V('i-dk-cmd') || 'docker') : '',
+    // The cli key: docker's defaults to docker, podman's stays empty (podman).
+    command: V('i-' + p + '-cmd') || (section === 'docker' ? 'docker' : ''),
     name: V('i-' + p + '-name') || 'connector',
     restart: V('i-' + p + '-restart') || 'always',
     ports: Array.from(document.querySelectorAll('#' + p + '-ports .p-val')).map(i => i.value.trim()).filter(Boolean),
@@ -2773,17 +2774,34 @@ function safeToken(s){
   for(let i = 0; i < s.length; i++){ if(SHELL_META.indexOf(s[i]) >= 0) return false; }
   return true;
 }
-// checkCLI mirrors the module's check of the cli keys: kubernetes runs kubectl
-// or oc, docker runs docker, each by its fixed name with no arguments, and an
-// empty key is the default program. Podman has no cli key.
+// ESCALATORS are the privilege-escalation wrappers a cli key never names, as the
+// module's client check keeps them.
+const ESCALATORS = ['sudo', 'sudoedit', 'doas', 'su', 'pkexec', 'run0', 'runuser', 'sg',
+  'systemd-run', 'machinectl', 'setpriv', 'capsh', 'unshare', 'nsenter', 'chroot',
+  'gosu', 'su-exec', 'setuidgid', 's6-setuidgid', 'chpst', 'runas', 'gsudo'];
+// cliProblem mirrors the module's check of a cli key: any single program, a bare
+// name or an absolute path, never a flag, a relative path, a shell character or a
+// privilege-escalation wrapper. It returns the rule, or '' when the key passes.
+function cliProblem(cli){
+  if(!cli) return '';
+  const isAbs = /^[\\/]/.test(cli) || /^[A-Za-z]:[\\/]/.test(cli);
+  let rule = '';
+  if(cli[0] === '-') rule = "starts with '-', which would be read as a flag";
+  else if(isAbs){
+    if(!/^[\x20-\x7e\u00a0-\uffff]*$/.test(cli) || /[\u0080-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad]/.test(cli)) rule = 'holds a control or invisible character';
+    else if(/[\t\n\r\f\v\u00a0\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/.test(cli)) rule = 'holds whitespace other than a space';
+    else if(/["'`$;|&<>*?[\]{}#!]/.test(cli)) rule = 'holds a shell character';
+  }else if(/[\\/]/.test(cli)) rule = 'is a relative path; give a bare program name, or an absolute path';
+  else if(cli.indexOf(':') >= 0) rule = "holds a ':', which makes a bare name a drive-relative path; give a bare program name, or an absolute path";
+  else if(!safeShellChars(cli) || /[;|&<>()*?[\]{}#!]/.test(cli) || cli[0] === '~' || /[\s\u0080-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad]/.test(cli)) rule = 'is not one word: no whitespace, control, invisible or shell character, and no leading ~';
+  if(rule) return rule + ' (the value is not shown)';
+  const name = cli.split(/[\\/]/).pop().replace(/\.exe$/i, '').toLowerCase();
+  if(ESCALATORS.indexOf(name) >= 0) return 'is a privilege-escalation wrapper, which is never run in front of a tool\'s commands; run the tool itself under it instead';
+  return '';
+}
 function checkCLI(add, section, cli){
-  if(!cli) return;
-  if(section === 'kubernetes' && cli !== 'kubectl' && cli !== 'oc'){
-    add(ENV_FILE, 'kubernetes.cli: must be empty, kubectl or oc; no other program is accepted');
-  }
-  if(section === 'docker' && cli !== 'docker'){
-    add(ENV_FILE, 'docker.cli: must be empty or docker; no other engine program is accepted');
-  }
+  const rule = cliProblem(cli);
+  if(rule) add(ENV_FILE, section + '.cli: ' + rule);
 }
 
 // checkSecretName gates a Secret name emitted verbatim into the manifest
@@ -4305,7 +4323,7 @@ function clearForm(){
    'i-img-user-env', 'i-img-pass-env'].forEach(id => setC(id, true));
   ['i-log', 'i-soldef', 'i-mqdef', 'i-le-queue', 'i-le-fo', 'i-le-props', 'i-le-extra', 'i-k8s-name', 'i-k8s-ns',
    'i-k8s-cpu', 'i-k8s-mem', 'i-k8s-nodesel', 'i-k8s-tol', 'i-k8s-aff', 'i-k8s-spread', 'i-k8s-ipull-name', 'i-k8s-runas', 'i-dk-runas', 'i-pd-runas',
-   'i-dk-cpu', 'i-dk-cpuset', 'i-dk-mem', 'i-pd-cpu', 'i-pd-cpuset', 'i-pd-mem', 'i-xh',
+   'i-pd-cmd', 'i-dk-cpu', 'i-dk-cpuset', 'i-dk-mem', 'i-pd-cpu', 'i-pd-cpuset', 'i-pd-mem', 'i-xh',
    'i-img-repo', 'i-img-name', 'i-img-tag', 'i-img-user', 'i-img-pass', 'i-tz', 'i-jto', 'i-jjo',
    'i-le-host', 'i-le-vpn', 'i-le-user', 'i-le-pass', 'i-le-ts', 'i-le-ks', 'i-le-alias'].forEach(id => setV(id, ''));
   setV('i-wf-dir', '.'); setV('i-wf-pat', '*');
