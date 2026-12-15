@@ -400,20 +400,22 @@ func TestCpusetMax(t *testing.T) {
 
 // TestPodmanLiveChecks pins when podman is asked about the host and what each
 // answer means: nothing is run unless env.yaml raises the question, one `info`
-// answers for every resource key, one `version` for every host-gateway entry,
-// and a probe that cannot run is a warning, never an error.
+// answers for every resource key, one `version` for every extraHosts entry,
+// a podman below the module's floor is an error when validating and a warning
+// on deploy, and a probe that cannot run, or a version that cannot be told,
+// is a warning, never an error.
 func TestPodmanLiveChecks(t *testing.T) {
 	infoArgv := []string{"podman", "info", "--format", "{{json .Host}}"}
-	gateway := []spec.ExtraHost{
+	versionArgv := []string{"podman", "version", "--format", "{{.Client.Version}}"}
+	hosts := []spec.ExtraHost{
 		{IP: "10.0.0.5", Hostnames: []string{"mq1"}},
-		{IP: spec.HostGateway, Hostnames: []string{"host.docker.internal"}},
 		{IP: spec.HostGateway, Hostnames: []string{"host.containers.internal"}},
 	}
 	rootless := runner.QuadletScope{UserMode: true}
 
 	t.Run("nothing asked, nothing run", func(t *testing.T) {
 		l := &liveRunner{}
-		errs, warns := podmanLiveChecks(l, &spec.Podman{}, []spec.ExtraHost{{IP: "10.0.0.5", Hostnames: []string{"mq1"}}}, rootless, execguard.Approvals{})
+		errs, warns := podmanLiveChecks(l, &spec.Podman{}, nil, rootless, execguard.Approvals{}, true)
 		if len(errs)+len(warns) != 0 || len(l.calls) != 0 {
 			t.Errorf("errs=%v warns=%v calls=%v", errs, warns, l.calls)
 		}
@@ -421,7 +423,7 @@ func TestPodmanLiveChecks(t *testing.T) {
 	t.Run("resources run one info", func(t *testing.T) {
 		l := &liveRunner{host: hostInfoJSON(4, "cpu", "memory")}
 		p := &spec.Podman{Resources: podmanRes("1", "0", "1g")}
-		errs, warns := podmanLiveChecks(l, p, nil, rootless, execguard.Approvals{})
+		errs, warns := podmanLiveChecks(l, p, nil, rootless, execguard.Approvals{}, false)
 		if len(warns) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "podman.resources.cpuset needs the cpuset cgroup controller") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
@@ -432,38 +434,54 @@ func TestPodmanLiveChecks(t *testing.T) {
 	t.Run("rootful skips the controllers", func(t *testing.T) {
 		l := &liveRunner{host: hostInfoJSON(4)}
 		p := &spec.Podman{Resources: podmanRes("", "", "1g")}
-		if errs, warns := podmanLiveChecks(l, p, nil, runner.QuadletScope{}, execguard.Approvals{}); len(errs)+len(warns) != 0 {
+		if errs, warns := podmanLiveChecks(l, p, nil, runner.QuadletScope{}, execguard.Approvals{}, false); len(errs)+len(warns) != 0 {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
 	})
 	t.Run("an unreadable host is a warning", func(t *testing.T) {
 		l := &liveRunner{hostErr: fmt.Errorf("exit status 125")}
 		p := &spec.Podman{Resources: podmanRes("", "", "1g")}
-		errs, warns := podmanLiveChecks(l, p, nil, rootless, execguard.Approvals{})
+		errs, warns := podmanLiveChecks(l, p, nil, rootless, execguard.Approvals{}, false)
 		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "podman.resources was not checked against this host: podman info: exit status 125") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
 	})
-	t.Run("host-gateway below 4.7 is an error", func(t *testing.T) {
-		l := &liveRunner{version: "4.6.2"}
-		errs, warns := podmanLiveChecks(l, &spec.Podman{}, gateway, rootless, execguard.Approvals{})
-		if len(warns) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), `extraHosts[1].ip "host-gateway" needs podman 4.7 or newer, and this host has 4.6.2`) || !strings.Contains(errs[0].Error(), "Upgrade podman, or give the host's IP address") {
+	t.Run("extraHosts below the floor is an error when validating", func(t *testing.T) {
+		l := &liveRunner{version: "5.2.1"}
+		errs, warns := podmanLiveChecks(l, &spec.Podman{}, hosts, rootless, execguard.Approvals{}, true)
+		if len(warns) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "extraHosts: podman 5.2 is older than 5.3: a unit written for 5.3 may not load on this host; upgrade podman to 5.3 or newer; or remove extraHosts") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
-		if len(l.calls) != 1 || !slices.Equal(l.calls[0], []string{"podman", "version", "--format", "{{.Client.Version}}"}) {
+		if len(l.calls) != 1 || !slices.Equal(l.calls[0], versionArgv) {
 			t.Errorf("one version call answers for every entry, got %v", l.calls)
 		}
 	})
-	t.Run("host-gateway from 4.7 passes", func(t *testing.T) {
-		l := &liveRunner{version: "4.7.0"}
-		if errs, warns := podmanLiveChecks(l, &spec.Podman{}, gateway, rootless, execguard.Approvals{}); len(errs)+len(warns) != 0 {
+	t.Run("extraHosts below the floor is a warning on deploy", func(t *testing.T) {
+		l := &liveRunner{version: "4.9.4-rhel"}
+		errs, warns := podmanLiveChecks(l, &spec.Podman{}, hosts, rootless, execguard.Approvals{}, false)
+		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "extraHosts: podman 4.9 is older than 5.3") || !strings.Contains(warns[0], "The deploy goes on") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
+		}
+	})
+	t.Run("extraHosts from the floor passes", func(t *testing.T) {
+		for _, v := range []string{"5.3.0", "v5.8.2", "6.0.0-rc1"} {
+			l := &liveRunner{version: v}
+			if errs, warns := podmanLiveChecks(l, &spec.Podman{}, hosts, rootless, execguard.Approvals{}, true); len(errs)+len(warns) != 0 {
+				t.Errorf("version %q: errs=%v warns=%v", v, errs, warns)
+			}
 		}
 	})
 	t.Run("an unreadable version is a warning", func(t *testing.T) {
 		l := &liveRunner{versionErr: fmt.Errorf("exit status 1")}
-		errs, warns := podmanLiveChecks(l, &spec.Podman{}, gateway, rootless, execguard.Approvals{})
-		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "host-gateway was not checked against this host's podman: podman version: exit status 1") {
+		errs, warns := podmanLiveChecks(l, &spec.Podman{}, hosts, rootless, execguard.Approvals{}, true)
+		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "extraHosts was not checked against this host's podman (the unit's AddHost= needs podman 5.3): podman version: exit status 1") {
+			t.Errorf("errs=%v warns=%v", errs, warns)
+		}
+	})
+	t.Run("a version that cannot be told is a warning", func(t *testing.T) {
+		l := &liveRunner{version: "unknown"}
+		errs, warns := podmanLiveChecks(l, &spec.Podman{}, hosts, rootless, execguard.Approvals{}, true)
+		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "extraHosts was not checked against this host's podman (the unit's AddHost= needs podman 5.3): podman: the podman version could not be read") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
 	})
@@ -481,9 +499,8 @@ func podmanLiveEnv(t *testing.T, top, podmanKeys string) string {
 
 // TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite pins that
 // deploy asks podman about the host before it creates anything: with the
-// controller missing, or podman too old for host-gateway, the exit is non-zero,
-// the error says why, the only calls are the preflight and the one probe, and
-// no unit is written.
+// controller missing, the exit is non-zero, the error says why, the only calls
+// are the preflight and the one probe, and no unit is written.
 func TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite(t *testing.T) {
 	for _, c := range []struct {
 		name, top, keys string
@@ -494,9 +511,6 @@ func TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite(t *testing.T) 
 		{"memory controller missing", "", "  resources:\n    memory: 1g\n",
 			&liveRunner{host: hostInfoJSON(4, "cpu", "pids")},
 			"podman.resources.memory needs the memory cgroup controller", []string{"podman", "info", "--format", "{{json .Host}}"}},
-		{"host-gateway on an old podman", "extraHosts:\n  - ip: host-gateway\n    hostnames:\n      - host.docker.internal\n", "",
-			&liveRunner{version: "4.6.2"},
-			"extraHosts[0].ip \"host-gateway\" needs podman 4.7 or newer", []string{"podman", "version", "--format", "{{.Client.Version}}"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			a := testApp(nil)
@@ -521,8 +535,32 @@ func TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite(t *testing.T) 
 	}
 }
 
+// TestDeployPodmanBelowTheExtraHostsFloorWarnsAndGoesOn pins that a deploy
+// with extraHosts on a podman below the module's floor warns and goes on past
+// the check: the host's podman may take AddHost= all the same, and only a
+// start tells.
+func TestDeployPodmanBelowTheExtraHostsFloorWarnsAndGoesOn(t *testing.T) {
+	a := testApp(nil)
+	podmanQuadletHome(t, &a)
+	envPath := podmanLiveEnv(t, "extraHosts:\n  - ip: 10.0.0.5\n    hostnames:\n      - mq1\n", "")
+	l := &liveRunner{version: "4.6.2"}
+	stderr := captureStderr(t, func() {
+		dispatch([]string{"deploy", "--platform", "podman", "-e", envPath}, a.withRunner(l))
+	})
+	if !strings.Contains(stderr, "warning: extraHosts: podman 4.6 is older than 5.3") || !strings.Contains(stderr, "The deploy goes on") {
+		t.Errorf("a podman below the floor must be a warning on deploy:\n%s", stderr)
+	}
+	if strings.Contains(stderr, "error: extraHosts") {
+		t.Errorf("a podman below the floor must not stop a deploy:\n%s", stderr)
+	}
+	if len(l.calls) <= 2 {
+		t.Errorf("the deploy must go on past the version probe, got only %v", l.calls)
+	}
+}
+
 // TestValidateReportsPodmanHostProblems pins that validate reports the same
-// errors deploy refuses on, in one run, and that a clean host passes.
+// errors deploy refuses on, and a podman below the extraHosts floor, in one
+// run, and that a clean host passes.
 func TestValidateReportsPodmanHostProblems(t *testing.T) {
 	a := testApp(nil)
 	podmanQuadletHome(t, &a)
@@ -538,7 +576,7 @@ func TestValidateReportsPodmanHostProblems(t *testing.T) {
 		"podman.resources.memory needs the memory cgroup controller",
 		"podman.resources.cpuset needs the cpuset cgroup controller",
 		`podman.resources.cpuset "0-9" names CPU 9, but this host has CPUs 0-3`,
-		`extraHosts[0].ip "host-gateway" needs podman 4.7 or newer, and this host has 4.6.2`,
+		"extraHosts: podman 4.6 is older than 5.3: a unit written for 5.3 may not load on this host; upgrade podman to 5.3 or newer; or remove extraHosts",
 	} {
 		if !strings.Contains(stderr, "error: env.yaml: "+want) {
 			t.Errorf("validate does not report %q:\n%s", want, stderr)

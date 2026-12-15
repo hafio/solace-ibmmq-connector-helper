@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/hafio/go-deploy-utility/execguard"
+	"github.com/hafio/go-deploy-utility/podman"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
@@ -166,17 +167,22 @@ func podmanHostChecks(plan gen.PodmanPlan, sc runner.QuadletScope) []string {
 
 // podmanLiveChecks is what a podman deploy asks of podman itself before it
 // writes anything, and validate asks too: whether this host can honour
-// podman.resources, and whether the podman release takes a host-gateway
-// extraHosts address. Each question is put only when env.yaml raises it, so
-// an unremarkable spec makes no extra call.
+// podman.resources, and whether the podman release is at the module's floor
+// for extraHosts (podman.Floor, 5.3), the first release whose quadlet takes
+// AddHost=. Each question is put only when env.yaml raises it, so an
+// unremarkable spec makes no extra call.
 //
-// A probe that cannot run is a warning, not an error: validate may be run on a
-// machine that is not the deploy host, and deploy has already confirmed podman
-// answers (preflight), so a failure here means the answer could not be read,
-// not that the spec is wrong. docker has no counterpart: docker.context may
-// name a remote engine, so the host this tool can
-// probe need not be the host the container lands on.
-func podmanLiveChecks(r gdurunner.Runner, p *spec.Podman, hosts []spec.ExtraHost, sc runner.QuadletScope, approvals execguard.Approvals) (errs []error, warns []string) {
+// A podman below the floor is an error when validating, and a warning on
+// deploy, which goes on: the unit is written for the floor and may not load on
+// an older podman, but the host's own podman may have the key back-ported, and
+// only a start tells. A probe that cannot run, or a version that cannot be
+// read, is a warning, not an error: validate may be run on a machine that is
+// not the deploy host, and deploy has already confirmed podman answers
+// (preflight), so a failure here means the answer could not be read, not that
+// the spec is wrong. docker has no counterpart: docker.context may name a
+// remote engine, so the host this tool can probe need not be the host the
+// container lands on.
+func podmanLiveChecks(r gdurunner.Runner, p *spec.Podman, hosts []spec.ExtraHost, sc runner.QuadletScope, approvals execguard.Approvals, validating bool) (errs []error, warns []string) {
 	if res := p.Resources; res.Memory != "" || res.CPU != "" || res.CPUSet != "" {
 		info, err := runner.PodmanHost(bg(), r, p.CommandLine(), approvals)
 		if err != nil {
@@ -185,17 +191,33 @@ func podmanLiveChecks(r gdurunner.Runner, p *spec.Podman, hosts []spec.ExtraHost
 			errs = append(errs, podmanResourceProblems(res, info, sc.UserMode)...)
 		}
 	}
-	// One probe answers for every entry, so only the first host-gateway is named.
-	if i := slices.IndexFunc(hosts, func(h spec.ExtraHost) bool { return h.IP == spec.HostGateway }); i >= 0 {
-		version, err := runner.PodmanVersion(bg(), r, p.CommandLine(), approvals)
-		switch {
-		case err != nil:
-			warns = append(warns, fmt.Sprintf("extraHosts host-gateway was not checked against this host's podman: %v", err))
-		case !runner.PodmanSupportsHostGateway(version):
-			errs = append(errs, fmt.Errorf("extraHosts[%d].ip %q needs podman 4.7 or newer, and this host has %s: --add-host does not accept it before 4.7. Upgrade podman, or give the host's IP address", i, spec.HostGateway, version))
-		}
+	if len(hosts) > 0 {
+		e, w := podmanFloorCheck(r, p, approvals, validating)
+		errs, warns = append(errs, e...), append(warns, w...)
 	}
 	return errs, warns
+}
+
+// podmanFloorCheck holds this host's podman to the module's floor for
+// extraHosts (podman.Floor), as podmanLiveChecks describes: below it an error
+// when validating and a warning otherwise, a version that cannot be read or
+// told a warning either way.
+func podmanFloorCheck(r gdurunner.Runner, p *spec.Podman, approvals execguard.Approvals, validating bool) (errs []error, warns []string) {
+	version, err := runner.PodmanVersion(bg(), r, p.CommandLine(), approvals)
+	if err != nil {
+		return nil, []string{fmt.Sprintf("extraHosts was not checked against this host's podman (the unit's AddHost= needs podman %s): %v", podman.Floor, err)}
+	}
+	err = podman.CheckFloor(version, podman.Floor)
+	var below *podman.FloorError
+	switch {
+	case err == nil:
+		return nil, nil
+	case !errors.As(err, &below):
+		return nil, []string{fmt.Sprintf("extraHosts was not checked against this host's podman (the unit's AddHost= needs podman %s): %v", podman.Floor, err)}
+	case validating:
+		return []error{fmt.Errorf("extraHosts: %w; or remove extraHosts", err)}, nil
+	}
+	return nil, []string{fmt.Sprintf("extraHosts: %v; or remove extraHosts. The deploy goes on", err)}
 }
 
 // rootlessController is the cgroup v2 controller each podman.resources key

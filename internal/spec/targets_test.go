@@ -56,8 +56,8 @@ func TestPortText(t *testing.T) {
 }
 
 // TestApplyDockerDefaultsFillsMissing pins every docker default ParseEnv fills
-// before the module's check: cli, name, projectName, restart, runAs,
-// imagePullPolicy and readOnlyRoot. compose and context are left unset, and an
+// before the module's check: cli, name, projectName, runAs, imagePullPolicy
+// and readOnlyRoot. restart, compose and context are left unset, and an
 // omitted network.ports publishes nothing.
 func TestApplyDockerDefaultsFillsMissing(t *testing.T) {
 	e, err := ParseEnv([]byte("docker:\n  libs:\n    dir: /host/libs\n"))
@@ -75,7 +75,9 @@ func TestApplyDockerDefaultsFillsMissing(t *testing.T) {
 		// exposure decision, and leaving it empty would hand the grouping back to
 		// compose's basename-of-the-directory guess.
 		{"projectName", d.ProjectName, DefaultComposeProject},
-		{"restart", d.Restart, DefaultRestart},
+		// The module's compose renderer writes always for an unset restart, so
+		// the tool fills none (TestRenderFull_Minimal pins the line).
+		{"restart", d.Restart, ""},
 		// The image declares no USER, so an unset runAs must not mean root.
 		{"runAs", d.RunAs, DefaultRunAs},
 		{"imagePullPolicy", d.ImagePullPolicy, DefaultPullPolicy},

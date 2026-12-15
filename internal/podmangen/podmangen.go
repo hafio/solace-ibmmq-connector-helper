@@ -1,40 +1,31 @@
-// Package podmangen renders the podman deployment artifact for the Solace PubSub+
-// Connector for IBM MQ: a systemd .container quadlet unit. It is pure: no os/exec,
-// no filesystem, no globals, no network -- it only builds strings. The caller
+// Package podmangen builds the podman deployment artifact for the Solace PubSub+
+// Connector for IBM MQ, a systemd .container quadlet unit, through the shared
+// module's quadlet renderer: one workload.Spec from the module's podman keys
+// (spec.PodmanSet), then the tool's own parts, written by quadlet.Unit.Render.
+// It is pure: no os/exec, no filesystem, no globals, no network. The caller
 // resolves credentials, the rendered documents and the TLS stores to
-// secret-store references and libs to a host bind mount before calling; exec
-// safety is the runner's job, so this package emits the values it is given
-// verbatim.
+// secret-store references and libs to a host bind mount before calling; the
+// module holds every value to the unit's grammar before it writes a line.
 package podmangen
 
 import (
-	"strconv"
+	"time"
 
 	"github.com/hafio/go-deploy-utility/containerart/quadlet"
+	"github.com/hafio/go-deploy-utility/containerart/workload"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/logback"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/statusscript"
-	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/yamlwriter"
 )
 
-// appYAMLTarget is the in-container path the application.yml secret is mounted
-// at. A quadlet unit cannot inline file content, so the document reaches the
-// container from podman's secret store, like the credentials.
-const appYAMLTarget = "/app/external/spring/config/application.yml"
-
-// statusTarget is the in-container path the rendered status script's secret is
-// mounted at. It comes from statusscript rather than being repeated here, so
-// moving the path is one edit instead of four.
-const statusTarget = statusscript.ContainerPath
-
-// Instance is the connector: its container name and the secret-store names of
-// the documents rendered for it.
+// Instance is the connector: the secret-store names of the documents rendered
+// for it, and what decides its labels and environment. A quadlet unit cannot
+// inline file content, so each document reaches the container from podman's
+// secret store, like the credentials.
 type Instance struct {
-	Name     string // container name
-	Image    string // the reference to pull, from the top-level image: block
-	Timezone string // container TZ, from the top-level timezone: key
 	// AppYAMLSecret is the secret-store name holding the rendered
-	// application.yml, mounted at appYAMLTarget; empty omits the mount.
+	// application.yml, mounted at statusscript.ConfigPath; empty omits the
+	// mount.
 	AppYAMLSecret string
 	MQTLS         bool // when true, add JAVA_TOOL_OPTIONS env for IBM cipher mappings
 	// StatusScriptSecret is the secret-store name holding the rendered status
@@ -43,15 +34,10 @@ type Instance struct {
 	// LogbackSecret is the secret-store name holding the rendered
 	// logback-spring.xml; empty (no syslog) omits the mount.
 	LogbackSecret string
-	LeaderMode    string // leader-election mode; empty means standalone (see leaderLabels)
+	LeaderMode    string // leader-election mode; empty means standalone (spec.LeaderLabels)
 	// JavaOptions is the top-level javaOptions: block, nil when absent. It is
 	// merged with the MQTLS flag by spec.JavaEnv, as on every platform.
 	JavaOptions *spec.JavaOptions
-	// ExtraHosts is the top-level extraHosts: list, nil when absent.
-	ExtraHosts []spec.ExtraHost
-	// RunAs is the identity the container runs as, from podman.runAs. Its
-	// zero value is root, so the caller always sets it.
-	RunAs spec.RunAsID
 }
 
 // Mount is one read-only bind mount (host path -> container path). Only the
@@ -78,12 +64,19 @@ type SecretRef struct {
 	Target    string
 }
 
-// Input is everything the podman renderers need. The caller resolves
+// Input is everything the podman renderer needs. The caller resolves
 // credentials and stores to secret-store references and libs to a host bind
 // mount before calling.
 type Input struct {
-	Podman   *spec.Podman
-	Instance Instance
+	// Image, Timezone and ExtraHosts are the top-level image, timezone and
+	// extraHosts keys, which every platform shares; Podman is the podman
+	// section. Together they are the module's podman set (spec.PodmanSet), with
+	// the tool's defaults filled.
+	Image      *spec.Image
+	Timezone   string
+	ExtraHosts []spec.ExtraHost
+	Podman     *spec.Podman
+	Instance   Instance
 	// Syslog is the top-level logging.syslog block, nil when absent. It supplies
 	// the three env vars the mounted logback config reads at runtime.
 	Syslog  *spec.Syslog
@@ -98,162 +91,82 @@ type Unit struct {
 	Content  string
 }
 
-// sw is the shared line writer; podman's lines are never nested, so every
-// call below passes indent 0 to Line.
-type sw = yamlwriter.Writer
-
-// secretMount writes one Secret= line mounting the named secret as a file at
-// the absolute target, through quadlet.Secret. An empty name writes nothing.
-func secretMount(w *sw, name, target string) {
-	if name == "" {
-		return
+// RenderQuadlet returns the .container quadlet unit, written by the module
+// (quadlet.Unit.Render) from the podman set's workload.Spec and the tool's own
+// parts: the identity, the le-mode and role labels, the deploy digest label
+// (the sha256 of the unit text without that line), the Java and syslog
+// environment, the secrets, the libs bind mount, the healthcheck when the
+// status script is mounted, the description and Rootful. The filename is
+// "<Name>.container". The error is the first problem of the podman set, or
+// every problem the renderer found, joined; nothing partial is returned.
+func RenderQuadlet(in Input) (Unit, error) {
+	set := spec.PodmanSet(in.Image, in.Timezone, in.ExtraHosts, in.Podman)
+	s, err := set.Spec()
+	if err != nil {
+		return Unit{}, err
 	}
-	w.Line(0, quadlet.Secret(name, target))
-}
-
-// seconds spells a duration the way the quadlet Health* keys want it.
-func seconds(n int) string { return strconv.Itoa(n) + "s" }
-
-// leaderLabels returns the ordered (key, value) label pairs the unit carries.
-// The mode label is always present. The role label marks this
-// instance active only when that is knowable at render time: standalone
-// always is, and every active_active member is; active_standby's active side
-// flips at runtime, so it never gets a static role label.
-func leaderLabels(mode string) [][2]string {
-	if mode == "" {
-		mode = spec.LeaderStandalone
-	}
-	labels := [][2]string{{spec.LabelModeKey, mode}}
-	if mode == spec.LeaderStandalone || mode == spec.LeaderActiveActive {
-		labels = append(labels, [2]string{spec.LabelRoleKey, spec.LabelRoleActive})
-	}
-	return labels
-}
-
-// RenderQuadlet returns the .container quadlet unit; the filename is
-// "<Name>.container". Sections are emitted in order [Unit], [Container],
-// [Service], [Install], separated by blank lines. The [Service] section is
-// omitted entirely when Restart is empty.
-func RenderQuadlet(in Input) Unit {
-	p := in.Podman
 	inst := in.Instance
-	w := &sw{}
-	w.Line(0, "# Generated by solmq-conn-util -- podman quadlet unit for the Solace PubSub+ Connector for IBM MQ.")
-
-	w.Line(0, "[Unit]")
-	w.Line(0, "Description=Solace PubSub+ Connector for IBM MQ ("+inst.Name+")")
-	w.Line(0, "After=network-online.target")
-	w.Line(0, "Wants=network-online.target")
-	w.Line(0, "")
-
-	w.Line(0, "[Container]")
-	w.Line(0, "Image="+inst.Image)
-	w.Line(0, "ContainerName="+inst.Name)
-	for _, l := range leaderLabels(inst.LeaderMode) {
-		w.Line(0, "Label="+l[0]+"="+l[1])
-	}
-	// Identity and privileges are stated, never inherited. The image declares
-	// no USER, so without User= the connector would run as root -- host root on
-	// a rootful deploy. Deployed rootless, the ids map into the invoking user's
-	// subuid and subgid ranges, and Group=0 is the invoker's own group. runAs:
-	// default leaves out User=/Group= alone. Quadlet has no privileged key: a
-	// container is unprivileged unless asked, and nothing here asks. All four
-	// keys need podman 4.4, inside the tool's 4.5 floor.
-	if !inst.RunAs.Image {
-		w.Line(0, "User="+strconv.Itoa(inst.RunAs.UID))
-		w.Line(0, "Group="+strconv.Itoa(inst.RunAs.GID))
-	}
-	w.Raw(quadlet.Posture)
-	for _, port := range p.Network.Ports {
-		w.Line(0, "PublishPort="+spec.PortText(port))
-	}
-	// Resource limits and extra hosts go through PodmanArgs=, not the native
-	// Memory= and AddHost= keys: Memory= needs podman 5.5 and the tool's floor
-	// is 4.5, while PodmanArgs= dates from 4.4. Each value is validated before
-	// it gets here. --add-host splits host:ip at the first colon, so a bare IPv6
-	// address survives.
-	res := p.Resources
-	if res.Memory != "" {
-		w.Line(0, "PodmanArgs=--memory="+res.Memory)
-	}
-	if res.CPU != "" {
-		w.Line(0, "PodmanArgs=--cpus="+res.CPU)
-	}
-	if res.CPUSet != "" {
-		w.Line(0, "PodmanArgs=--cpuset-cpus="+res.CPUSet)
-	}
-	for _, h := range inst.ExtraHosts {
-		for _, name := range h.Hostnames {
-			w.Line(0, "PodmanArgs=--add-host="+name+":"+h.IP)
-		}
-	}
-	if inst.Timezone != "" {
-		w.Line(0, quadlet.Environment("TZ", inst.Timezone))
-	}
-	tool, jdk := spec.JavaEnv(inst.MQTLS, inst.JavaOptions)
-	if tool != "" {
-		w.Line(0, quadlet.Environment("JAVA_TOOL_OPTIONS", tool))
-	}
-	if jdk != "" {
-		w.Line(0, quadlet.Environment("JDK_JAVA_OPTIONS", jdk))
-	}
-	if sl := in.Syslog; sl != nil {
-		w.Line(0, quadlet.Environment("LOGGING_SYSLOG_APPNAME", inst.Name))
-		w.Line(0, quadlet.Environment("LOGGING_SYSLOG_HOST", sl.Host))
-		w.Line(0, quadlet.Environment("LOGGING_SYSLOG_PORT", strconv.Itoa(sl.Port)))
-	}
-	for _, s := range in.Secrets {
-		// An absolute target rather than a bare file name: bare would leave the
-		// secret in podman's default /run/secrets, the directory
-		// spec.SecretsMountPath exists to avoid. Needs podman 4.x or newer, where
-		// target= accepts a path.
-		secretMount(w, s.StoreName, spec.SecretsMountPath+"/"+s.Target)
-	}
-	// The rendered documents and the TLS stores come from the secret store too,
-	// each at the fixed path the image or application.yml reads it from, so the
-	// unit names no host file: the libs directory below is the one bind mount.
-	secretMount(w, inst.AppYAMLSecret, appYAMLTarget)
-	for _, st := range in.Stores {
-		secretMount(w, st.StoreName, st.Target)
-	}
-	secretMount(w, inst.StatusScriptSecret, statusTarget)
-	secretMount(w, inst.LogbackSecret, logback.ContainerPath)
+	s.Identity = spec.Owner(s.Name, "")
+	s.Labels = spec.LeaderLabels(inst.LeaderMode)
+	s.Digest = workload.DigestLabel{Key: spec.LabelDeployDigestKey}
+	s.Env = spec.ContainerEnv(s.Name, inst.MQTLS, inst.JavaOptions, in.Syslog)
+	s.Secrets = secretList(in)
 	if in.Libs != nil {
-		w.Line(0, "Volume="+in.Libs.Source+":"+in.Libs.Target+":ro")
+		s.Mounts = []workload.Mount{{Source: in.Libs.Source, Target: in.Libs.Target}}
 	}
 	// The healthcheck runs the status script in its --health mode, so it is
-	// emitted only when that script is actually mounted -- unlike compose,
-	// where the mount is unconditional. Without these keys podman populates no
+	// written only when that script is mounted. Without it podman populates no
 	// .State.Health and `status container` reports n/a in the HEALTH column.
-	//
 	// HealthOnFailure is deliberately left unset (podman defaults it to none):
-	// the check reports a verdict and never acts on it, matching the compose
-	// side and leaving what to do about an unhealthy instance to the operator.
-	// Podman drives the check from a transient systemd timer in whichever
-	// scope the unit lives in, so this works the same rootful and rootless.
-	//
-	// These keys need podman 4.5+, which is already this tool's floor.
+	// the check reports a verdict and never acts on it.
 	if inst.StatusScriptSecret != "" {
-		w.Line(0, "HealthCmd="+statusscript.HealthShell+" "+statusTarget+" "+statusscript.HealthArg)
-		w.Line(0, "HealthInterval="+seconds(statusscript.HealthIntervalSeconds))
-		w.Line(0, "HealthTimeout="+seconds(statusscript.HealthTimeoutSeconds))
-		w.Line(0, "HealthRetries="+strconv.Itoa(statusscript.HealthRetries))
-		w.Line(0, "HealthStartPeriod="+seconds(statusscript.HealthStartPeriodSeconds))
+		s.Health = &workload.Health{
+			Test:        []string{statusscript.HealthShell, statusscript.ContainerPath, statusscript.HealthArg},
+			Interval:    statusscript.HealthIntervalSeconds * time.Second,
+			Timeout:     statusscript.HealthTimeoutSeconds * time.Second,
+			Retries:     statusscript.HealthRetries,
+			StartPeriod: statusscript.HealthStartPeriodSeconds * time.Second,
+		}
 	}
-	w.Line(0, "")
-
-	if p.Restart != "" {
-		w.Line(0, "[Service]")
-		w.Line(0, "Restart="+p.Restart)
-		w.Line(0, "")
+	f, err := quadlet.Unit{
+		Spec:        s,
+		Description: "Solace PubSub+ Connector for IBM MQ (" + s.Name + ")",
+		Rootful:     set.Podman.Rootful,
+	}.Render()
+	if err != nil {
+		return Unit{}, err
 	}
+	return Unit{Filename: f.Name, Content: string(f.Content)}, nil
+}
 
-	w.Line(0, "[Install]")
-	w.Line(0, "WantedBy=default.target")
-
-	return Unit{Filename: UnitFilename(inst.Name), Content: w.String()}
+// secretList is every file the unit mounts from podman's secret store, in unit
+// order: the credentials, each at spec.SecretsMountPath/<stable name> (an
+// absolute target, since a bare one would leave the secret in podman's
+// default /run/secrets, the directory spec.SecretsMountPath exists to avoid),
+// then the application.yml, the TLS stores, the status script and the logback
+// config, each at the fixed path the image or application.yml reads it from.
+// So the unit names no host file but the libs directory. An empty document
+// name is left out.
+func secretList(in Input) []workload.Secret {
+	var out []workload.Secret
+	add := func(name, target string) {
+		if name != "" {
+			out = append(out, workload.Secret{Name: name, Target: target})
+		}
+	}
+	for _, s := range in.Secrets {
+		add(s.StoreName, spec.SecretsMountPath+"/"+s.Target)
+	}
+	add(in.Instance.AppYAMLSecret, statusscript.ConfigPath)
+	for _, st := range in.Stores {
+		add(st.StoreName, st.Target)
+	}
+	add(in.Instance.StatusScriptSecret, statusscript.ContainerPath)
+	add(in.Instance.LogbackSecret, logback.ContainerPath)
+	return out
 }
 
 // UnitFilename is the quadlet file of the container name: <name>.container,
-// which remove deletes by that name alone.
+// which remove deletes by that name alone. It is the name the module gives the
+// file it renders.
 func UnitFilename(name string) string { return name + ".container" }

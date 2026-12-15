@@ -512,6 +512,28 @@ func TestFailFastPrintsEverySharedProblemOrTheFirst(t *testing.T) {
 	}
 }
 
+// TestUsageExitEachPrintsEveryJoinedProblem pins how a refusal of the module
+// that joins every problem it found (errors.Join) is printed: one "error:" line
+// per problem, exit 2, and a plain error as one line.
+func TestUsageExitEachPrintsEveryJoinedProblem(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"joined", errors.Join(errors.New("first problem"), errors.New("second problem")), "error: first problem\nerror: second problem\n"},
+		{"plain", errors.New("one problem"), "error: one problem\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			code := -1
+			stderr := captureStderr(t, func() { code = usageExitEach(c.err) })
+			if code != 2 || stderr != c.want {
+				t.Errorf("exit = %d with stderr %q, want 2 with %q", code, stderr, c.want)
+			}
+		})
+	}
+}
+
 // TestAutoCompleteDispatchPrintsScript covers the success path the exit-code
 // table cannot: every modeled shell exits 0, writes its script to stdout
 // (never a file), and never reaches the runner -- rendering is compiled-in, so
@@ -1260,7 +1282,9 @@ func TestRemoveTeardownManifestOmitsTheNamespace(t *testing.T) {
 // TestDeployManifestOmitsTheNamespace: a deploy creates the namespace on its own,
 // only when it is absent, so the manifest it applies carries no Namespace document
 // whether or not the namespace exists -- and `generate kubernetes`, which is applied
-// by hand, still does.
+// by hand, still does: the module's Namespace, first, owned like every other
+// document and carrying the tool's version (main's version) as an annotation.
+// The Namespace deploy creates stays kube.NamespaceManifest (TestDeployNamespaceFlow).
 func TestDeployManifestOmitsTheNamespace(t *testing.T) {
 	env := kubeFixture(t, kubeEnv)
 	f := useFakeRunner(t)
@@ -1272,8 +1296,17 @@ func TestDeployManifestOmitsTheNamespace(t *testing.T) {
 	}
 	var code int
 	out := captureStdout(t, func() { code = run([]string{"generate", "--platform", "kubernetes", "-e", env}) })
-	if code != 0 || !strings.HasPrefix(out, "apiVersion: v1\nkind: Namespace\n") {
-		t.Errorf("generate kubernetes keeps the Namespace first, exit %d:\n%s", code, out)
+	nsDoc := "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: \"solace-connectors\"\n  labels:\n" +
+		"    \"app.kubernetes.io/managed-by\": \"solmq-conn-util\"\n" +
+		"    \"services.solace.com/product\": \"solmq-conn-util\"\n" +
+		"    \"services.solace.com/solution\": \"accelerator\"\n" +
+		"    \"services.solace.com/developed-by\": \"apac-psg\"\n" +
+		"    \"deploy.solace.com/instance\": \"solmq-connector\"\n" +
+		"  annotations:\n" +
+		"    \"deploy.solace.com/lib\": \"go-deploy-devel\"\n" +
+		"    \"deploy.solace.com/version\": \"" + version + "\"\n---\n"
+	if code != 0 || !strings.HasPrefix(out, nsDoc) {
+		t.Errorf("generate kubernetes keeps the module's Namespace first, exit %d; want it to open with\n%s\ngot:\n%s", code, nsDoc, out)
 	}
 }
 
@@ -2925,7 +2958,7 @@ func TestGenerateDockerToFile(t *testing.T) {
 	if want := "name: \"" + spec.DefaultComposeProject + "\"\n"; !strings.HasPrefix(string(b), want) {
 		t.Errorf("compose must open with %q:\n%s", want, b)
 	}
-	for _, w := range []string{"services:", "image: img:1"} {
+	for _, w := range []string{"services:", `image: "img:1"`} {
 		if !strings.Contains(string(b), w) {
 			t.Errorf("compose missing %q:\n%s", w, b)
 		}
@@ -3219,7 +3252,7 @@ func TestDeployDockerSeamPipesComposeAndRuns(t *testing.T) {
 	}
 	// The file carries the deploy-digest label, and its value is the digest of the
 	// file and of the child's environment taken before the variable was added.
-	if !strings.Contains(in, "      "+spec.LabelDeployDigestKey+": ${"+dockergen.DeployDigestVar+":-}\n") {
+	if !strings.Contains(in, "      \""+spec.LabelDeployDigestKey+"\": \"${"+dockergen.DeployDigestVar+":-}\"\n") {
 		t.Errorf("the compose file lacks the deploy digest label:\n%s", in)
 	}
 	env := f.calls[2].env

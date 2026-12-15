@@ -15,8 +15,8 @@ const (
 )
 
 // DefaultPullPolicy is docker.imagePullPolicy and podman.imagePullPolicy when
-// unset: pull the image only when the host does not hold it. It is read by the
-// module's renderers (step 2 of the adoption round); today it is checked only.
+// unset: pull the image only when the host does not hold it. The module's
+// renderers write it as compose's pull_policy and the unit's Pull=.
 const DefaultPullPolicy = "missing"
 
 // Shared docker/podman container defaults.
@@ -31,12 +31,11 @@ const (
 	DefaultConnectorName = ConnectorContainerName
 	DefaultMgmtPort      = 8090
 
-	// DefaultRestart is docker's, in compose's words. DefaultPodmanRestart is
-	// systemd's: podman's restart lands in the quadlet as Restart=, where the
-	// compose word unless-stopped is unknown -- systemd ignores the line and
-	// never restarts the connector -- and always already means "unless you
-	// stopped it", since systemd never restarts a unit that was stopped.
-	DefaultRestart       = "unless-stopped"
+	// DefaultPodmanRestart is systemd's: podman's restart lands in the quadlet
+	// as Restart=, where always already means "unless you stopped it", since
+	// systemd never restarts a unit that was stopped. docker's restart has no
+	// default of the tool's: the module's compose renderer writes always for
+	// an unset one.
 	DefaultPodmanRestart = "always"
 )
 
@@ -267,8 +266,8 @@ func PortText(s string) string {
 
 // applyDockerDefaults fills the keys the module's check expects stated:
 // cli, name, projectName, runAs (a bare uid is turned into uid:0 first),
-// imagePullPolicy and readOnlyRoot. restart keeps the tool's own default
-// until the module's renderer writes the file (step 2 of the adoption round).
+// imagePullPolicy and readOnlyRoot. restart is left as written: the module's
+// compose renderer writes always for an unset one.
 //
 // ports is deliberately not defaulted: publishing a container port to the host
 // is an exposure decision, and nothing the tool does needs one -- status execs
@@ -284,9 +283,6 @@ func applyDockerDefaults(d *Docker) {
 	}
 	if d.ProjectName == "" {
 		d.ProjectName = DefaultComposeProject
-	}
-	if d.Restart == "" {
-		d.Restart = DefaultRestart
 	}
 	d.RunAs = NormalizeRunAs(d.RunAs)
 	if d.ImagePullPolicy == "" {

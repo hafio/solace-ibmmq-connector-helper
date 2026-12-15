@@ -476,7 +476,7 @@ func genKubernetes(envPath, out string) int {
 	if err != nil {
 		return usageExit(err)
 	}
-	manifest, errs, warns := gen.GenerateKubernetes(req, resolver(envDir), gen.KubeOpts{})
+	manifest, errs, warns := gen.GenerateKubernetes(req, resolver(envDir), gen.KubeOpts{Version: version})
 	printWarnings(warns)
 	if len(errs) > 0 {
 		return failFast(errs)
@@ -605,7 +605,7 @@ func runAction(action string, args []string, a app) int {
 	// it would refuse is refused without asking (checkRemoveNames).
 	if action == runner.ActionRemove {
 		if err := checkRemoveNames(platformName, e); err != nil {
-			return usageExit(err)
+			return usageExitEach(err)
 		}
 	}
 	// The one destructive verb asks before it acts, and asks here -- ahead of
@@ -680,7 +680,7 @@ func actKubernetes(o actionOpts, r gdurunner.Runner) int {
 	var written []nsgate.Object
 	res := resolver(envDir)
 	res.Approvals = approvals
-	manifest, errs, warns := gen.GenerateKubernetes(req, res, gen.KubeOpts{OmitNamespace: true, Written: &written, Probes: &probes})
+	manifest, errs, warns := gen.GenerateKubernetes(req, res, gen.KubeOpts{OmitNamespace: true, Written: &written, Probes: &probes, Version: version})
 	printWarnings(warns)
 	if len(errs) > 0 {
 		return failFast(errs)
@@ -902,10 +902,11 @@ func actPodman(o actionOpts, r gdurunner.Runner) int {
 	for _, w := range podmanHostChecks(plan, sc) {
 		fmt.Fprintln(os.Stderr, "warning:", w)
 	}
-	// Before anything is created: a limit this host cannot honour, or an
-	// extraHosts address this podman rejects, would otherwise fail only when
-	// the unit starts, after its secrets are already in podman's store.
-	lerrs, lwarns := podmanLiveChecks(r, e.Podman, e.ExtraHosts, sc, approvals)
+	// Before anything is created: a limit this host cannot honour would
+	// otherwise fail only when the unit starts, after its secrets are already
+	// in podman's store. A podman below the extraHosts floor is a warning here,
+	// and the deploy goes on.
+	lerrs, lwarns := podmanLiveChecks(r, e.Podman, e.ExtraHosts, sc, approvals, false)
 	for _, w := range lwarns {
 		fmt.Fprintln(os.Stderr, "warning:", w)
 	}
@@ -1252,7 +1253,7 @@ func hostChecks(req gen.Request, e *spec.Env, res gen.Resolver, r gdurunner.Runn
 			// approval is not probed here; podmanLiveChecks warns that it could not
 			// check, as it does for any probe that cannot run.
 			var noApprovals execguard.Approvals
-			lerrs, lwarns := podmanLiveChecks(r, e.Podman, e.ExtraHosts, sc, noApprovals)
+			lerrs, lwarns := podmanLiveChecks(r, e.Podman, e.ExtraHosts, sc, noApprovals, true)
 			for _, err := range lerrs {
 				errs = append(errs, issue(err.Error()))
 			}
@@ -1819,6 +1820,20 @@ func errExit(err error) int {
 // before acting because of what it was given.
 func usageExit(err error) int {
 	fmt.Fprintln(os.Stderr, "error:", err)
+	return exitcode.Usage
+}
+
+// usageExitEach prints every problem err holds, one "error:" line each -- the
+// module joins every problem it finds (errors.Join) -- and exits 2, as
+// usageExit does.
+func usageExitEach(err error) int {
+	errs := []error{err}
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		errs = j.Unwrap()
+	}
+	for _, e := range errs {
+		fmt.Fprintln(os.Stderr, "error:", e)
+	}
 	return exitcode.Usage
 }
 

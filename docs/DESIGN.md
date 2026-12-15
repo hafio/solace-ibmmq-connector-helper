@@ -43,13 +43,17 @@ Packages: `scan`, `spec`, `consolidate`, `tls`, `render`, `deploy`, `dockergen`,
 **Byte-for-byte output.** `application.yml` and every artifact come from a
 deterministic ordered emitter, not generic YAML marshaling, which would re-sort
 keys. Regenerated files diff cleanly and match the golden fixture exactly.
-Compose scalars follow one always-quote policy: a name or an operator value
-(project, service, container, config and secret names, `TZ`, syslog settings,
-the java options, ports, `user:` and bind-mount entries) goes through
-`compose.Quote`, so a name such as `yes` or `0123` stays a string; the image
-reference, numbers and the tool's own constants stay bare. A quadlet
-`Environment=` is quoted whole (`quadlet.Environment`). Both come from the shared
-`containerart` packages. Nothing in `env.yaml` is expanded from the
+The artifacts are written by the shared module's renderers: `compose.File.Render`,
+`quadlet.Unit.Render` and `kubernetes.Manifest.Render`. Each is fed one
+`workload.Spec` built from the module's keys (`spec.DockerSet`, `PodmanSet` and
+`KubernetesSet`, then envblock's `Spec`), and `dockergen`, `podmangen` and
+`deploy` add the tool's own parts: the identity (`spec.Owner`), the le-mode and
+role labels, the digest labels, the Java and syslog environment, the secrets,
+configs and mounts, the health check, and on kubernetes the pod template. The
+module states the posture, quotes every string it writes (on compose with every
+`$` doubled), writes the five ownership labels everywhere, and holds every value
+to the sink's grammar before it writes a byte; a refusal lists every problem
+and stops `validate`, `generate` and `deploy`. Nothing in `env.yaml` is expanded from the
 environment the tool runs in: a `${VAR}` is passed on as written, or refused
 where the key has a grammar
 ([configuration.md section 3](configuration.md#3-variable-references)).
@@ -232,7 +236,7 @@ runs neither the shared module's check nor the tool's own rules, reads no
 workflow and renders nothing; it derives the objects `deploy` builds from the
 keys the file states (`gen.KubernetesRemoveSet`, `gen.PodmanRemoveSecrets`,
 `dockergen.Teardown`) and hands kubectl their kinds and names alone
-(`deploy.Teardown`). A part the file leaves out is left out, never an error, so
+(`deploy.Refs`, written by the module's `kubernetes.Manifest.Refs`). A part the file leaves out is left out, never an error, so
 a file other than the one used to deploy removes what that file names, and the
 permission probes ask only for the kinds in the set. `--ignore-not-found`
 makes a missing object no error, and a Secret the file names as the
@@ -413,7 +417,7 @@ those the deployed unit mounts, read before it is removed, without a workflow.
 
 **`target=` is an absolute path.** Given a bare name podman places a mount secret
 under `/run/secrets`, and the connector reads credentials only from
-`/app/external/var/secrets/`. Requires podman 4.5 or newer.
+`/app/external/var/secrets/`. Requires podman 4.6 or newer.
 
 **Rootless is the default, and rootful is asked for.** `podman.rootful: true`
 deploys the rootful engine and needs root; `rootless.Decide` (the shared
@@ -486,13 +490,13 @@ restarts a unit. Nothing is written before the answer:
 The `systemctl`, `loginctl` and `podman` argv come from the shared `systemd` and
 `podman` packages, and the docker commands from `containercli`.
 
-**`resources` and `extraHosts` use `PodmanArgs=`, not native keys.** The
-quadlet `Memory=` key needs podman 5.5, and `AddHost=` is newer than the podman
-4.5 floor. `PodmanArgs=` dates from 4.4, so one spelling works on every
-supported release. Each argument gets its own line, in the order memory, cpus,
-cpuset, add-host, after `PublishPort=`. `memory` and `cpuset` follow the docker
-grammar and the `host:ip` separator, for the reasons in
-[section 5](#5-docker).
+**`resources` uses `PodmanArgs=`, `extraHosts` uses `AddHost=`.** The module
+writes them. The quadlet `Memory=` key needs podman 5.5, so each limit is its own
+`PodmanArgs=` line (`--memory`, `--cpus`, `--cpuset-cpus`), which works from
+4.4. Each extra host is an `AddHost=<host>:<ip>` line, which quadlet takes from
+podman 5.3 (`podman.Floor`). The tool's floor is podman 4.6 for a unit without
+extra hosts. `memory` and `cpuset` follow the docker grammar and the `host:ip`
+separator, for the reasons in [section 5](#5-docker).
 
 **Podman checks the host for `resources`.** A rootless user gets only the cgroup
 v2 controllers systemd delegates, and `memory`, `cpu` and `cpuset` are not among
@@ -501,10 +505,11 @@ name the cause. `deploy` and `validate` read the delegated controllers and the
 CPU count from `podman info` and refuse a limit the host cannot honour. A probe
 that cannot run is a warning, since `validate` may run on another machine.
 
-**`host-gateway` needs podman 4.7.** Podman's `--add-host` accepts the
-`host-gateway` address from 4.7.0 (podman `RELEASE_NOTES.md`, read 2026-12-09).
-Before that it fails as an invalid IP, so `deploy` and `validate` compare the
-installed version when an entry uses it.
+**Extra hosts need podman 5.3.** When `extraHosts` is stated, `deploy` and
+`validate` read the installed version and hold it to `podman.Floor` with
+`podman.CheckFloor`. Below it `validate` reports an error and `deploy` warns
+and goes on, since the host's podman may take the key all the same and only a
+start tells; a version that cannot be read is a warning in both.
 
 **`HealthOnFailure=` is left unset.** The check reports a verdict and never
 restarts, kills or stops anything.
@@ -514,17 +519,20 @@ restarts, kills or stops anything.
 **Posture is stated, never inherited.** The connector image declares no `USER`,
 so left alone it runs as root, and on docker or rootful podman that is root on
 the host. Every artifact writes the run-as identity (default `1000:0`) and a
-fixed set of restrictions: kubernetes `allowPrivilegeEscalation: false`,
-`privileged: false`, `capabilities.drop: [ALL]` and `seccompProfile:
-RuntimeDefault`; compose `privileged: false`, `cap_drop: [ALL]`,
-`security_opt: [no-new-privileges=true]`; quadlet `NoNewPrivileges=true` and
-`DropCapability=all`. The compose and quadlet blocks are the shared
-`compose.Posture` and `quadlet.Posture`, and the checks come from
-`containerart/artifacttest`. `TestArtifactsStateTheirPosture` pins what each
-platform writes and `TestArtifactsCarryNoWideningTokens` forbids the spellings
-that would widen it. `TestQuadletKeysAreWithinTheFloor` holds every quadlet key
-to podman 4.5, and `TestSecretTargetsAreAbsolutePaths` holds every secret to an
-absolute target.
+fixed set of restrictions, written by the shared module: kubernetes
+`allowPrivilegeEscalation: false`, `privileged: false`, `capabilities.drop:
+- ALL`, `readOnlyRootFilesystem` and `seccompProfile: RuntimeDefault`; compose
+`privileged: false`, `cap_drop: - ALL`, `security_opt: -
+no-new-privileges=true` and `read_only`; quadlet `NoNewPrivileges=true`,
+`DropCapability=all` and `ReadOnly=`. Under the read-only root `/tmp` stays
+writable: a compose `tmpfs` and a kubernetes `emptyDir`; podman keeps one on
+its own. The libs-download init container takes a read-only root and the
+connector's container ids. The checks come from `containerart/artifacttest`.
+`TestArtifactsStateTheirPosture` pins what each platform writes, with the
+ownership labels and the network mode, and `TestArtifactsCarryNoWideningTokens`
+forbids the spellings that would widen it. `TestQuadletKeysAreWithinTheFloor`
+holds every quadlet key to podman 4.6, and `TestSecretTargetsAreAbsolutePaths`
+holds every secret to an absolute target.
 
 **`runAs: default` keeps the restrictions.** It drops only the identity. Root
 without `CAP_DAC_OVERRIDE` reads only what the file modes allow, so deploy's

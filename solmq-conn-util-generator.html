@@ -342,7 +342,7 @@ details[open]>summary::before{content:"- "}
       </div>
       <div class="fr">
         <div class="f"><label>Compose Project Name</label><input id="i-dk-project" value="solace-ibmmq-connectors"></div>
-        <div class="f"><label>Restart Policy</label><input id="i-dk-restart" value="unless-stopped"><div class="h">Compose's words: no, always, on-failure, on-failure:&lt;retries&gt;, unless-stopped.</div></div>
+        <div class="f"><label>Restart Policy</label><input id="i-dk-restart" value="always"><div class="h">Compose's words: no, always, on-failure, on-failure:&lt;retries&gt;, unless-stopped.</div></div>
       </div>
       <div class="f"><label>Run As</label><input id="i-dk-runas" placeholder="1000:0"><div class="h">uid[:gid] the connector runs as. Empty means the non-root default 1000:0; a bare uid runs with gid 0. "default" keeps the image's own user, which is root. The TLS store files and libs jars it mounts must be readable by that uid or group.</div></div>
       <div class="sub-h">Resources</div>
@@ -1357,7 +1357,7 @@ function readCtr(p, section){
     // Docker's cli key; podman has none.
     command: section === 'docker' ? (V('i-dk-cmd') || 'docker') : '',
     name: V('i-' + p + '-name') || 'connector',
-    restart: V('i-' + p + '-restart') || (section === 'podman' ? 'always' : 'unless-stopped'),
+    restart: V('i-' + p + '-restart') || 'always',
     ports: Array.from(document.querySelectorAll('#' + p + '-ports .p-val')).map(i => i.value.trim()).filter(Boolean),
     cred: readCred(p),
     libsDir: C('i-' + p + '-libs-on') ? V('i-' + p + '-libs-dir') : '',

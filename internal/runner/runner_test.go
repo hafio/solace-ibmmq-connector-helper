@@ -906,16 +906,6 @@ func TestPodmanVersion(t *testing.T) {
 	}
 }
 
-// PodmanSupportsHostGateway holds the version to 4.7, where --add-host first
-// accepts host-gateway: a version below it, or one that does not parse, is not.
-func TestPodmanSupportsHostGateway(t *testing.T) {
-	for v, want := range map[string]bool{"5.8.2": true, "4.7.0": true, "4.9.4-rhel": true, "v4.7.1": true, "4.6.2": false, "4.5": false, "3.4.4": false, "": false, "out": false, "4": false} {
-		if got := PodmanSupportsHostGateway(v); got != want {
-			t.Errorf("PodmanSupportsHostGateway(%q) = %v, want %v", v, got, want)
-		}
-	}
-}
-
 // PodmanHost asks for the host section as JSON with fixed arguments, reads the
 // controllers and the CPU count from stdout alone, and ignores the rest of the
 // section.

@@ -119,12 +119,24 @@ func TestKubernetesRemovalManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: c\n  namespace: ns\n---\n" +
-		"apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: c-libs\n  namespace: ns\n---\n" +
-		"apiVersion: v1\nkind: PersistentVolume\nmetadata:\n  name: " + spec.LibsPVName("ns", "c-libs") + "\n---\n" +
-		"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c-config\n  namespace: ns\n"
-	if got := set.Manifest(); got != want {
-		t.Errorf("Manifest =\n%s\nwant:\n%s", got, want)
+	want := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: \"c\"\n  namespace: \"ns\"\n---\n" +
+		"apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: \"c-libs\"\n  namespace: \"ns\"\n---\n" +
+		"apiVersion: v1\nkind: PersistentVolume\nmetadata:\n  name: \"" + spec.LibsPVName("ns", "c-libs") + "\"\n---\n" +
+		"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: \"c-config\"\n  namespace: \"ns\"\n"
+	got, err := set.Manifest()
+	if err != nil || got != want {
+		t.Errorf("Manifest =\n%s\nerr %v, want:\n%s", got, err, want)
+	}
+}
+
+// TestKubernetesRemovalManifestRefusesAnUnknownKind: a set naming a kind deploy
+// never writes has no document to delete, so the manifest is an error naming
+// the kind, and nothing is written.
+func TestKubernetesRemovalManifestRefusesAnUnknownKind(t *testing.T) {
+	set := KubernetesRemoval{Namespace: "ns", Objects: []nsgate.Object{{Kind: "Pod", Name: "c"}}}
+	got, err := set.Manifest()
+	if got != "" || err == nil || !strings.Contains(err.Error(), "Pod is not a kind this tool deploys") {
+		t.Errorf("Manifest = %q, err %v; want no manifest and the kind refused", got, err)
 	}
 }
 

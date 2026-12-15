@@ -12,7 +12,6 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"runtime"
 	"slices"
@@ -188,8 +187,41 @@ func Validate(r Request, res Resolver) (errs, warns []Issue) {
 				errs = append(errs, Issue{File: fileEnv, Msg: err.Error()})
 			}
 		}
+		if len(errs) == 0 {
+			errs = append(errs, renderChecks(r, res, e)...)
+		}
 	}
 	return errs, warns
+}
+
+// renderChecks renders each platform env.yaml has a section for, as generate
+// would, and returns what the module's renderers refused: the issues marked
+// Shared (renderIssues), every one of them. Anything else a render stops at
+// -- an unset credential, a store -- is already a validate error or warning,
+// so it is left to those. Run on an otherwise clean spec only, so a clean
+// validate means generate renders too.
+func renderChecks(r Request, res Resolver, e *spec.Env) []Issue {
+	var out []Issue
+	keep := func(errs []Issue) {
+		for _, i := range errs {
+			if i.Shared {
+				out = append(out, i)
+			}
+		}
+	}
+	if e.Docker != nil {
+		_, errs, _ := GenerateDocker(r, res)
+		keep(errs)
+	}
+	if e.Podman != nil {
+		_, errs, _ := GeneratePodman(r, res)
+		keep(errs)
+	}
+	if e.Kubernetes != nil {
+		_, errs, _ := GenerateKubernetes(r, res, KubeOpts{})
+		keep(errs)
+	}
+	return out
 }
 
 // statusPasswordPlaceholder stands in for the reserved status account's password
@@ -197,8 +229,8 @@ func Validate(r Request, res Resolver) (errs, warns []Issue) {
 const statusPasswordPlaceholder = "validate-only-placeholder"
 
 // GenerateKubernetes parses+validates and returns the manifest set on success.
-// Credentials/stores are resolved and embedded (stringData/base64), so this is
-// the same rendered output the deploy path applies.
+// Credentials/stores are resolved and embedded (base64 under each Secret's
+// data), so this is the same rendered output the deploy path applies.
 //
 // res.Approvals threads the --allow-command approvals into the kubernetes
 // command-line check; plain `generate kubernetes` leaves it empty, so an exotic
@@ -219,6 +251,10 @@ type KubeOpts struct {
 	// (existing.secret) and an existing credentials Secret -- with the keys the
 	// pod needs from each, for deploy to check on the cluster before applying.
 	Probes *[]SecretProbe
+	// Version is the tool's own version, which every document carries as the
+	// deploy.solace.com/version annotation (deploy.Input.Version); empty
+	// leaves it out.
+	Version string
 }
 
 // SecretProbe is one Secret the operator manages that the pod mounts, and the
@@ -266,14 +302,8 @@ func GenerateKubernetes(r Request, res Resolver, opts KubeOpts) (out string, err
 		return "", []Issue{{File: fileEnv, Msg: err.Error()}}, warns
 	}
 
-	// validate.Run has reported a pair the module refuses, so this fails only
-	// for a caller that skipped it.
-	runAs, err := k.RunAsID()
-	if err != nil {
-		return "", []Issue{{File: fileEnv, Msg: "kubernetes.containerSecurity: " + err.Error()}}, warns
-	}
-	in := deploy.Input{Kube: k, Image: e.Image, Defaults: &e.Defaults, Syslog: e.Defaults.Syslog,
-		OmitNamespace: opts.OmitNamespace}
+	in := deploy.Input{Kube: k, Image: e.Image, Timezone: e.Timezone, ExtraHosts: e.ExtraHosts, Defaults: &e.Defaults,
+		Syslog: e.Defaults.Syslog, Version: opts.Version, OmitNamespace: opts.OmitNamespace}
 	// The tool builds the credentials Secret from the config's own credentials
 	// unless the operator names one they manage.
 	if _, created := k.CredentialsSecretName(); created && len(b.model.Secrets) > 0 {
@@ -300,15 +330,10 @@ func GenerateKubernetes(r Request, res Resolver, opts KubeOpts) (out string, err
 		*opts.Probes = secretProbes(k, b.model)
 	}
 	in.Instance = deploy.Instance{
-		Name:         k.Name,
-		Image:        e.Image.Ref(),
-		Timezone:     e.Timezone,
 		AppYAML:      b.appYAML,
 		StatusScript: statusscript.Render(deploy.ManagementPort(in), spec.StatusUserName),
 		Model:        b.model,
 		JavaOptions:  e.JavaOptions,
-		ExtraHosts:   e.ExtraHosts,
-		RunAs:        runAs,
 	}
 	if err := kubeConfigMapSizeError(k.Name+spec.ConfigMapSuffix, b.appYAML, in.Instance.StatusScript, syslogXML(&e.Defaults)); err != nil {
 		return "", []Issue{{File: fileEnv, Msg: err.Error()}}, warns
@@ -316,10 +341,11 @@ func GenerateKubernetes(r Request, res Resolver, opts KubeOpts) (out string, err
 	if opts.Written != nil {
 		*opts.Written = deploy.Written(in)
 	}
-	// Render refuses only a namespace validate.Run has already reported above.
+	// The module holds every value to Kubernetes' grammar as it writes, and
+	// prints every problem it finds.
 	rendered, err := deploy.Render(in)
 	if err != nil {
-		return "", []Issue{{File: fileEnv, Msg: err.Error()}}, warns
+		return "", renderIssues(err), warns
 	}
 	return rendered, nil, warns
 }
@@ -436,27 +462,45 @@ func GenerateDocker(r Request, res Resolver) (plan DockerPlan, errs, warns []Iss
 	existing := dockerExisting(b.model.Stores, e.Defaults.TLS, res)
 	digest := len(stores)+len(existing) > 0
 	in := dockergen.Input{
-		Docker:  d,
-		Syslog:  e.Defaults.Syslog,
-		Secrets: stableNames(b.model.Secrets),
-		Stores:  toDockerMounts(sm),
-		Libs:    toDockerMount(lm),
-		Created: dockerCreated(stores),
-		Digest:  digest,
+		Image:      e.Image,
+		Timezone:   e.Timezone,
+		ExtraHosts: e.ExtraHosts,
+		Docker:     d,
+		Syslog:     e.Defaults.Syslog,
+		Secrets:    stableNames(b.model.Secrets),
+		Stores:     toDockerMounts(sm),
+		Libs:       toDockerMount(lm),
+		Created:    dockerCreated(stores),
+		Digest:     digest,
 		Instance: dockergen.Instance{
-			Name:         d.Name,
-			Image:        e.Image.Ref(),
-			Timezone:     e.Timezone,
 			AppYAML:      b.appYAML,
 			MQTLS:        b.model.MQTLS,
 			StatusScript: statusscript.Render(e.Defaults.EffectiveManagementPort(), spec.StatusUserName),
 			LeaderMode:   e.Defaults.LeaderElection.EffectiveMode(),
 			JavaOptions:  e.JavaOptions,
-			ExtraHosts:   e.ExtraHosts,
-			RunAs:        runAs,
 		},
 	}
-	return DockerPlan{Compose: dockergen.Render(in), Secrets: b.model.Secrets, RunAs: runAs, Mounts: hostMounts(sm, lm), Stores: stores, Existing: existing, Digest: digest, Image: e.Image.Ref()}, nil, warns
+	compose, err := dockergen.Render(in)
+	if err != nil {
+		return DockerPlan{}, renderIssues(err), warns
+	}
+	return DockerPlan{Compose: compose, Secrets: b.model.Secrets, RunAs: runAs, Mounts: hostMounts(sm, lm), Stores: stores, Existing: existing, Digest: digest, Image: e.Image.Ref()}, nil, warns
+}
+
+// renderIssues is a renderer's refusal as issues, one per problem and each
+// Shared, so the caller prints the whole list and stops: the module joins
+// every problem it finds (errors.Join), and reporting only the first would
+// take one run per problem to clear them.
+func renderIssues(err error) []Issue {
+	errs := []error{err}
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		errs = j.Unwrap()
+	}
+	out := make([]Issue, 0, len(errs))
+	for _, e := range errs {
+		out = append(out, Issue{File: fileEnv, Msg: e.Error(), Shared: true})
+	}
+	return out
 }
 
 // resolvePullSecret turns the image-pull Secret into the wiring deploy renders.
@@ -464,8 +508,8 @@ func GenerateDocker(r Request, res Resolver) (plan DockerPlan, errs, warns []Iss
 // the module's check refuses beside a registry account) resolves to the name
 // alone -- deploy then emits the imagePullSecrets entry and no Secret, so
 // theirs is left untouched. One the tool builds (create, from the
-// registry account in the image block) additionally reads the account here and
-// builds the payload, keeping deploy pure and the value inside this call.
+// registry account in the image block) additionally reads the account here,
+// keeping deploy pure and the resolving inside this call.
 func resolvePullSecret(name string, create bool, img *spec.Image, res Resolver) (*deploy.PullSecret, error) {
 	out := &deploy.PullSecret{Name: name}
 	if !create {
@@ -488,38 +532,13 @@ func resolvePullSecret(name string, create bool, img *spec.Image, res Resolver) 
 	if err != nil {
 		return nil, err
 	}
-	doc, err := dockerConfigJSON(img.AuthRegistry(), kvs[0].Val, kvs[1].Val)
-	if err != nil {
-		return nil, fmt.Errorf("building the image-pull secret: %w", err)
-	}
-	out.DockerConfigJSON = doc
+	// The module builds the .dockerconfigjson payload from the account
+	// (kubernetes.RegistrySecret), marshalled rather than concatenated, so a
+	// password carrying a quote or a backslash cannot reshape it.
+	out.Build = true
+	out.Registry = img.AuthRegistry()
+	out.Username, out.Password = kvs[0].Val, kvs[1].Val
 	return out, nil
-}
-
-// dockerConfigJSON renders the base64 .dockerconfigjson payload a
-// kubernetes.io/dockerconfigjson Secret carries: an auths map keyed by registry
-// host, holding the account plus the base64 "user:password" the engines send.
-//
-// It is marshalled rather than concatenated so a password carrying a quote or a
-// backslash cannot break the document -- or, worse, reshape it.
-func dockerConfigJSON(registry, user, pass string) (string, error) {
-	type entry struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-		Auth     string `json:"auth"`
-	}
-	doc := struct {
-		Auths map[string]entry `json:"auths"`
-	}{Auths: map[string]entry{registry: {
-		Username: user,
-		Password: pass,
-		Auth:     base64.StdEncoding.EncodeToString([]byte(user + ":" + pass)),
-	}}}
-	b, err := json.Marshal(doc)
-	if err != nil {
-		return "", err
-	}
-	return base64.StdEncoding.EncodeToString(b), nil
 }
 
 // stableNames projects secret references down to the names an artifact declares.
@@ -765,26 +784,28 @@ func GeneratePodman(r Request, res Resolver) (plan PodmanPlan, errs, warns []Iss
 	plan.Mounts = hostMounts(nil, lm)
 	plan.Service = PodmanServiceName(p.Name)
 	in := podmangen.Input{
-		Podman:  p,
-		Syslog:  e.Defaults.Syslog,
-		Secrets: podmanSecretRefs(p.Name, plan.Secrets),
-		Stores:  stores,
-		Libs:    toPodmanMount(lm),
+		Image:      e.Image,
+		Timezone:   e.Timezone,
+		ExtraHosts: e.ExtraHosts,
+		Podman:     p,
+		Syslog:     e.Defaults.Syslog,
+		Secrets:    podmanSecretRefs(p.Name, plan.Secrets),
+		Stores:     stores,
+		Libs:       toPodmanMount(lm),
 		Instance: podmangen.Instance{
-			Name:               p.Name,
-			Image:              e.Image.Ref(),
-			Timezone:           e.Timezone,
 			AppYAMLSecret:      appSecret,
 			MQTLS:              b.model.MQTLS,
 			StatusScriptSecret: statusSecret,
 			LogbackSecret:      logbackSecret,
 			LeaderMode:         e.Defaults.LeaderElection.EffectiveMode(),
 			JavaOptions:        e.JavaOptions,
-			ExtraHosts:         e.ExtraHosts,
-			RunAs:              runAs,
 		},
 	}
-	plan.Unit = podmangen.RenderQuadlet(in)
+	unit, err := podmangen.RenderQuadlet(in)
+	if err != nil {
+		return PodmanPlan{}, renderIssues(err), warns
+	}
+	plan.Unit = unit
 	return plan, nil, warns
 }
 
@@ -1158,8 +1179,8 @@ func syslogXML(d *spec.Defaults) string {
 // kubernetes stores Secret can carry their bytes. A store kept in an
 // operator's Secret (existing.secret) is skipped: the pod reads it from there,
 // and its file, if it names one, is never opened. Unlike credentials, these
-// are files the cluster must hold verbatim, so they are base64-embedded rather
-// than named. Each is keyed by its tls.stores name, the name it is mounted
+// are files the cluster must hold verbatim, so their bytes are embedded (the
+// module base64-encodes them under the Secret's data) rather than named. Each is keyed by its tls.stores name, the name it is mounted
 // under, whatever the file is called. A set kubectl would refuse for size
 // stops here, naming the stores, rather than at kubectl apply.
 func resolveStores(stores []consolidate.StoreUse, defs spec.TLSConfig, res Resolver) ([]deploy.StoreFile, []Issue, error) {
@@ -1200,10 +1221,10 @@ func resolveStores(stores []consolidate.StoreUse, defs spec.TLSConfig, res Resol
 			warns = append(warns, w...)
 			b = read
 		}
-		enc := b64(b)
-		total += len(enc)
-		sizes = append(sizes, fmt.Sprintf("%s %d bytes", st.Name, len(enc)))
-		out = append(out, deploy.StoreFile{Name: st.Name, Base64: enc})
+		enc := base64.StdEncoding.EncodedLen(len(b))
+		total += enc
+		sizes = append(sizes, fmt.Sprintf("%s %d bytes", st.Name, enc))
+		out = append(out, deploy.StoreFile{Name: st.Name, Data: b})
 	}
 	if err := kubeStoresSizeError(total, sizes); err != nil {
 		return nil, nil, err

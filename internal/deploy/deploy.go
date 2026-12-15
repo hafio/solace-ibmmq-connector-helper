@@ -1,27 +1,33 @@
-// Package deploy renders the Kubernetes manifests for a consolidated connector:
-// ConfigMap (embedding application.yml) + optional Secrets + Deployment +
-// optional Service. It is pure: secret values and TLS store bytes are resolved
-// by the caller (CLI from env/file) and passed in, so this package stays pure.
+// Package deploy builds the Kubernetes manifests for a consolidated connector
+// through the shared module's renderer (kubernetes.Manifest): the Namespace,
+// the ConfigMap (embedding application.yml), the optional Secrets and libs
+// PersistentVolume and claim, the Deployment and the optional Service, from one
+// workload.Spec of the module's kubernetes keys (spec.KubernetesSet) and the
+// tool's own parts. It is pure: secret values and TLS store bytes are resolved
+// by the caller (CLI from env/file) and passed in, so this package stays pure,
+// and the module holds every value to Kubernetes' grammar before it writes a
+// byte.
 package deploy
 
 import (
-	"regexp"
-	"sort"
+	"errors"
+	"fmt"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
-	"github.com/hafio/go-deploy-utility/envblock"
-	"github.com/hafio/go-deploy-utility/kube"
+	"github.com/hafio/go-deploy-utility/containerart/kubernetes"
+	"github.com/hafio/go-deploy-utility/containerart/workload"
+	"github.com/hafio/go-deploy-utility/containerart/writer"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"gopkg.in/yaml.v3"
 
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/consolidate"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/logback"
-	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/render"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/statusscript"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/tls"
-	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/yamlwriter"
 )
 
 // SecretsMountPath is where the credentials Secret is mounted, one file per
@@ -30,13 +36,49 @@ import (
 // import so one application.yml resolves everywhere.
 const SecretsMountPath = spec.SecretsMountPath
 
-// KV is one resolved credential entry (plaintext; K8s base64-encodes stringData).
+// TmpDir is the writable directory a read-only root keeps, as an emptyDir: the
+// connector, a Spring Boot application, creates its web server's work
+// directory there at start, and the documented heap-dump path points there.
+const TmpDir = "/tmp"
+
+// The pod's volume names, and the init container that downloads the libs.
+const (
+	volumeConfig     = "config"
+	volumeSecrets    = "secrets"
+	volumeStores     = "stores"
+	volumeLibs       = "libs"
+	volumeTmp        = "tmp"
+	libsDownloadName = "libs-download"
+
+	// keyDownloadImage is the tool's key that holds the download image.
+	keyDownloadImage = "kubernetes.libs.download.image"
+)
+
+// The probe timings. Liveness stays a tcpSocket probe on the management port:
+// it decides whether kubelet restarts the container, and a connector whose
+// downstream is slow or flapping must not be restarted for it -- "the actuator
+// port answers" is the right bar. Readiness runs the same --health check the
+// compose and quadlet artifacts run, at its own cadence rather than the
+// engines' slower one, since readiness gates every rollout; the timeout is
+// spelled out because kubernetes defaults it to 1s, which an HTTP round trip
+// plus a shell will lose.
+const (
+	livenessInitialDelaySeconds  = 30
+	livenessPeriodSeconds        = 15
+	readinessInitialDelaySeconds = 15
+	readinessPeriod              = 10 * time.Second
+	readinessTimeout             = 5 * time.Second
+	readinessFailureThreshold    = 3
+)
+
+// KV is one resolved credential entry (plaintext; the module base64-encodes it
+// under the Secret's data).
 type KV struct{ Key, Val string }
 
 // StoreFile is one resolved store entry for the stores Secret.
 type StoreFile struct {
-	Name   string // the store's tls.stores name, its key in the Secret
-	Base64 string // base64 of the file bytes
+	Name string // the store's tls.stores name, its key in the Secret
+	Data []byte // the store's bytes, as the pod reads them
 }
 
 // storeItem maps one key of a Secret to the file name the pod mounts it under.
@@ -91,49 +133,50 @@ func storeSources(in Input) []storeSource {
 
 // PullSecret is the resolved registry-credential wiring for the pod template.
 //
-// Name is set whenever the pod pulls with a Secret and always reaches the
-// pod as an imagePullSecrets entry. DockerConfigJSON is the base64
-// .dockerconfigjson payload and is non-empty only when the tool was asked to
-// build the Secret itself -- referencing one the operator manages leaves it
-// empty, so no Secret object is rendered and theirs is not overwritten.
+// Name is set whenever the pod pulls with a Secret and always reaches the pod
+// as an imagePullSecrets entry. Build is true only when the tool was asked to
+// build the Secret itself, from Registry (the auths key), Username and
+// Password -- referencing one the operator manages leaves it false, so no
+// Secret object is rendered and theirs is not overwritten.
 type PullSecret struct {
-	Name             string
-	DockerConfigJSON string
+	Name     string
+	Build    bool
+	Registry string
+	Username string
+	Password string
 }
 
-// Instance is the connector: its ConfigMap + Deployment + Service.
+// Instance is the connector's rendered config: what the pod carries beside the
+// module's kubernetes keys.
 type Instance struct {
-	Name         string             // deployment name
-	Image        string             // the reference to pull, from the top-level image: block
-	Timezone     string             // container TZ, from the top-level timezone: key
 	AppYAML      string             // the rendered application.yml (trailing newline)
 	StatusScript string             // the rendered status script the operator execs inside the container
-	Model        *consolidate.Model // the consolidated model (drives MQTLS etc.)
+	Model        *consolidate.Model // the consolidated model (drives MQTLS, the credentials and the stores)
 
 	// JavaOptions is the top-level javaOptions: block, nil when absent. It is
 	// merged with Model.MQTLS by spec.JavaEnv, as on every platform.
 	JavaOptions *spec.JavaOptions
-	// ExtraHosts is the top-level extraHosts: list, nil when absent. It
-	// becomes the pod's hostAliases.
-	ExtraHosts []spec.ExtraHost
-	// RunAs is the identity the pod runs as, from kubernetes.containerSecurity
-	// (spec.Kubernetes.RunAsID). Its zero value is root, so the caller always
-	// sets it.
-	RunAs spec.RunAsID
 }
 
 // Input is everything needed to render the manifests.
 type Input struct {
-	Kube *spec.Kubernetes
-	// Image is the top-level image: block, whose registry account decides
-	// whether the tool builds the image-pull Secret (spec.Kubernetes.
-	// ImagePullSecretName). Nil when absent.
-	Image    *spec.Image
-	Defaults *spec.Defaults
+	// Kube is the kubernetes section; Image, Timezone and ExtraHosts are the
+	// top-level image, timezone and extraHosts keys every platform shares.
+	// Together they are the module's kubernetes set (spec.KubernetesSet), with
+	// the tool's defaults filled. Image's registry account also decides
+	// whether the tool builds the image-pull Secret.
+	Kube       *spec.Kubernetes
+	Image      *spec.Image
+	Timezone   string
+	ExtraHosts []spec.ExtraHost
+	Defaults   *spec.Defaults
 	// Syslog is the top-level logging.syslog block, nil when absent. It arrives
 	// as its own field rather than being read off Kube because it is no longer a
 	// kubernetes key: the same value drives the docker and podman renderers.
 	Syslog *spec.Syslog
+	// Version is the tool's own version, which every document carries as the
+	// deploy.solace.com/version annotation; empty leaves the annotation out.
+	Version string
 	// OmitNamespace drops the Namespace document, for a deploy that settles the
 	// namespace on its own: created only when it is absent, and only when this
 	// identity may, which a Namespace in the apply would ask of it every time.
@@ -141,145 +184,12 @@ type Input struct {
 	// creates the namespace it needs.
 	OmitNamespace bool
 	CredKVs       []KV // resolved credential values (only when the tool builds the credentials Secret)
-	// Stores are the bytes of the tool's stores Secret, base64: every selected
-	// store not kept in an operator's Secret, an existing one's PKCS12 read, a
+	// Stores are the bytes of the tool's stores Secret: every selected store
+	// not kept in an operator's Secret, an existing one's PKCS12 read, a
 	// created one built. Empty renders no stores Secret.
 	Stores    []StoreFile
 	ImagePull *PullSecret // nil when the pod pulls with no Secret
 	Instance  Instance
-}
-
-// yw is the indentation-aware line writer used by every renderer here.
-type yw = yamlwriter.Writer
-
-// renderTolerations writes the pod's tolerations, each field only when set;
-// a key or value YAML would read as anything but a string is quoted.
-func renderTolerations(w *yw, tols []spec.Toleration) {
-	if len(tols) == 0 {
-		return
-	}
-	w.Line(6, "tolerations:")
-	for _, t := range tols {
-		first := true
-		field := func(k, v string) {
-			if first {
-				w.Line(8, "- "+k+": "+v)
-				first = false
-				return
-			}
-			w.Line(10, k+": "+v)
-		}
-		if t.Key != "" {
-			field("key", consolidate.QuoteScalar(t.Key))
-		}
-		if t.Operator != "" {
-			field("operator", t.Operator)
-		}
-		if t.Value != "" {
-			field("value", consolidate.QuoteScalar(t.Value))
-		}
-		if t.Effect != "" {
-			field("effect", t.Effect)
-		}
-		if t.TolerationSeconds != nil {
-			field("tolerationSeconds", strconv.FormatInt(*t.TolerationSeconds, 10))
-		}
-		if first {
-			w.Line(8, "- {}")
-		}
-	}
-}
-
-// renderAffinity writes the pod's affinity: the operator's verbatim
-// kubernetes.placement.affinity block in its own order, then the
-// anti-affinity spread asks for -- the replicas kept off one node by
-// kubernetes.io/hostname, matched on the Deployment's own app label. Validate
-// refuses a podAntiAffinity in both.
-func renderAffinity(w *yw, spread string, aff *yaml.Node, app string) {
-	hasSpread := spread == spec.SpreadPreferred || spread == spec.SpreadRequired
-	hasAff := aff != nil && aff.Kind == yaml.MappingNode && len(aff.Content) > 0
-	if !hasSpread && !hasAff {
-		return
-	}
-	w.Line(6, "affinity:")
-	if hasAff {
-		render.Node(w, 8, aff)
-	}
-	switch spread {
-	case spec.SpreadPreferred:
-		w.Line(8, "podAntiAffinity:")
-		w.Line(10, "preferredDuringSchedulingIgnoredDuringExecution:")
-		w.Line(12, "- weight: 100")
-		w.Line(14, "podAffinityTerm:")
-		w.Line(16, "topologyKey: kubernetes.io/hostname")
-		w.Line(16, "labelSelector:")
-		w.Line(18, "matchLabels:")
-		w.Line(20, "app: "+app)
-	case spec.SpreadRequired:
-		w.Line(8, "podAntiAffinity:")
-		w.Line(10, "requiredDuringSchedulingIgnoredDuringExecution:")
-		w.Line(12, "- topologyKey: kubernetes.io/hostname")
-		w.Line(14, "labelSelector:")
-		w.Line(16, "matchLabels:")
-		w.Line(18, "app: "+app)
-	}
-}
-
-// renderPodSecurity writes the pod's securityContext. Identity is stated,
-// never inherited: the image declares no USER, so without runAsUser the
-// connector runs as root. fsGroup is the runAs gid, which is what lets that
-// uid read the credentials Secret (mounted 0400 and root-owned; given an
-// fsGroup the kubelet hands each file to that group as 0440) and lets the
-// libs-download init container write the libs PVC. runAsNonRoot makes the
-// kubelet refuse to start the pod as root should the ids ever say otherwise.
-// An id pair of default leaves every id to the image -- or, on OpenShift, to the SCC --
-// and keeps only the seccomp profile, which applies to every container.
-func renderPodSecurity(w *yw, ra spec.RunAsID) {
-	w.Line(6, "securityContext:")
-	if !ra.Image {
-		w.Line(8, "runAsUser: "+strconv.Itoa(ra.UID))
-		w.Line(8, "runAsGroup: "+strconv.Itoa(ra.GID))
-		w.Line(8, "fsGroup: "+strconv.Itoa(ra.GID))
-		if ra.UID != 0 {
-			w.Line(8, "runAsNonRoot: true")
-		}
-	}
-	w.Line(8, "seccompProfile:")
-	w.Line(10, "type: RuntimeDefault")
-}
-
-// renderContainerSecurity writes one container's securityContext at indent:
-// no privilege escalation, not privileged, every capability dropped. The
-// connector binds an unprivileged port and the download init container only
-// writes into its volume, so neither needs a capability.
-func renderContainerSecurity(w *yw, indent int) {
-	w.Line(indent, "securityContext:")
-	w.Line(indent+2, "allowPrivilegeEscalation: false")
-	w.Line(indent+2, "privileged: false")
-	w.Line(indent+2, "capabilities:")
-	w.Line(indent+4, "drop:")
-	w.Line(indent+6, "- ALL")
-}
-
-var intOnly = regexp.MustCompile(`^[0-9]+$`)
-
-// quoteRes quotes a resource quantity only when it is a bare integer (so cpu "1"
-// stays a string while 250m / 512Mi / 1Gi remain unquoted).
-func quoteRes(v string) string {
-	if intOnly.MatchString(v) {
-		return `"` + v + `"`
-	}
-	return v
-}
-
-// envValueQuote renders an operator-supplied container env value as a
-// double-quoted YAML scalar. Backslashes and quotes are escaped for YAML, and
-// every '$' is doubled because kubernetes expands $(VAR) references to the
-// container's other variables inside env values and reads $$ back as a single
-// '$'. validate rejects all three characters in the values routed here, so
-// this is the render-side half of that pair, not the only defence.
-func envValueQuote(s string) string {
-	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "$", "$$").Replace(s) + `"`
 }
 
 // leaderMode returns the pod's leader-election mode label value, defaulting
@@ -292,186 +202,456 @@ func leaderMode(d *spec.Defaults) string {
 	return d.LeaderElection.EffectiveMode()
 }
 
-// Render produces the full multi-doc manifest set, in the order Namespace,
-// ConfigMap, Secrets, libs PV/PVC, Deployment, Service. The Namespace document is
-// kube.NamespaceManifest's, the same text a deploy applies when it creates the
-// namespace on its own. It refuses a namespace that is not a DNS-1123 label, the
-// only error here, which validate has already reported for any input gen builds.
+// Render produces the full multi-doc manifest set, written by the module
+// (kubernetes.Manifest.Render), in the order Namespace, ConfigMap, Secrets,
+// libs PV/PVC, Deployment, Service. Every document carries the module's
+// ownership labels and its lib annotation, and the tool's version when
+// Input.Version is set. The error is the first problem of the kubernetes set,
+// or every problem the module found, joined; nothing partial is returned.
 func Render(in Input) (string, error) {
-	ns := in.Kube.Namespace
-
-	// Secret references / emission flags. A created Secret is named after
-	// kubernetes.name, never after a key in env.yaml, so two instances in one
-	// namespace cannot render -- and later delete -- the same object.
-	credRef, emitCred := credentialsSecret(in)
-	storeRef, _ := in.Kube.StoresSecretName()
-	emitStores := len(in.Stores) > 0
-	hasStores := in.Instance.Model != nil && len(in.Instance.Model.Stores) > 0
-	mgmtPort := ManagementPort(in)
-
-	// Each document is rendered into its own buffer rather than appended to one
-	// stream; the writer below is rebound per document.
-	var docs []string
-	var w *yw
-	sep := func() {
-		if w != nil {
-			docs = append(docs, w.String())
-		}
-		w = &yw{}
+	m, err := manifest(in)
+	if err != nil {
+		return "", err
 	}
-	flush := func() {
-		if w != nil {
-			docs = append(docs, w.String())
-		}
+	out, err := m.Render()
+	if err != nil {
+		return "", err
 	}
+	return string(out), nil
+}
 
-	// 0. Namespace: emitted first so the objects below land in a namespace that
+// manifest builds the documents Render writes. A created Secret is named after
+// kubernetes.name, never after a key in env.yaml, so two instances in one
+// namespace cannot render -- and later delete -- the same object.
+func manifest(in Input) (kubernetes.Manifest, error) {
+	k := in.Kube
+	set := spec.KubernetesSet(in.Image, in.Timezone, in.ExtraHosts, k)
+	s, err := set.Spec()
+	if err != nil {
+		return kubernetes.Manifest{}, err
+	}
+	pod, err := set.PodRunAs()
+	if err != nil {
+		return kubernetes.Manifest{}, err
+	}
+	ports, err := set.ServicePorts()
+	if err != nil {
+		return kubernetes.Manifest{}, err
+	}
+	ns, name := k.Namespace, k.Name
+	owner := spec.Owner(name, in.Version)
+	at := func(n string) kubernetes.Meta { return kubernetes.Meta{Name: n, Namespace: ns} }
+
+	var docs []kubernetes.Doc
+	// The Namespace comes first so the objects below land in a namespace that
 	// exists in the same apply (applying it when it already exists is a no-op).
-	// Omitted when the caller creates the namespace itself (Input.OmitNamespace).
 	if !in.OmitNamespace {
-		doc, err := kube.NamespaceManifest(ns)
+		docs = append(docs, kubernetes.Namespace{Meta: kubernetes.Meta{Name: ns}})
+	}
+	configs := configList(in)
+	cmName := name + spec.ConfigMapSuffix
+	docs = append(docs, kubernetes.ConfigMap{Meta: at(cmName), Configs: configs})
+	credRef, emitCred := credentialsSecret(in)
+	if emitCred {
+		data := make(map[string][]byte, len(in.CredKVs))
+		for _, kv := range in.CredKVs {
+			data[kv.Key] = []byte(kv.Val)
+		}
+		docs = append(docs, kubernetes.Secret{Meta: at(credRef), Data: data})
+	}
+	if len(in.Stores) > 0 {
+		storeRef, _ := k.StoresSecretName()
+		data := make(map[string][]byte, len(in.Stores))
+		for _, sf := range in.Stores {
+			data[sf.Name] = sf.Data
+		}
+		docs = append(docs, kubernetes.Secret{Meta: at(storeRef), Data: data})
+	}
+	// Only when the tool was asked to build one: a reference-only block renders
+	// no Secret here, so a Secret the operator created and manages is never
+	// overwritten by an apply.
+	if ip := in.ImagePull; ip != nil && ip.Build {
+		docs = append(docs, kubernetes.RegistrySecret{Meta: at(ip.Name), Registry: ip.Registry, Username: ip.Username,
+			Password: ip.Password})
+	}
+	// The libs PV and claim, only for libs.pvc.create; the PV is cluster-scoped.
+	// Each instance gets its own claim, named after kubernetes.name: a claim two
+	// instances shared would hang remove of either one on
+	// kubernetes.io/pvc-protection while the other's pod still mounted it. The
+	// module states the Retain reclaim policy: a Retain PV outlives its claim and
+	// comes back as Released, which never rebinds.
+	if claim := k.LibsPVCName(); claim != "" {
+		c := k.Libs.PVC.Create
+		pv := spec.LibsPVName(ns, claim)
+		docs = append(docs,
+			kubernetes.PersistentVolume{Meta: kubernetes.Meta{Name: pv}, Storage: c.Storage, NFSServer: c.NFS.Server,
+				NFSPath: c.NFS.Path},
+			kubernetes.PersistentVolumeClaim{Meta: at(claim), Storage: c.Storage, VolumeName: pv})
+	}
+	t, err := podTemplate(in, s, pod, owner, credRef, cmName, configs)
+	if err != nil {
+		return kubernetes.Manifest{}, err
+	}
+	// app only: a selector must be immutable for the life of the Deployment, and
+	// the role label changes with the actuator-reported leader, not with
+	// anything the selector could pin.
+	selector := map[string]string{"app": name}
+	docs = append(docs, kubernetes.Deployment{Meta: at(name), Replicas: k.ReplicaCount(), Selector: selector, Template: t})
+	// The Service, when kubernetes.service.ports lists a port: no ports, no
+	// Service. The one unnamed entry a single-port Service may have is named
+	// management, as the Service was always written.
+	if k.HasService() {
+		if len(ports) == 1 && ports[0].Name == "" {
+			ports[0].Name = "management"
+		}
+		docs = append(docs, kubernetes.Service{Meta: at(name), Type: set.Service.Type, Selector: selector, Ports: ports})
+	}
+	return kubernetes.Manifest{Owner: owner, Docs: docs}, nil
+}
+
+// podTemplate is the Deployment's pod: the connector container (the set's
+// Spec, renamed spec.ConnectorContainerName, with the tool's labels,
+// environment, management port, secrets, configs and readiness probe), the
+// libs-download init container, the placement, the volumes and mounts, and the
+// liveness probe. Identity is stated, never inherited: the pod carries
+// securityContext.runAsUser and fsGroup (pod), the container
+// containerSecurity.runAsUser and runAsGroup, and the image declares no USER.
+// fsGroup is what lets the container's uid read the credentials and stores
+// (mounted 0400 and root-owned; given an fsGroup the kubelet hands each file to
+// that group as 0440) and lets the init container write the libs volume.
+func podTemplate(in Input, s workload.Spec, pod workload.RunAs, owner workload.Identity, credRef, cmName string,
+	configs []workload.Config) (kubernetes.Template, error) {
+	k := in.Kube
+	mgmt := ManagementPort(in)
+	port := strconv.Itoa(mgmt)
+	mqTLS := in.Instance.Model != nil && in.Instance.Model.MQTLS
+	s.Name = spec.ConnectorContainerName
+	s.Identity = owner
+	// active_standby gets no role label: which pod is currently active is only
+	// knowable at runtime from the actuator, which is exactly what the status
+	// script (in the ConfigMap) execs to answer.
+	s.Labels = spec.LeaderLabels(leaderMode(in.Defaults))
+	s.Env = spec.ContainerEnv(k.Name, mqTLS, in.Instance.JavaOptions, in.Syslog)
+	s.Ports = []workload.Port{{Host: port, Container: port, Name: "management"}}
+	s.Secrets = secretList(in, credRef)
+	s.Configs = configs
+	// The script is mounted from the ConfigMap and never executable, so it is
+	// passed to a shell rather than run directly.
+	s.Health = &workload.Health{
+		Test:     []string{statusscript.HealthShell, statusscript.ContainerPath, statusscript.HealthArg},
+		Interval: readinessPeriod,
+		Timeout:  readinessTimeout,
+		Retries:  readinessFailureThreshold,
+	}
+
+	place := kubernetes.Placement{
+		NodeSelector: k.Placement.NodeSelector,
+		Tolerations:  tolerations(k.Placement.Tolerations),
+		RunAs:        pod,
+	}
+	// The kubelet, not the connector, consumes this -- it is how the image is
+	// pulled at all from a registry that needs credentials. Written for a
+	// created and an existing Secret alike; only rendering the Secret differs.
+	if ip := in.ImagePull; ip != nil && ip.Name != "" {
+		place.ImagePullSecrets = []string{ip.Name}
+	}
+	aff, err := affinity(k.Placement.Spread, &k.Placement.Affinity, k.Name)
+	if err != nil {
+		return kubernetes.Template{}, err
+	}
+	place.Affinity = aff
+
+	var inits []kubernetes.Init
+	var mounts []kubernetes.VolumeMount
+	if lb := k.Libs; lb != nil {
+		place.Volumes = append(place.Volumes, kubernetes.Volume{Name: volumeLibs, Claim: libsClaim(k)})
+		mounts = append(mounts, kubernetes.VolumeMount{Volume: volumeLibs, Path: spec.DefaultLibsMountPath})
+		if d := lb.Download; d != nil {
+			dl, err := libsDownload(d, s.RunAs)
+			if err != nil {
+				return kubernetes.Template{}, err
+			}
+			inits = append(inits, dl)
+		}
+	}
+	if s.Root == workload.RootReadOnly {
+		place.Volumes = append(place.Volumes, kubernetes.Volume{Name: volumeTmp})
+		mounts = append(mounts, kubernetes.VolumeMount{Volume: volumeTmp, Path: TmpDir, Writable: true})
+	}
+	live := &kubernetes.TCPProbe{Port: mgmt, InitialDelaySeconds: livenessInitialDelaySeconds, PeriodSeconds: livenessPeriodSeconds}
+	return kubernetes.Template{
+		Spec:                         s,
+		Init:                         inits,
+		ConfigMap:                    cmName,
+		ConfigVolume:                 volumeConfig,
+		Placement:                    place,
+		Liveness:                     live,
+		ReadinessInitialDelaySeconds: readinessInitialDelaySeconds,
+		Mounts:                       mounts,
+	}, nil
+}
+
+// configList is the ConfigMap's configs, each mounted by subPath: the
+// application.yml, the shared logback-spring.xml when syslog is configured,
+// and the status script under the key status (always present, so the operator
+// can exec it inside the container regardless of leader-election mode).
+func configList(in Input) []workload.Config {
+	out := []workload.Config{{Name: "application.yml", Target: statusscript.ConfigPath, Content: in.Instance.AppYAML}}
+	if in.Syslog != nil {
+		out = append(out, workload.Config{Name: logback.FileName, Target: logback.ContainerPath,
+			Content: logback.XML(in.Syslog.Protocol)})
+	}
+	return append(out, workload.Config{Name: "status", Target: statusscript.ContainerPath, Key: "status",
+		Content: in.Instance.StatusScript})
+}
+
+// secretList is the files the pod mounts from Secrets, one projected item per
+// key: every credential of the config from the credentials Secret, mounted at
+// SecretsMountPath/<stable name> where the connector's configtree import reads
+// it as a property -- never injected as environment variables, where any child
+// process or crash dump would see them -- then every selected store
+// (storeSources), each at tls.MountPath(<store>). Listing each key makes a key
+// a Secret lacks stop the pod at mount rather than the connector later.
+func secretList(in Input, credRef string) []workload.Secret {
+	var out []workload.Secret
+	if m := in.Instance.Model; credRef != "" && m != nil {
+		for _, r := range m.Secrets {
+			out = append(out, workload.Secret{Name: credRef, Target: SecretsMountPath + "/" + r.Stable, Key: r.Stable,
+				Volume: volumeSecrets})
+		}
+	}
+	for _, src := range storeSources(in) {
+		for _, it := range src.items {
+			out = append(out, workload.Secret{Name: src.secret, Target: tls.MountPath(it.path), Key: it.key,
+				Volume: volumeStores})
+		}
+	}
+	return out
+}
+
+// tolerations converts the pod's tolerations field for field; nil when there
+// are none.
+func tolerations(in []spec.Toleration) []kubernetes.Toleration {
+	var out []kubernetes.Toleration
+	for _, t := range in {
+		out = append(out, kubernetes.Toleration{Key: t.Key, Value: t.Value, Operator: t.Operator, Effect: t.Effect,
+			Seconds: t.TolerationSeconds})
+	}
+	return out
+}
+
+// libsClaim is the claim the libs volume mounts: an existing one, the one the
+// tool creates, or the download's own; "" is an emptyDir.
+func libsClaim(k *spec.Kubernetes) string {
+	lb := k.Libs
+	switch {
+	case lb.PVC != nil && lb.PVC.Existing != "":
+		return lb.PVC.Existing
+	case lb.PVC != nil && lb.PVC.Create != nil:
+		return k.LibsPVCName()
+	case lb.Download != nil:
+		return lb.Download.PVC
+	}
+	return ""
+}
+
+// libsDownload is the init container that downloads the libs jars into the
+// libs volume before the connector starts: the download image, one wget per
+// URL, a read-only root and the connector's own container identity, writing
+// only to the volume. It needs no capability.
+func libsDownload(d *spec.LibsDownload, runAs workload.RunAs) (kubernetes.Init, error) {
+	img, err := d.ImageRef().Workload(keyDownloadImage)
+	if err != nil {
+		return kubernetes.Init{}, err
+	}
+	cmds := make([]string, 0, len(d.URLs))
+	for _, u := range d.URLs {
+		cmds = append(cmds, "wget -O '/libs/"+spec.BaseName(u)+"' '"+u+"'")
+	}
+	return kubernetes.Init{
+		Spec:    workload.Spec{Name: libsDownloadName, Image: img, Root: workload.RootReadOnly, RunAs: runAs},
+		Command: []string{"sh", "-c", strings.Join(cmds, " && ")},
+		Mounts:  []kubernetes.VolumeMount{{Volume: volumeLibs, Path: "/libs", Writable: true}},
+	}, nil
+}
+
+// affinity is the pod's affinity: the operator's verbatim
+// kubernetes.placement.affinity block in its own order, then the anti-affinity
+// spread asks for -- the replicas kept off one node by kubernetes.io/hostname,
+// matched on the Deployment's own app label. Validate refuses a
+// podAntiAffinity in both. Nil when there is neither.
+func affinity(spread string, aff *yaml.Node, app string) (writer.Node, error) {
+	var es []writer.Entry
+	if aff != nil && aff.Kind == yaml.MappingNode && len(aff.Content) > 0 {
+		user, err := yamlEntries(aff, false)
+		if err != nil {
+			return nil, fmt.Errorf("kubernetes.placement.affinity: %w", err)
+		}
+		es = user
+	}
+	term := []writer.Entry{
+		writer.KV("topologyKey", writer.Str("kubernetes.io/hostname")),
+		writer.KV("labelSelector", writer.Map(writer.KV("matchLabels", writer.Map(writer.DataKV("app", writer.Str(app)))))),
+	}
+	switch spread {
+	case spec.SpreadPreferred:
+		es = append(es, writer.KV("podAntiAffinity", writer.Map(writer.KV("preferredDuringSchedulingIgnoredDuringExecution",
+			writer.Seq(writer.Map(writer.KV("weight", writer.Int(100)), writer.KV("podAffinityTerm", writer.Map(term...))))))))
+	case spec.SpreadRequired:
+		es = append(es, writer.KV("podAntiAffinity", writer.Map(writer.KV("requiredDuringSchedulingIgnoredDuringExecution",
+			writer.Seq(writer.Map(term...))))))
+	}
+	if len(es) == 0 {
+		return nil, nil
+	}
+	return writer.Map(es...), nil
+}
+
+// yamlEntries converts the entries of a YAML mapping to the module's writer
+// tree. A key is written bare when it is a plain word (plainKey) and quoted as
+// data otherwise; the keys of a matchLabels map are label keys, data always
+// (data). No message holds a key or a value.
+func yamlEntries(n *yaml.Node, data bool) ([]writer.Entry, error) {
+	var es []writer.Entry
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		k, v := n.Content[i], n.Content[i+1]
+		if k.Kind != yaml.ScalarNode {
+			return nil, errors.New("a key is not plain text: write every key as text")
+		}
+		val, err := yamlValue(v, k.Value == "matchLabels")
+		if err != nil {
+			return nil, err
+		}
+		if data || !plainKey(k.Value) {
+			es = append(es, writer.DataKV(k.Value, val))
+		} else {
+			es = append(es, writer.KV(k.Value, val))
+		}
+	}
+	return es, nil
+}
+
+// yamlValue converts one YAML node: a mapping, a list, or a scalar written as
+// an integer, a boolean or a string by its tag. An empty value is refused, as
+// it would be null.
+func yamlValue(n *yaml.Node, data bool) (writer.Node, error) {
+	if n.Kind == yaml.AliasNode && n.Alias != nil {
+		n = n.Alias
+	}
+	switch n.Kind {
+	case yaml.MappingNode:
+		if len(n.Content) == 0 {
+			return writer.EmptyMap(), nil
+		}
+		es, err := yamlEntries(n, data)
+		if err != nil {
+			return nil, err
+		}
+		return writer.Map(es...), nil
+	case yaml.SequenceNode:
+		items := make([]writer.Node, len(n.Content))
+		for i, c := range n.Content {
+			v, err := yamlValue(c, false)
+			if err != nil {
+				return nil, err
+			}
+			items[i] = v
+		}
+		return writer.Seq(items...), nil
+	case yaml.ScalarNode:
+		switch n.ShortTag() {
+		case "!!int":
+			if i, err := strconv.ParseInt(n.Value, 10, 64); err == nil {
+				return writer.Int(i), nil
+			}
+		case "!!bool":
+			if b, err := strconv.ParseBool(n.Value); err == nil {
+				return writer.Bool(b), nil
+			}
+		case "!!null":
+			return nil, errors.New("a value is empty: write every value of the block")
+		}
+		return writer.Str(n.Value), nil
+	}
+	return nil, errors.New("holds a node that is not a mapping, a list or a scalar: write the block out in full")
+}
+
+// plainKey reports whether key is written bare in a Kubernetes document: a
+// letter, then letters and digits, and not a word a YAML reader takes for a
+// boolean or null. Any other key is data, written quoted.
+func plainKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		letter := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+		if !letter && (i == 0 || c < '0' || c > '9') {
+			return false
+		}
+	}
+	switch strings.ToLower(key) {
+	case "true", "false", "yes", "no", "on", "off", "y", "n", "null":
+		return false
+	}
+	return true
+}
+
+// Refs is the manifest remove pipes to `kubectl delete -f -
+// --ignore-not-found`, written by the module (kubernetes.Manifest.Refs): each
+// of objects by kind and name alone, in namespace, in the order given
+// (gen.KubernetesRemoveSet derives them from the keys the env file states, in
+// delete order), with the libs PersistentVolume pv, which has no namespace,
+// right after its claim when pv is not "". Nothing else of an object is
+// written -- delete needs nothing else -- so remove resolves no credential and
+// opens no store, and an object never built is simply not found. It carries no
+// Namespace document: deleting one cascades to everything inside it, including
+// workloads this tool never deployed, so remove settles the namespace on its
+// own, separately confirmed. A kind the set never holds is an error.
+func Refs(namespace string, objects []nsgate.Object, pv string) (string, error) {
+	var docs []kubernetes.Doc
+	for _, o := range objects {
+		d, err := nameOnly(o.Kind, kubernetes.Meta{Name: o.Name, Namespace: namespace})
 		if err != nil {
 			return "", err
 		}
-		sep()
-		w.Raw(string(doc))
-	}
-
-	// 1. ConfigMap.
-	sep()
-	renderConfigMap(w, in.Instance.Name+"-config", ns, in.Instance.AppYAML, in.Instance.StatusScript, in.Syslog)
-
-	// 2. credentials Secret (stringData).
-	if emitCred {
-		sep()
-		w.Line(0, "apiVersion: v1")
-		w.Line(0, "kind: Secret")
-		w.Line(0, "metadata:")
-		w.Line(2, "name: "+credRef)
-		w.Line(2, "namespace: "+ns)
-		w.Line(0, "type: Opaque")
-		w.Line(0, "stringData:")
-		for _, kv := range in.CredKVs {
-			w.Line(2, kv.Key+": "+strconv.Quote(kv.Val))
+		docs = append(docs, d)
+		if o.Kind == "PersistentVolumeClaim" && pv != "" {
+			docs = append(docs, kubernetes.PersistentVolume{Meta: kubernetes.Meta{Name: pv}})
 		}
 	}
-
-	// 3. stores Secret (base64 data): the selected stores the tool holds.
-	if emitStores {
-		sep()
-		w.Line(0, "apiVersion: v1")
-		w.Line(0, "kind: Secret")
-		w.Line(0, "metadata:")
-		w.Line(2, "name: "+storeRef)
-		w.Line(2, "namespace: "+ns)
-		w.Line(0, "type: Opaque")
-		w.Line(0, "data:")
-		for _, sf := range in.Stores {
-			w.Line(2, sf.Name+": "+sf.Base64)
-		}
+	// The module writes a remove in the reverse of the order a deploy applies,
+	// and these are in delete order already, so they go in reversed.
+	slices.Reverse(docs)
+	out, err := kubernetes.Manifest{Docs: docs}.Refs()
+	if err != nil {
+		return "", err
 	}
-
-	// 3c. image-pull Secret, only when the tool was asked to build one. A
-	// reference-only block renders no Secret here, so a Secret the operator
-	// created and manages is never overwritten by an apply.
-	if ip := in.ImagePull; ip != nil && ip.DockerConfigJSON != "" {
-		sep()
-		w.Line(0, "apiVersion: v1")
-		w.Line(0, "kind: Secret")
-		w.Line(0, "metadata:")
-		w.Line(2, "name: "+ip.Name)
-		w.Line(2, "namespace: "+ns)
-		w.Line(0, "type: kubernetes.io/dockerconfigjson")
-		w.Line(0, "data:")
-		w.Line(2, ".dockerconfigjson: "+ip.DockerConfigJSON)
-	}
-
-	// 3b. libs PV + PVC (only for libs.pvc.create; PV is cluster-scoped).
-	// Each instance gets its own claim, named after kubernetes.name: a claim two
-	// instances shared would hang remove of either one on
-	// kubernetes.io/pvc-protection while the other's pod still mounted it.
-	if claim := in.Kube.LibsPVCName(); claim != "" {
-		c := in.Kube.Libs.PVC.Create
-		sep()
-		w.Line(0, "apiVersion: v1")
-		w.Line(0, "kind: PersistentVolume")
-		w.Line(0, "metadata:")
-		w.Line(2, "name: "+spec.LibsPVName(ns, claim))
-		w.Line(0, "spec:")
-		// Stated rather than left to the default, which is the same value: a
-		// Retain PV outlives its claim and comes back as Released, which never
-		// rebinds, so the operator reading this manifest should not have to know
-		// the default to see that.
-		w.Line(2, "persistentVolumeReclaimPolicy: Retain")
-		w.Line(2, "capacity:")
-		w.Line(4, "storage: "+c.Storage)
-		w.Line(2, "accessModes:")
-		w.Line(4, "- ReadWriteMany")
-		w.Line(2, "nfs:")
-		w.Line(4, "server: "+c.NFS.Server)
-		w.Line(4, "path: "+c.NFS.Path)
-		w.Line(4, "readOnly: true")
-		sep()
-		w.Line(0, "apiVersion: v1")
-		w.Line(0, "kind: PersistentVolumeClaim")
-		w.Line(0, "metadata:")
-		w.Line(2, "name: "+claim)
-		w.Line(2, "namespace: "+ns)
-		w.Line(0, "spec:")
-		w.Line(2, `storageClassName: ""`)
-		w.Line(2, "volumeName: "+spec.LibsPVName(ns, claim))
-		w.Line(2, "accessModes:")
-		w.Line(4, "- ReadWriteMany")
-		w.Line(2, "resources:")
-		w.Line(4, "requests:")
-		w.Line(6, "storage: "+c.Storage)
-	}
-
-	// 4. Deployment.
-	sep()
-	renderDeployment(w, in, in.Instance, ns, credRef, hasStores, mgmtPort)
-
-	// 5. Service, when kubernetes.service.ports lists a port: no ports, no
-	// Service.
-	if in.Kube.HasService() {
-		sep()
-		renderService(w, in.Instance.Name, ns, in.Kube.Service.Ports)
-	}
-	flush()
-	return strings.Join(docs, "---\n"), nil
+	return string(out), nil
 }
 
-// Teardown is the manifest remove pipes to `kubectl delete -f -
-// --ignore-not-found`: each of objects by kind and name alone, in namespace, in
-// the order given (gen.KubernetesRemoveSet derives them from the keys the env
-// file states, in delete order), with the libs PersistentVolume pv, which has no
-// namespace, right after its claim when pv is not "". Nothing else of an object
-// is written -- delete needs nothing else -- so remove resolves no credential
-// and opens no store, and an object never built is simply not found. It carries
-// no Namespace document: deleting one cascades to everything inside it,
-// including workloads this tool never deployed, so remove settles the
-// namespace on its own, separately confirmed.
-func Teardown(namespace string, objects []nsgate.Object, pv string) string {
-	var docs []string
-	add := func(kind, name, ns string) {
-		w := &yw{}
-		nameOnly(w, kind, name, ns)
-		docs = append(docs, w.String())
+// nameOnly is the document of one kind a remove names: its metadata alone.
+func nameOnly(kind string, m kubernetes.Meta) (kubernetes.Doc, error) {
+	switch kind {
+	case "Deployment":
+		return kubernetes.Deployment{Meta: m}, nil
+	case "Service":
+		return kubernetes.Service{Meta: m}, nil
+	case "ConfigMap":
+		return kubernetes.ConfigMap{Meta: m}, nil
+	case "Secret":
+		return kubernetes.Secret{Meta: m}, nil
+	case "PersistentVolumeClaim":
+		return kubernetes.PersistentVolumeClaim{Meta: m}, nil
 	}
-	for _, o := range objects {
-		add(o.Kind, o.Name, namespace)
-		if o.Kind == "PersistentVolumeClaim" && pv != "" {
-			add("PersistentVolume", pv, "")
-		}
-	}
-	return strings.Join(docs, "---\n")
+	return nil, fmt.Errorf("remove: %s is not a kind this tool deploys, so it has no document to delete", kind)
 }
 
 // credentialsSecret is the credentials Secret the pod mounts, and whether the
 // tool renders it: one the operator manages (secrets.credentials.existing) is
-// mounted whatever the config holds; the tool's own is built, and mounted, only
-// when the config references a credential (usesCredentials). The name is "" when
-// nothing is mounted.
+// never rendered and is mounted per key the config references; the tool's own
+// is built, and mounted, only when the config references a credential
+// (usesCredentials). The name is "" when the tool's own is not built.
 func credentialsSecret(in Input) (name string, created bool) {
 	name, own := in.Kube.CredentialsSecretName()
 	if !own {
@@ -487,361 +667,6 @@ func credentialsSecret(in Input) (name string, created bool) {
 // resolved values, or the model's credentials when none were resolved.
 func usesCredentials(in Input) bool {
 	return len(in.CredKVs) > 0 || (in.Instance.Model != nil && len(in.Instance.Model.Secrets) > 0)
-}
-
-// nameOnly emits an object by kind and name alone: what Teardown hands
-// `kubectl delete`, which needs nothing else, so remove never resolves the
-// values a Secret holds. ns is left out when empty: a PersistentVolume has
-// none.
-func nameOnly(w *yw, kind, name, ns string) {
-	api := "v1"
-	if kind == "Deployment" {
-		api = "apps/v1"
-	}
-	w.Line(0, "apiVersion: "+api)
-	w.Line(0, "kind: "+kind)
-	w.Line(0, "metadata:")
-	w.Line(2, "name: "+name)
-	if ns != "" {
-		w.Line(2, "namespace: "+ns)
-	}
-}
-
-// renderConfigMap emits the ConfigMap embedding the application.yml, the
-// status script (always present, so the operator can exec it inside the
-// container regardless of leader-election mode) and, when syslog is
-// configured, the shared logback-spring.xml.
-func renderConfigMap(w *yw, cmName, ns, appYAML, statusScript string, sys *spec.Syslog) {
-	w.Line(0, "apiVersion: v1")
-	w.Line(0, "kind: ConfigMap")
-	w.Line(0, "metadata:")
-	w.Line(2, "name: "+cmName)
-	w.Line(2, "namespace: "+ns)
-	w.Line(0, "data:")
-	w.Line(2, "application.yml: |")
-	for _, ln := range yamlwriter.SplitLines(appYAML) {
-		if ln == "" {
-			w.Raw("\n")
-		} else {
-			w.Line(4, ln)
-		}
-	}
-	if sys != nil {
-		w.Line(2, logback.FileName+": |")
-		for _, ln := range yamlwriter.SplitLines(logback.XML(sys.Protocol)) {
-			if ln == "" {
-				w.Raw("\n")
-			} else {
-				w.Line(4, ln)
-			}
-		}
-	}
-	w.Line(2, "status: |")
-	for _, ln := range yamlwriter.SplitLines(statusScript) {
-		if ln == "" {
-			w.Raw("\n")
-		} else {
-			w.Line(4, ln)
-		}
-	}
-}
-
-func renderDeployment(w *yw, in Input, inst Instance, ns, credRef string, hasStores bool, mgmtPort int) {
-	k := in.Kube
-	name := inst.Name
-	cmName := inst.Name + "-config"
-	w.Line(0, "apiVersion: apps/v1")
-	w.Line(0, "kind: Deployment")
-	w.Line(0, "metadata:")
-	w.Line(2, "name: "+name)
-	w.Line(2, "namespace: "+ns)
-	w.Line(0, "spec:")
-	w.Line(2, "replicas: "+strconv.Itoa(k.ReplicaCount()))
-	w.Line(2, "selector:")
-	w.Line(4, "matchLabels:")
-	// app only: a selector must be immutable for the life of the Deployment, and
-	// the role label below changes with the actuator-reported leader, not with
-	// anything the selector could pin.
-	w.Line(6, "app: "+name)
-	w.Line(2, "template:")
-	w.Line(4, "metadata:")
-	w.Line(6, "labels:")
-	w.Line(8, "app: "+name)
-	mode := leaderMode(in.Defaults)
-	w.Line(8, spec.LabelModeKey+": "+mode)
-	// active_standby gets no role label: which pod is currently active is only
-	// knowable at runtime from the actuator, which is exactly what the status
-	// script (rendered into the ConfigMap above) execs to answer. standalone
-	// and active_active are both statically "active" -- there is no standby to
-	// distinguish from.
-	if mode == spec.LeaderStandalone || mode == spec.LeaderActiveActive {
-		w.Line(8, spec.LabelRoleKey+": "+spec.LabelRoleActive)
-	}
-	w.Line(4, "spec:")
-	// The connector never calls the Kubernetes API, and an automounted service
-	// account token would land under a /run/secrets tree the configtree import
-	// also reads -- turning the token into stray connector properties.
-	w.Line(6, "automountServiceAccountToken: false")
-	// The kubelet, not the connector, consumes this -- it is how the image is
-	// pulled at all from a registry that needs credentials. Emitted for a
-	// created and an existing Secret alike; only rendering the Secret differs.
-	if ip := in.ImagePull; ip != nil && ip.Name != "" {
-		w.Line(6, "imagePullSecrets:")
-		w.Line(8, "- name: "+ip.Name)
-	}
-	// Static /etc/hosts entries, in the shape the pod spec takes them. Validated
-	// before it gets here (an IP literal and DNS-1123 names), so the values need
-	// only the quoting a YAML scalar wants. host-gateway is docker and podman
-	// only (validate refuses it, every other command leaves it out without a
-	// word), so it is skipped here, and a list holding nothing else writes no
-	// block.
-	var aliases []spec.ExtraHost
-	for _, h := range inst.ExtraHosts {
-		if h.IP != spec.HostGateway {
-			aliases = append(aliases, h)
-		}
-	}
-	if len(aliases) > 0 {
-		w.Line(6, "hostAliases:")
-		for _, h := range aliases {
-			w.Line(8, `- ip: "`+h.IP+`"`)
-			w.Line(10, "hostnames:")
-			for _, name := range h.Hostnames {
-				w.Line(12, `- "`+name+`"`)
-			}
-		}
-	}
-	// The labels a node must carry to run the pod. Keys are sorted so an
-	// unchanged selector renders the same manifest on every run, and a key or
-	// value YAML would read as a boolean or number ("true", "2") is quoted, so
-	// the API gets the string a label is.
-	if sel := k.Placement.NodeSelector; len(sel) > 0 {
-		keys := make([]string, 0, len(sel))
-		for k := range sel {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		w.Line(6, "nodeSelector:")
-		for _, k := range keys {
-			w.Line(8, consolidate.QuoteScalar(k)+": "+consolidate.QuoteScalar(sel[k]))
-		}
-	}
-	renderTolerations(w, k.Placement.Tolerations)
-	renderAffinity(w, k.Placement.Spread, &k.Placement.Affinity, name)
-	renderPodSecurity(w, inst.RunAs)
-	lb := in.Kube.Libs
-	if lb != nil && lb.Download != nil {
-		d := lb.Download
-		cmds := make([]string, 0, len(d.URLs))
-		for _, u := range d.URLs {
-			cmds = append(cmds, "wget -O '/libs/"+spec.BaseName(u)+"' '"+u+"'")
-		}
-		w.Line(6, "initContainers:")
-		w.Line(8, "- name: libs-download")
-		w.Line(10, "image: "+d.ImageText())
-		w.Line(10, `command: ["sh", "-c", `+strconv.Quote(strings.Join(cmds, " && "))+`]`)
-		w.Line(10, "volumeMounts:")
-		w.Line(12, "- name: libs")
-		w.Line(14, "mountPath: /libs")
-		renderContainerSecurity(w, 10)
-	}
-	w.Line(6, "containers:")
-	w.Line(8, "- name: "+spec.ConnectorContainerName)
-	w.Line(10, "image: "+inst.Image)
-	renderContainerSecurity(w, 10)
-	w.Line(10, "ports:")
-	w.Line(12, "- name: management")
-	w.Line(14, "containerPort: "+strconv.Itoa(mgmtPort))
-	// env: guarded as a whole, because every entry under it is optional now that
-	// the timezone is a top-level key rather than a required per-platform one --
-	// an unguarded "env:" with nothing beneath it is a null, not an empty list.
-	sys := in.Syslog
-	tool, jdk := spec.JavaEnv(inst.Model.MQTLS, inst.JavaOptions)
-	if inst.Timezone != "" || tool != "" || jdk != "" || sys != nil {
-		w.Line(10, "env:")
-	}
-	if inst.Timezone != "" {
-		w.Line(12, "- name: TZ")
-		w.Line(14, "value: "+inst.Timezone)
-	}
-	if tool != "" {
-		w.Line(12, "- name: JAVA_TOOL_OPTIONS")
-		w.Line(14, "value: "+envValueQuote(tool))
-	}
-	if jdk != "" {
-		w.Line(12, "- name: JDK_JAVA_OPTIONS")
-		w.Line(14, "value: "+envValueQuote(jdk))
-	}
-	if sys != nil {
-		w.Line(12, "- name: LOGGING_SYSLOG_APPNAME")
-		w.Line(14, "value: "+name)
-		w.Line(12, "- name: LOGGING_SYSLOG_HOST")
-		w.Line(14, "value: "+sys.Host)
-		w.Line(12, "- name: LOGGING_SYSLOG_PORT")
-		w.Line(14, `value: "`+strconv.Itoa(sys.Port)+`"`)
-	}
-	// volumeMounts
-	w.Line(10, "volumeMounts:")
-	if credRef != "" {
-		// Credentials are mounted as one file per key, which the connector reads
-		// through its configtree import -- never injected as environment
-		// variables, where any child process or crash dump would see them.
-		w.Line(12, "- name: secrets")
-		w.Line(14, "mountPath: "+SecretsMountPath)
-		w.Line(14, "readOnly: true")
-	}
-	w.Line(12, "- name: config")
-	w.Line(14, "mountPath: /app/external/spring/config/application.yml")
-	w.Line(14, "subPath: application.yml")
-	w.Line(14, "readOnly: true")
-	if in.Syslog != nil {
-		w.Line(12, "- name: config")
-		w.Line(14, "mountPath: "+logback.ContainerPath)
-		w.Line(14, "subPath: "+logback.FileName)
-		w.Line(14, "readOnly: true")
-	}
-	if hasStores {
-		w.Line(12, "- name: stores")
-		w.Line(14, "mountPath: "+tls.MountDir)
-		w.Line(14, "readOnly: true")
-	}
-	if lb != nil {
-		w.Line(12, "- name: libs")
-		w.Line(14, "mountPath: /app/external/libs")
-		w.Line(14, "readOnly: true")
-	}
-	// The status script is a sibling of the libs/spring/classpath mounts rather
-	// than nested inside one, so no ordering between them matters any more. The
-	// subPath is the ConfigMap key, which is unrelated to the container path.
-	w.Line(12, "- name: config")
-	w.Line(14, "mountPath: "+statusscript.ContainerPath)
-	w.Line(14, "subPath: status")
-	w.Line(14, "readOnly: true")
-	// Liveness stays a tcpSocket probe: it decides whether kubelet restarts the
-	// container, and a connector whose downstream is slow or flapping must not
-	// be restarted for it -- "the actuator port answers" is the right bar.
-	w.Line(10, "livenessProbe:")
-	w.Line(12, "tcpSocket:")
-	w.Line(14, "port: "+strconv.Itoa(mgmtPort))
-	w.Line(12, "initialDelaySeconds: 30")
-	w.Line(12, "periodSeconds: 15")
-	// Readiness runs the same --health check the compose and quadlet artifacts
-	// run, so READY means the connector reports itself UP rather than merely
-	// that its port is open, and the verdict means the same thing on all three
-	// platforms. The script is mounted just above, and is never executable, so
-	// it is passed to a shell rather than run directly.
-	//
-	// The cadence stays the probe's own rather than the engine healthcheck
-	// constants: readiness gates every rollout, and the engines' slower
-	// interval would drag one out. timeoutSeconds has to be spelled out
-	// because kubernetes defaults it to 1s, which an HTTP round trip plus a
-	// shell will lose.
-	w.Line(10, "readinessProbe:")
-	w.Line(12, "exec:")
-	w.Line(14, "command:")
-	w.Line(16, "- "+statusscript.HealthShell)
-	w.Line(16, "- "+statusscript.ContainerPath)
-	w.Line(16, "- "+statusscript.HealthArg)
-	w.Line(12, "initialDelaySeconds: 15")
-	w.Line(12, "periodSeconds: 10")
-	w.Line(12, "timeoutSeconds: 5")
-	w.Line(12, "failureThreshold: 3")
-	// resources
-	renderResources(w, k.Resources)
-	// volumes
-	w.Line(6, "volumes:")
-	w.Line(8, "- name: config")
-	w.Line(10, "configMap:")
-	w.Line(12, "name: "+cmName)
-	if credRef != "" {
-		w.Line(8, "- name: secrets")
-		w.Line(10, "secret:")
-		w.Line(12, "secretName: "+credRef)
-		w.Line(12, "defaultMode: 0400")
-	}
-	// The stores: one projected volume over the tool's stores Secret and every
-	// operator Secret a store names, each item mounted under the store's name.
-	// defaultMode 0400 as the credentials volume: fsGroup (the runAs gid)
-	// makes each file 0440 and readable by the connector.
-	if hasStores {
-		w.Line(8, "- name: stores")
-		w.Line(10, "projected:")
-		w.Line(12, "defaultMode: 0400")
-		w.Line(12, "sources:")
-		for _, src := range storeSources(in) {
-			w.Line(14, "- secret:")
-			w.Line(18, "name: "+src.secret)
-			w.Line(18, "items:")
-			for _, it := range src.items {
-				w.Line(20, "- key: "+strconv.Quote(it.key))
-				w.Line(22, "path: "+it.path)
-			}
-		}
-	}
-	if lb != nil {
-		w.Line(8, "- name: libs")
-		switch {
-		case lb.PVC != nil && lb.PVC.Existing != "":
-			w.Line(10, "persistentVolumeClaim:")
-			w.Line(12, "claimName: "+lb.PVC.Existing)
-		case lb.PVC != nil && lb.PVC.Create != nil:
-			w.Line(10, "persistentVolumeClaim:")
-			w.Line(12, "claimName: "+in.Kube.LibsPVCName())
-		case lb.Download != nil && lb.Download.PVC != "":
-			w.Line(10, "persistentVolumeClaim:")
-			w.Line(12, "claimName: "+lb.Download.PVC)
-		default:
-			w.Line(10, "emptyDir: {}")
-		}
-	}
-}
-
-func renderResources(w *yw, r spec.KubeResources) {
-	if r.CPU == "" && r.Memory == "" {
-		return
-	}
-	w.Line(10, "resources:")
-	// requests and limits are set identically (guaranteed QoS).
-	for _, kind := range []string{"requests", "limits"} {
-		w.Line(12, kind+":")
-		if r.CPU != "" {
-			w.Line(14, "cpu: "+quoteRes(r.CPU))
-		}
-		if r.Memory != "" {
-			w.Line(14, "memory: "+quoteRes(r.Memory))
-		}
-	}
-}
-
-// renderService writes the Service with one entry per kubernetes.service.ports
-// entry: its name, or management for the one unnamed entry a single-port
-// Service may have, as the Service was always written; its port; and its
-// targetPort, or the port when unset. The type and the protocol are checked now
-// and written by the module's renderer (step 2 of the adoption round); until
-// then Kubernetes reads the absent keys as ClusterIP and TCP.
-func renderService(w *yw, name, ns string, ports []envblock.ServicePort) {
-	w.Line(0, "apiVersion: v1")
-	w.Line(0, "kind: Service")
-	w.Line(0, "metadata:")
-	w.Line(2, "name: "+name)
-	w.Line(2, "namespace: "+ns)
-	w.Line(0, "spec:")
-	w.Line(2, "selector:")
-	w.Line(4, "app: "+name)
-	w.Line(2, "ports:")
-	for _, p := range ports {
-		portName := p.Name
-		if portName == "" {
-			portName = "management"
-		}
-		target := p.TargetPort
-		if target == 0 {
-			target = p.Port
-		}
-		w.Line(4, "- name: "+portName)
-		w.Line(6, "port: "+strconv.Itoa(p.Port))
-		w.Line(6, "targetPort: "+strconv.Itoa(target))
-	}
 }
 
 // ManagementPort returns the effective management port from Defaults.
@@ -869,7 +694,7 @@ func Written(in Input) []nsgate.Object {
 		case o.Kind != "Secret":
 		case o.Name == storesName && len(in.Stores) == 0:
 			continue
-		case o.Name == pullName && (in.ImagePull == nil || in.ImagePull.DockerConfigJSON == ""):
+		case o.Name == pullName && (in.ImagePull == nil || !in.ImagePull.Build):
 			continue
 		}
 		out = append(out, o)

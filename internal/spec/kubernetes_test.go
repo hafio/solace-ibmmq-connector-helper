@@ -2,7 +2,6 @@ package spec
 
 import (
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/envblock"
@@ -151,8 +150,8 @@ func TestParseEnvKubernetesFull(t *testing.T) {
 	if k.SecurityContext != (envblock.SecurityContext{RunAsUser: "1000", FSGroup: "2000"}) {
 		t.Errorf("securityContext = %+v", k.SecurityContext)
 	}
-	if id, err := k.RunAsID(); err != nil || id != (RunAsID{UID: 1000, GID: 3000}) {
-		t.Errorf("RunAsID() = %+v, %v; want the container pair 1000:3000", id, err)
+	if k.ContainerSecurity.ContainerSecurity != (envblock.ContainerSecurity{RunAsUser: "1000", RunAsGroup: "3000"}) {
+		t.Errorf("containerSecurity = %+v", k.ContainerSecurity.ContainerSecurity)
 	}
 }
 
@@ -223,37 +222,6 @@ func TestTolerationEmpty(t *testing.T) {
 		if tol.Empty() {
 			t.Errorf("%+v reported empty", tol)
 		}
-	}
-}
-
-// TestKubernetesRunAsID pins the one identity the Deployment runs as until the
-// module's renderer writes the pod and the container apart: the container
-// pair, the default ids when both are unset, the image's own user when the pair
-// says default (or leaves one id unset beside it), and an error for a pair that
-// does not parse -- which validate has reported first.
-func TestKubernetesRunAsID(t *testing.T) {
-	for _, c := range []struct {
-		name, user, group string
-		want              RunAsID
-		err               string
-	}{
-		{"both unset", "", "", RunAsID{UID: 1000, GID: 0}, ""},
-		{"both default", RunAsDefault, RunAsDefault, RunAsID{Image: true}, ""},
-		{"default beside unset", RunAsDefault, "", RunAsID{Image: true}, ""},
-		{"stated pair", "2000", "3000", RunAsID{UID: 2000, GID: 3000}, ""},
-		{"a uid that does not parse", "abc", "0", RunAsID{}, `the uid "abc" is not a decimal number`},
-		{"a half-stated pair", "2000", "", RunAsID{}, "the gid is empty"},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			k := &Kubernetes{ContainerSecurity: ContainerSecurity{ContainerSecurity: envblock.ContainerSecurity{RunAsUser: c.user, RunAsGroup: c.group}}}
-			got, err := k.RunAsID()
-			switch {
-			case c.err == "" && (err != nil || got != c.want):
-				t.Errorf("RunAsID() = %+v, %v; want %+v", got, err, c.want)
-			case c.err != "" && (err == nil || !strings.Contains(err.Error(), c.err)):
-				t.Errorf("RunAsID() error = %v, want it to contain %q", err, c.err)
-			}
-		})
 	}
 }
 
@@ -410,25 +378,23 @@ func TestCreatedNames(t *testing.T) {
 }
 
 // TestLibsDownloadImage pins the download image: the module's image block as
-// written, or busybox:1.37 when none of its keys is stated, written the way the
-// initContainer's image: line takes it.
+// written, or busybox:1.37 when none of its keys is stated. The module writes
+// it as the init container's image (TestRenderLibsDownload).
 func TestLibsDownloadImage(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		img  envblock.ImageRef
-		want string
+		want envblock.ImageRef
 	}{
-		{"unset", envblock.ImageRef{}, "busybox:1.37"},
-		{"a mirror", envblock.ImageRef{Registry: "registry.internal:5000", Name: "tools/busybox", Tag: "1.36"}, "registry.internal:5000/tools/busybox:1.36"},
-		{"a digest", envblock.ImageRef{Name: "busybox", Tag: "sha256:abc123"}, "busybox@sha256:abc123"},
+		{"unset", envblock.ImageRef{}, envblock.ImageRef{Name: "busybox", Tag: "1.37"}},
+		{"a mirror", envblock.ImageRef{Registry: "registry.internal:5000", Name: "tools/busybox", Tag: "1.36"},
+			envblock.ImageRef{Registry: "registry.internal:5000", Name: "tools/busybox", Tag: "1.36"}},
+		{"a digest", envblock.ImageRef{Name: "busybox", Tag: "sha256:abc123"}, envblock.ImageRef{Name: "busybox", Tag: "sha256:abc123"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			d := &LibsDownload{Image: c.img}
-			if got := d.ImageText(); got != c.want {
-				t.Errorf("ImageText() = %q, want %q", got, c.want)
-			}
-			if c.img != (envblock.ImageRef{}) && d.ImageRef() != c.img {
-				t.Errorf("ImageRef() = %+v, want the written %+v", d.ImageRef(), c.img)
+			if got := d.ImageRef(); got != c.want {
+				t.Errorf("ImageRef() = %+v, want %+v", got, c.want)
 			}
 		})
 	}
@@ -441,8 +407,8 @@ func TestLibsDownloadImage(t *testing.T) {
         name: tools/busybox
         tag: "1.36"
 `)
-	if got := k.Libs.Download.ImageText(); got != "registry.internal/tools/busybox:1.36" {
-		t.Errorf("parsed download image = %q", got)
+	if got, want := k.Libs.Download.ImageRef(), (envblock.ImageRef{Registry: "registry.internal", Name: "tools/busybox", Tag: "1.36"}); got != want {
+		t.Errorf("parsed download image = %+v, want %+v", got, want)
 	}
 }
 

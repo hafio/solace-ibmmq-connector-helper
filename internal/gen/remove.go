@@ -31,9 +31,10 @@ type KubernetesRemoval struct {
 }
 
 // Manifest is the delete manifest: every object by kind and name alone
-// (deploy.Teardown).
-func (r KubernetesRemoval) Manifest() string {
-	return deploy.Teardown(r.Namespace, r.Objects, r.PV)
+// (deploy.Refs, written by the module's kubernetes.Manifest.Refs). The error
+// is a name the module refuses to write.
+func (r KubernetesRemoval) Manifest() (string, error) {
+	return deploy.Refs(r.Namespace, r.Objects, r.PV)
 }
 
 // KubernetesRemoveSet derives the kubernetes objects deploy builds from the keys

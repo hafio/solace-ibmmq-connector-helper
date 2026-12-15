@@ -1,14 +1,21 @@
-// Package dockergen renders a docker-compose.yml for the Solace PubSub+
-// Connector for IBM MQ. It is pure: no os/exec, no filesystem, no globals, no
-// network -- the caller resolves credentials to their stable names and
-// stores/libs to host bind mounts, then this package just builds the compose
-// string.
+// Package dockergen builds the docker-compose.yml for the Solace PubSub+
+// Connector for IBM MQ through the shared module's compose renderer: one
+// workload.Spec from the module's docker keys (spec.DockerSet), then the tool's
+// own parts, written by compose.File.Render. It is pure: no os/exec, no
+// filesystem, no globals, no network -- the caller resolves credentials to their
+// stable names and stores/libs to host bind mounts, then this package fills the
+// description and the module writes the file, holding every value to compose's
+// grammar first. Teardown, the file remove hands compose, stays the tool's own:
+// the module has no project-only form.
 package dockergen
 
 import (
 	"strconv"
+	"time"
 
 	"github.com/hafio/go-deploy-utility/containerart/compose"
+	"github.com/hafio/go-deploy-utility/containerart/workload"
+	"github.com/hafio/go-deploy-utility/containerart/writer"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/logback"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/statusscript"
@@ -16,24 +23,17 @@ import (
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/yamlwriter"
 )
 
-// Instance is the connector: its compose service name and rendered config.
+// Instance is the connector's rendered config: what the service carries beside
+// the module's docker keys.
 type Instance struct {
-	Name         string // service/container name
-	Image        string // the reference to pull, from the top-level image: block
-	Timezone     string // container TZ, from the top-level timezone: key
 	AppYAML      string // the rendered application.yml (has a trailing newline)
 	MQTLS        bool   // when true, add JAVA_TOOL_OPTIONS for IBM cipher mappings
 	StatusScript string // the rendered status script, inlined as a second compose config
-	LeaderMode   string // effective leader-election mode; empty means standalone (normalized in the renderer)
+	LeaderMode   string // effective leader-election mode; empty means standalone
 
 	// JavaOptions is the top-level javaOptions: block, nil when absent. It is
 	// merged with the MQTLS flag by spec.JavaEnv, as on every platform.
 	JavaOptions *spec.JavaOptions
-	// ExtraHosts is the top-level extraHosts: list, nil when absent.
-	ExtraHosts []spec.ExtraHost
-	// RunAs is the identity the container runs as, from docker.runAs. Its
-	// zero value is root, so the caller always sets it.
-	RunAs spec.RunAsID
 }
 
 // Mount is one read-only bind mount (host path -> container path).
@@ -63,12 +63,24 @@ const StoresDigestVar = "_GEN_TLS_STORES_SHA256"
 // operator credential can collide with it.
 const DeployDigestVar = "_GEN_DEPLOY_SHA256"
 
+// TmpDir is the writable directory a read-only root keeps, as a tmpfs: the
+// connector, a Spring Boot application, creates its web server's work
+// directory there at start, and the documented heap-dump path points there.
+const TmpDir = "/tmp"
+
 // Input is everything the compose renderer needs. The caller resolves stores/libs
 // to host bind mounts and reduces credentials to their stable names before
 // calling.
 type Input struct {
-	Docker   *spec.Docker
-	Instance Instance
+	// Image, Timezone and ExtraHosts are the top-level image, timezone and
+	// extraHosts keys, which every platform shares; Docker is the docker
+	// section. Together they are the module's docker set (spec.DockerSet), with
+	// the tool's defaults filled.
+	Image      *spec.Image
+	Timezone   string
+	ExtraHosts []spec.ExtraHost
+	Docker     *spec.Docker
+	Instance   Instance
 	// Syslog is the top-level logging.syslog block, nil when absent. Compose can
 	// inline file content, so the logback config it implies is a third configs
 	// entry rather than a file on disk.
@@ -85,47 +97,45 @@ type Input struct {
 	Digest bool
 }
 
-// yw is the indentation-aware line writer used by every renderer here.
-type yw = yamlwriter.Writer
-
-// Render returns the full docker-compose.yml. The application.yml and the
-// status script are each inlined via their own compose top-level configs entry
-// with content:, mounted into the service at /app/external/spring/config/application.yml
-// and statusscript.ContainerPath respectively.
-//
-// Every name written here -- the project, the service, the container and each
-// config and secret -- goes through compose.Quote, so a name YAML would read as
-// a boolean or a number stays the string the operator wrote.
-func Render(in Input) string {
-	w := &yw{}
-
-	// Omitted when empty, like every other optional line here, so a caller that
-	// builds a spec.Docker without going through ParseEnv renders as before.
-	if in.Docker.ProjectName != "" {
-		w.Line(0, "name: "+compose.Quote(in.Docker.ProjectName))
+// Render returns the full docker-compose.yml, written by the module
+// (compose.File.Render) from the docker set's workload.Spec and the tool's own
+// parts: the identity, the le-mode and role labels, the stores digest label
+// when a store is selected and the deploy digest label always, the Java and
+// syslog environment, the credentials and created stores as secrets, the
+// application.yml, the status script, the logback config and the stores
+// script as inline configs, the store and libs bind mounts, the healthcheck,
+// and the entrypoint, command and tmpfs extras. The error is the first problem
+// of the docker set, or every problem the renderer found, joined; nothing
+// partial is returned.
+func Render(in Input) (string, error) {
+	set := spec.DockerSet(in.Image, in.Timezone, in.ExtraHosts, in.Docker)
+	s, err := set.Spec()
+	if err != nil {
+		return "", err
 	}
-	w.Line(0, "services:")
-	renderService(w, in, in.Instance)
-
-	w.Line(0, "configs:")
-	renderContentConfig(w, in.Instance.Name+"-app", in.Instance.AppYAML)
-	renderContentConfig(w, in.Instance.Name+"-status", in.Instance.StatusScript)
-	if in.Syslog != nil {
-		renderContentConfig(w, in.Instance.Name+"-logback", logback.XML(in.Syslog.Protocol))
+	inst := in.Instance
+	s.Identity = spec.Owner(s.Name, "")
+	s.Labels = spec.LeaderLabels(inst.LeaderMode)
+	// Left for compose to interpolate from deploy's environment: the stores
+	// are not in this file, so their digest cannot be either. The :- default
+	// keeps a hand-run compose up silent, with an empty label.
+	if in.Digest {
+		s.Labels = append(s.Labels, workload.Label{Key: spec.LabelStoresDigestKey, Var: StoresDigestVar})
 	}
-	if len(in.Created) > 0 {
-		renderContentConfig(w, in.Instance.Name+"-stores-init", storescript.Render())
+	// Always present, stores or not: it is what makes compose notice a rotated
+	// credential, whose value is not part of the service's configuration.
+	s.Digest = workload.DigestLabel{Key: spec.LabelDeployDigestKey, EnvVar: DeployDigestVar}
+	s.Env = spec.ContainerEnv(s.Name, inst.MQTLS, inst.JavaOptions, in.Syslog)
+	s.Secrets = secretList(in)
+	s.Configs = configList(in, s.Name)
+	s.Mounts = mountList(in)
+	s.Health = health()
+	f := compose.File{Project: set.Docker.ProjectName, Service: s, Extra: extras(in, s)}
+	out, err := f.Render()
+	if err != nil {
+		return "", err
 	}
-
-	// The top-level secrets map. Each entry uses compose's environment
-	// provider, so the value is read from the environment `docker compose`
-	// itself runs with -- it is never written to a file by this tool, and never
-	// appears in the compose document. Requires Docker Compose v2.23.1 or
-	// newer. Where each one lands in the container is the service's business;
-	// see renderService.
-	w.Raw(compose.TopSecrets(secretList(in)))
-
-	return w.String()
+	return string(out), nil
 }
 
 // teardownImage is the image Teardown's one service names. compose takes no
@@ -138,9 +148,10 @@ const teardownImage = "scratch"
 // finds the container by its project and service and removes it with the
 // project's network; the configs and secrets the deployed file declares are
 // content and environment, which leave nothing on the engine to remove, so this
-// file declares none and down reads no credential.
+// file declares none and down reads no credential. It stays the tool's own:
+// the module's compose renderer writes only a full, checked service.
 func Teardown(d *spec.Docker) string {
-	w := &yw{}
+	w := &yamlwriter.Writer{}
 	if d.ProjectName != "" {
 		w.Line(0, "name: "+compose.Quote(d.ProjectName))
 	}
@@ -156,209 +167,110 @@ func Teardown(d *spec.Docker) string {
 // spec.SecretsMountPath/<name> where the connector's configtree import reads it
 // as a property, then the created stores, each encoded under its store name in
 // spec.EncodedStoresMountPath for the storescript to decode. Every secret is
-// read from the environment variable of its own name.
-func secretList(in Input) []compose.Secret {
-	var out []compose.Secret
+// read from the environment variable of its own name, never written to a file:
+// compose's environment provider takes it from the environment `docker
+// compose` runs with. The targets are absolute because the short form mounts
+// at compose's own /run/secrets, the directory spec.SecretsMountPath exists to
+// stay off.
+func secretList(in Input) []workload.Secret {
+	var out []workload.Secret
 	for _, n := range in.Secrets {
-		out = append(out, compose.Secret{Name: n, Target: spec.SecretsMountPath + "/" + n, EnvVar: n})
+		out = append(out, workload.Secret{Name: n, Target: spec.SecretsMountPath + "/" + n, EnvVar: n})
 	}
 	for _, c := range in.Created {
-		out = append(out, compose.Secret{Name: c.Secret, Target: spec.EncodedStoresMountPath + "/" + c.Name, EnvVar: c.Secret})
+		out = append(out, workload.Secret{Name: c.Secret, Target: spec.EncodedStoresMountPath + "/" + c.Name, EnvVar: c.Secret})
 	}
 	return out
 }
 
-// renderService emits the service block: image, container name, labels, and
-// the conditional restart / ports / environment / secrets / configs / volumes
-// sub-blocks. A sub-block whose contents would be empty is omitted entirely so
-// no dangling key with a null value is produced.
-func renderService(w *yw, in Input, inst Instance) {
-	d := in.Docker
-	w.Line(2, compose.Quote(inst.Name)+":")
-	w.Line(4, "image: "+inst.Image)
-	w.Line(4, "container_name: "+compose.Quote(inst.Name))
-	// A service carrying created stores starts through the storescript, which
-	// decodes them and then execs the image's own command, handed over here --
-	// setting entrypoint: drops the image's CMD too.
-	if len(in.Created) > 0 {
-		w.Line(4, "entrypoint: "+compose.FlowList([]string{storescript.Shell, storescript.ContainerPath}))
-		w.Line(4, "command: "+compose.FlowList(storescript.Command()))
+// configList is the service's inline configs: the application.yml and the
+// status script always, the logback config when syslog is configured, and the
+// stores script when the service carries created stores. None of the targets
+// is nested inside a bind mount, so the engine's mount order between configs
+// and volumes cannot shadow one. The module doubles every '$' in the content,
+// so neither the status script's shell nor application.yml's placeholders are
+// interpolated by compose.
+func configList(in Input, name string) []workload.Config {
+	out := []workload.Config{
+		{Name: name + "-app", Target: statusscript.ConfigPath, Content: in.Instance.AppYAML},
+		{Name: name + "-status", Target: statusscript.ContainerPath, Content: in.Instance.StatusScript},
 	}
-	// labels: le-mode is always set; role: active only for standalone and
-	// active_active -- an active_standby role is only knowable live from the
-	// actuator, so it is never asserted statically here.
-	mode := inst.LeaderMode
-	if mode == "" {
-		mode = spec.LeaderStandalone
-	}
-	w.Line(4, "labels:")
-	w.Line(6, spec.LabelModeKey+": "+mode)
-	if mode == spec.LeaderStandalone || mode == spec.LeaderActiveActive {
-		w.Line(6, spec.LabelRoleKey+": "+spec.LabelRoleActive)
-	}
-	// Left for compose to interpolate from deploy's environment: the stores
-	// are not in this file, so their digest cannot be either. The :- default
-	// keeps a hand-run compose up silent, with an empty label.
-	if in.Digest {
-		w.Line(6, spec.LabelStoresDigestKey+": ${"+StoresDigestVar+":-}")
-	}
-	// Always present, stores or not: it is what makes compose notice a rotated
-	// credential, whose value is not part of the service's configuration.
-	w.Line(6, spec.LabelDeployDigestKey+": ${"+DeployDigestVar+":-}")
-	if d.Restart != "" {
-		w.Line(4, "restart: "+d.Restart)
-	}
-	// Identity and privileges are stated, never inherited. The image declares
-	// no USER, so without user: the connector would run as root -- host root,
-	// since docker runs it without a user namespace. runAs: default leaves out
-	// the user: line alone; the rest of the posture holds either way, and the
-	// connector needs no capability (it binds an unprivileged port).
-	if !inst.RunAs.Image {
-		w.Line(4, "user: "+compose.Quote(inst.RunAs.String()))
-	}
-	w.Raw(compose.Posture)
-	// Resource limits, each only when set. The values are held to a number
-	// grammar before they get here (validate's checkContainerResources); cpus is
-	// a bare number in compose, the others are strings.
-	if d.Resources.Memory != "" {
-		w.Line(4, "mem_limit: "+compose.Quote(d.Resources.Memory))
-	}
-	if d.Resources.CPU != "" {
-		w.Line(4, "cpus: "+d.Resources.CPU)
-	}
-	if d.Resources.CPUSet != "" {
-		w.Line(4, "cpuset: "+compose.Quote(d.Resources.CPUSet))
-	}
-	if len(d.Network.Ports) > 0 {
-		w.Line(4, "ports:")
-		for _, p := range d.Network.Ports {
-			w.Line(6, "- "+compose.Quote(spec.PortText(p)))
-		}
-	}
-	// One host:ip item per hostname. The first colon is the separator, so a bare
-	// IPv6 address (h:::1) survives, which the host=ip spelling would need a
-	// newer Compose for.
-	if len(inst.ExtraHosts) > 0 {
-		w.Line(4, "extra_hosts:")
-		for _, h := range inst.ExtraHosts {
-			for _, name := range h.Hostnames {
-				w.Line(6, "- "+compose.Quote(name+":"+h.IP))
-			}
-		}
-	}
-	// environment: TZ only when set, each JVM options variable only when it has
-	// something in it -- the MQ TLS flag, the operator's javaOptions, or both.
-	// Omit the whole key when nothing applies.
-	tool, jdk := spec.JavaEnv(inst.MQTLS, inst.JavaOptions)
-	if inst.Timezone != "" || tool != "" || jdk != "" || in.Syslog != nil {
-		w.Line(4, "environment:")
-		if inst.Timezone != "" {
-			w.Line(6, "TZ: "+compose.Quote(inst.Timezone))
-		}
-		if tool != "" {
-			w.Line(6, "JAVA_TOOL_OPTIONS: "+compose.Quote(tool))
-		}
-		if jdk != "" {
-			w.Line(6, "JDK_JAVA_OPTIONS: "+compose.Quote(jdk))
-		}
-		// The logback config reads host/port/appname from these at runtime, the
-		// same three the kubernetes Deployment sets.
-		if s := in.Syslog; s != nil {
-			w.Line(6, "LOGGING_SYSLOG_APPNAME: "+compose.Quote(inst.Name))
-			w.Line(6, "LOGGING_SYSLOG_HOST: "+compose.Quote(s.Host))
-			w.Line(6, "LOGGING_SYSLOG_PORT: "+compose.Quote(strconv.Itoa(s.Port)))
-		}
-	}
-	// secrets: long syntax, not the one-line `- name` form, because the short
-	// form mounts at compose's own /run/secrets/<name> with no way to say
-	// otherwise, and /run/secrets is exactly the directory this tool had to move
-	// off (see spec.SecretsMountPath). An absolute target is what compose takes
-	// instead. See secretList for where each one lands.
-	w.Raw(compose.ServiceSecrets(secretList(in)))
-	// configs: the inlined application.yml and status script, plus the logback
-	// config when syslog is configured.
-	// Neither target is nested inside a volume mount below, so the engine's
-	// mount order between configs and volumes cannot shadow either of them. That
-	// was not true while the status script lived under /app/external/libs, where
-	// a libs volume mounted over it (see statusscript.ContainerDir).
-	w.Line(4, "configs:")
-	w.Line(6, "- source: "+compose.Quote(inst.Name+"-app"))
-	w.Line(8, "target: /app/external/spring/config/application.yml")
-	w.Line(6, "- source: "+compose.Quote(inst.Name+"-status"))
-	w.Line(8, "target: "+statusscript.ContainerPath)
 	if in.Syslog != nil {
-		w.Line(6, "- source: "+compose.Quote(inst.Name+"-logback"))
-		w.Line(8, "target: "+logback.ContainerPath)
+		out = append(out, workload.Config{Name: name + "-logback", Target: logback.ContainerPath, Content: logback.XML(in.Syslog.Protocol)})
 	}
 	if len(in.Created) > 0 {
-		w.Line(6, "- source: "+compose.Quote(inst.Name+"-stores-init"))
-		w.Line(8, "target: "+storescript.ContainerPath)
-		// The decoded stores live in memory, owned by the identity the
-		// connector runs as and closed to everyone else; the existing stores
-		// bind-mounted below land inside it, the engine mounting the
-		// directory first.
-		opts := "mode=0700"
-		if !inst.RunAs.Image {
-			opts += ",uid=" + strconv.Itoa(inst.RunAs.UID) + ",gid=" + strconv.Itoa(inst.RunAs.GID)
-		}
-		w.Line(4, "tmpfs:")
-		w.Line(6, "- "+spec.DefaultStoresMountPath+":"+opts)
+		out = append(out, workload.Config{Name: name + "-stores-init", Target: storescript.ContainerPath, Content: storescript.Render()})
 	}
-	renderHealthcheck(w)
-	// volumes: stores first, then libs; omit the key when there are neither.
-	if len(in.Stores) > 0 || in.Libs != nil {
-		w.Line(4, "volumes:")
-		for _, s := range in.Stores {
-			w.Line(6, "- "+compose.Quote(s.Source+":"+s.Target+":ro"))
-		}
-		if in.Libs != nil {
-			w.Line(6, "- "+compose.Quote(in.Libs.Source+":"+in.Libs.Target+":ro"))
-		}
-	}
+	return out
 }
 
-// renderHealthcheck emits the service's healthcheck block: the status script
-// in its --health mode, which answers with an exit status instead of a report.
-// Without it the engine has no healthcheck to run and `status container`
-// reports n/a in the HEALTH column, since docker then populates no
-// .State.Health at all.
-//
-// It is emitted unconditionally because the status script's configs entry is
-// too (see renderService): compose always mounts the script, so the check can
-// always reach it. The test is the exec form rather than CMD-SHELL -- there is
-// no shell syntax here to need one, and the exec form cannot be reinterpreted
-// by compose's own interpolation.
-//
-// Deliberately no autoheal or restart behaviour hangs off this: the check
+// mountList is the service's read-only bind mounts: the existing stores, then
+// the libs directory.
+func mountList(in Input) []workload.Mount {
+	var out []workload.Mount
+	for _, m := range in.Stores {
+		out = append(out, workload.Mount{Source: m.Source, Target: m.Target})
+	}
+	if in.Libs != nil {
+		out = append(out, workload.Mount{Source: in.Libs.Source, Target: in.Libs.Target})
+	}
+	return out
+}
+
+// health is the service's healthcheck: the status script in its --health
+// mode, which answers with an exit status instead of a report, at the engines'
+// cadence (statusscript.HealthIntervalSeconds and the rest). Without it the
+// engine has no healthcheck to run and `status container` reports n/a in the
+// HEALTH column. The status script is always mounted, so the check can always
+// reach it. The test is the exec form: there is no shell syntax to need one.
+// Deliberately no autoheal or restart behaviour hangs off it: the check
 // reports, and what to do about an unhealthy instance stays the operator's
 // call.
-func renderHealthcheck(w *yw) {
-	w.Line(4, "healthcheck:")
-	w.Line(6, "test: "+compose.FlowList([]string{"CMD", statusscript.HealthShell, statusscript.ContainerPath, statusscript.HealthArg}))
-	w.Line(6, "interval: "+seconds(statusscript.HealthIntervalSeconds))
-	w.Line(6, "timeout: "+seconds(statusscript.HealthTimeoutSeconds))
-	w.Line(6, "retries: "+strconv.Itoa(statusscript.HealthRetries))
-	w.Line(6, "start_period: "+seconds(statusscript.HealthStartPeriodSeconds))
+func health() *workload.Health {
+	return &workload.Health{
+		Test:        []string{statusscript.HealthShell, statusscript.ContainerPath, statusscript.HealthArg},
+		Interval:    statusscript.HealthIntervalSeconds * time.Second,
+		Timeout:     statusscript.HealthTimeoutSeconds * time.Second,
+		Retries:     statusscript.HealthRetries,
+		StartPeriod: statusscript.HealthStartPeriodSeconds * time.Second,
+	}
 }
 
-// seconds spells a duration the way compose wants it.
-func seconds(n int) string { return strconv.Itoa(n) + "s" }
-
-// renderContentConfig emits one top-level configs entry inlining payload as a
-// block scalar under content: -- the application.yml and the status script are
-// both rendered through it. Blank lines are preserved as truly empty lines (no
-// indent, no trailing spaces), and every line goes through compose.Escape, which
-// says why: unescaped, the status script breaks the deploy and application.yml's
-// placeholders leak the credentials. The entries share one renderer so neither
-// can be left unescaped.
-func renderContentConfig(w *yw, name, payload string) {
-	w.Line(2, compose.Quote(name)+":")
-	w.Line(4, "content: |")
-	for _, ln := range yamlwriter.SplitLines(payload) {
-		if ln == "" {
-			w.Raw("\n")
-		} else {
-			w.Line(6, compose.Escape(ln))
-		}
+// extras are the service keys the module does not model. A read-only root
+// keeps TmpDir writable as a tmpfs of its own, listed first. A service
+// carrying created stores starts through the storescript, which decodes them
+// and then execs the image's own command, handed over here -- setting
+// entrypoint drops the image's CMD too -- and decodes them into a tmpfs owned
+// by the identity the connector runs as and closed to everyone else (the
+// existing stores bind-mounted there land inside it, the engine mounting the
+// directory first).
+func extras(in Input, s workload.Spec) []compose.Setting {
+	var out []compose.Setting
+	var tmpfs []writer.Node
+	if s.Root == workload.RootReadOnly {
+		tmpfs = append(tmpfs, writer.Str(TmpDir))
 	}
+	if len(in.Created) > 0 {
+		out = append(out,
+			compose.Setting{Key: "entrypoint", Value: strs(storescript.Shell, storescript.ContainerPath)},
+			compose.Setting{Key: "command", Value: strs(storescript.Command()...)})
+		opts := "mode=0700"
+		if s.RunAs.Stated() {
+			opts += ",uid=" + strconv.FormatUint(uint64(s.RunAs.UID()), 10) + ",gid=" + strconv.FormatUint(uint64(s.RunAs.GID()), 10)
+		}
+		tmpfs = append(tmpfs, writer.Str(spec.DefaultStoresMountPath+":"+opts))
+	}
+	if len(tmpfs) > 0 {
+		out = append(out, compose.Setting{Key: "tmpfs", Value: writer.Seq(tmpfs...)})
+	}
+	return out
+}
+
+// strs is a list of strings, each written quoted.
+func strs(items ...string) writer.Node {
+	nodes := make([]writer.Node, len(items))
+	for i, s := range items {
+		nodes[i] = writer.Str(s)
+	}
+	return writer.Seq(nodes...)
 }

@@ -123,9 +123,6 @@ func (d *LibsDownload) ImageRef() envblock.ImageRef {
 	return d.Image
 }
 
-// ImageText is the download image as the initContainer's image: line writes it.
-func (d *LibsDownload) ImageText() string { return refText(d.ImageRef()) }
-
 // Libs provides the IBM MQ java libraries at /app/external/libs. Exactly one mode.
 type Libs struct {
 	PVC      *LibsPVC      `yaml:"pvc"`
@@ -160,9 +157,8 @@ const (
 // DefaultKubeCommand is kubernetes.cli when unset.
 const DefaultKubeCommand = "kubectl"
 
-// DefaultServiceType is kubernetes.service.type when unset. It is read by the
-// module's renderer (step 2 of the adoption round); today the Service is
-// written without a type, which Kubernetes reads as this one.
+// DefaultServiceType is kubernetes.service.type when unset, which the
+// module's renderer writes as the Service's type.
 const DefaultServiceType = "ClusterIP"
 
 // Kubernetes is the parsed kubernetes section of env.yaml: the module's keys
@@ -208,25 +204,6 @@ func (k *Kubernetes) CommandLine() Command {
 		return SectionCommand("kubernetes", DefaultKubeCommand, "", "")
 	}
 	return SectionCommand("kubernetes", orDefault(k.CLI, DefaultKubeCommand), k.ContextFile, k.Context)
-}
-
-// RunAsID is the one identity the Deployment's pod runs as until the module's
-// renderer writes the pod and the container apart (step 2 of the adoption
-// round): the container pair, containerSecurity.runAsUser and runAsGroup, whose
-// gid is also the pod's fsGroup. A pair with both ids unset is the default ids,
-// as ParseEnv fills them; one written with the word default and nothing else
-// keeps the image's own user. securityContext.runAsUser and fsGroup are checked
-// now and take effect with that renderer. The error is a pair the module's
-// check refuses, which validate has reported first.
-func (k *Kubernetes) RunAsID() (RunAsID, error) {
-	u, g := k.ContainerSecurity.RunAsUser, k.ContainerSecurity.RunAsGroup
-	switch {
-	case u == "" && g == "":
-		u, g = DefaultRunAsUID, DefaultRunAsGID
-	case (u == "" || u == RunAsDefault) && (g == "" || g == RunAsDefault):
-		return RunAsID{Image: true}, nil
-	}
-	return ParseRunAs(u + ":" + g)
 }
 
 // CredentialsSecretName is the credentials Secret the pod mounts, and whether

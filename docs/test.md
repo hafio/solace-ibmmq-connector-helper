@@ -68,17 +68,49 @@ service ports, the credentials and image-pull Secrets built from the material, a
 two branches. The last recorded total is 96.3%; the new total is not measured yet. Because covered
 statements left with the moved rules, it may come in lower; the session's `cov` run states the
 number, and a drop is explained there.
+The session's run measured 96.4%, which became the floor.
+
+Step 2 of the round moves every artifact onto the module's renderers (`compose.File`,
+`quadlet.Unit`, `kubernetes.Manifest`). Covered code left the tool with it: the hand-written
+compose, quadlet and manifest lines, `envValueQuote`, `quoteRes`, `render.Node`,
+`dockerConfigJSON`, the unless-stopped fill and the host-gateway check below podman 4.7
+(`PodmanSupportsHostGateway`, `podmanAtLeast`), whose tests are deleted or now pin the
+module's output. Every new branch has a test, the affinity converter's refusals included
+(`TestAffinityConversionRefusesWhatItCannotWrite`, `TestPlainKeyQuotesWhatAReaderWouldMisread`).
+The total is 96.3%, 0.1 below the floor, because covered statements left: removing them lowers
+the ratio. Five new guards stay uncovered on purpose, because an earlier check refuses the input
+first: the `PodRunAs` and `ServicePorts` errors in `deploy.Render` (the set's `Spec` already
+reported them), `libsClaim`'s empty claim (validate refuses a libs block with neither a claim
+nor a download), the renderer's refusal in `GenerateKubernetes` (validate renders first) and the
+`Manifest` error in `removeKubernetes` (`checkRemoveNames` refuses the set before the question).
+96.3% is the new floor.
 
 In the same step only `validate`, `generate` and `deploy` read the whole env file. `remove` no
 longer renders: it deletes what the keys the env file states make, by the names deploy gives them
-(`gen.KubernetesRemoveSet` and `deploy.Teardown`, `dockergen.Teardown`, `gen.PodmanRemoveSecrets`
-from `consolidate.EnvCredentialNames` and the podman unit's own `Secret=` lines), so the teardown
+(`gen.KubernetesRemoveSet` and `deploy.Teardown`, now `deploy.Refs`, `dockergen.Teardown`,
+`gen.PodmanRemoveSecrets` from `consolidate.EnvCredentialNames` and the podman unit's own
+`Secret=` lines), so the teardown
 branches of `deploy.Render`, `gen.GenerateKubernetes` and
 the docker store placeholders are deleted with their tests (`TestKubernetesTeardownResolvesNothing`,
 `TestDockerStorePlaceholders`, `TestImagePullSecretFollowsTheImageAccount`; the teardown rows of
 `TestWrittenIsWhatTheRenderEmits` and `TestCredentialsSecretFollowsTheConfig`). Each new function
 has its own test, and the minimal-file tests pin that the verbs past those three run on the names
 and client keys alone.
+
+Step 2 of the adoption round (the artifacts) hands the compose file, the quadlet unit and the
+manifests to the shared module's renderers (`compose.File.Render`, `quadlet.Unit.Render`,
+`kubernetes.Manifest.Render` and `Refs`), so the hand-built writers of `dockergen`, `podmangen`
+and `deploy` go, with the covered helpers `quoteRes`, `envValueQuote`, `render.Node`,
+`dockerConfigJSON`, `Kubernetes.RunAsID`, `LibsDownload.ImageText`,
+`runner.PodmanSupportsHostGateway` and `podmanAtLeast`, and their tests (`TestQuoteRes`,
+`TestEnvValueQuoteEscapes`, `TestDockerConfigJSON`, `TestDockerConfigJSONEscapesAwkwardValues`,
+`TestKubernetesRunAsID`, `TestPodmanSupportsHostGateway`). The whole-document pins are rewritten
+to the module's bytes. Every new branch has a test: the identity and the tool's labels and
+environment (`TestOwner`, `TestLeaderLabels`, `TestContainerEnv`), the writable `/tmp`, the
+restart default, the init container's identity, the extraHosts floor (`TestPodmanLiveChecks`,
+`TestDeployPodmanBelowTheExtraHostsFloorWarnsAndGoesOn`), ports under `host` or `none`, the
+renderer's refusals listed as Shared issues, and the remove manifest from `deploy.Refs`. Removing
+covered statements lowers the ratio; the session's `cov` run states the number.
 
 ## Contents
 
@@ -131,7 +163,7 @@ and client keys alone.
 - Tests are cross-referenced by file and test name only -- no line numbers (they rot as
   tests move).
 
-_Snapshot: 1119 test functions, 1597 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
+_Snapshot: 1142 test functions, 1621 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
 
 ## internal/scan
 
@@ -176,7 +208,7 @@ Tests: [scan_test.go](../internal/scan/scan_test.go)
 
 Parse env.yaml strictly into the typed model -- workflows, defaults, named connections, the top-level image block and the kubernetes/docker/podman platform sections built on the shared module's blocks -- fill the defaults the module's check expects, and expand a leading ~ on the path keys.
 
-Tests: [spec_test.go](../internal/spec/spec_test.go), [env_test.go](../internal/spec/env_test.go), [targets_test.go](../internal/spec/targets_test.go), [defaults_test.go](../internal/spec/defaults_test.go), [image_test.go](../internal/spec/image_test.go), [javaoptions_test.go](../internal/spec/javaoptions_test.go), [kubernetes_test.go](../internal/spec/kubernetes_test.go), [transform_test.go](../internal/spec/transform_test.go), [extra_test.go](../internal/spec/extra_test.go), [runas_test.go](../internal/spec/runas_test.go), [paths_test.go](../internal/spec/paths_test.go), [blocks_test.go](../internal/spec/blocks_test.go)
+Tests: [spec_test.go](../internal/spec/spec_test.go), [env_test.go](../internal/spec/env_test.go), [targets_test.go](../internal/spec/targets_test.go), [defaults_test.go](../internal/spec/defaults_test.go), [image_test.go](../internal/spec/image_test.go), [javaoptions_test.go](../internal/spec/javaoptions_test.go), [kubernetes_test.go](../internal/spec/kubernetes_test.go), [transform_test.go](../internal/spec/transform_test.go), [extra_test.go](../internal/spec/extra_test.go), [runas_test.go](../internal/spec/runas_test.go), [paths_test.go](../internal/spec/paths_test.go), [blocks_test.go](../internal/spec/blocks_test.go), [identity_test.go](../internal/spec/identity_test.go)
 
 | Test | Case | Verifies |
 |------|------|----------|
@@ -222,7 +254,7 @@ Tests: [spec_test.go](../internal/spec/spec_test.go), [env_test.go](../internal/
 | TestParseEnvUnknownKeyRefused | - | an unknown top-level key fails the load: the message says "the key X is not one this tool reads here", points at docs/configuration.md and docs/migration.md, and names no Go type |
 | TestParseEnvWrongScalarTypeErrors | - | non-integer management.port errors with "line 2: management.port takes a number", the message starts with "env.yaml: " and carries no unknown-key remedy |
 | TestParseEnvWordsATypeError | a string port / a list where text is expected / a block where text is expected / text where true or false is expected / text where a block is expected / text where a list is expected / through an alias | a value of the wrong kind is told as "line N: <key path> takes <a number / true or false / a list / a block / text>", a list entry by its index (kubernetes.service.ports[0].port) and an alias where it is used; never the value, a Go type or the decoder's words |
-| TestApplyDockerDefaultsFillsMissing | - | fills cli, name, projectName, restart unless-stopped, runAs 1000:0, imagePullPolicy missing and readOnlyRoot true; compose and context stay unset; nothing is published; libs.dir is kept |
+| TestApplyDockerDefaultsFillsMissing | - | fills cli, name, projectName, runAs 1000:0, imagePullPolicy missing and readOnlyRoot true; restart (the module's compose renderer writes always), compose and context stay unset; nothing is published; libs.dir is kept |
 | TestApplyDockerDefaultsOverrideWins | - | every stated docker key wins, runAs default and readOnlyRoot false included |
 | TestApplyPodmanDefaultsFillsMissing | - | fills name, restart always (systemd's word), runAs, imagePullPolicy missing and readOnlyRoot true; rootful stays false; nothing is published |
 | TestApplyPodmanDefaultsOverrideWins | - | every stated podman key wins |
@@ -291,16 +323,15 @@ Tests: [spec_test.go](../internal/spec/spec_test.go), [env_test.go](../internal/
 | TestSectionCommandLines | nil / zero / parsed | the docker, podman and kubernetes CommandLine methods, nil-safe, every entry named (docker.cli and docker.context; podman by its section) |
 | TestApplyKubeDefaultsFillsMissing | - | fills cli kubectl, replicas 1, both id pairs 1000/0, readOnlyRootFilesystem true, service.type ClusterIP, storage 1Gi and the busybox:1.37 download image; imagePullPolicy, context and spread stay unset |
 | TestApplyKubeDefaultsLeavesStatedKeys | - | stated keys win; a half-stated pair and a default/default pair stay as written |
-| TestParseEnvKubernetesFull | - | every kubernetes key decodes, service.ports, the existing Secrets and both id pairs included |
+| TestParseEnvKubernetesFull | - | every kubernetes key decodes, service.ports, the existing Secrets and both id pairs (securityContext and containerSecurity as written) included |
 | TestParseEnvKubernetesError | - | malformed yaml is an error |
 | TestParseEnvPlacementNodeSelector | - | the label map under placement; true and 2 arrive as text; unset stays nil |
 | TestParseEnvPlacementScheduling | - | tolerations, spread and affinity under placement |
 | TestTolerationEmpty | - | Empty is true only when every field is unset |
-| TestKubernetesRunAsID | both unset / default pair / default beside unset / stated / bad uid / half pair | 1000:0, the image's own user, uid:gid, or the error |
 | TestReplicaCountAndHasService | nil / replicas / ports | one replica when unset; a Service only when ports are listed |
 | TestSecretsExisting | - | existing Secret names are used and nothing is created |
 | TestImagePullSecretName | existing / account / half an account / none | an existing Secret is the operator's; any half of an account gives <name>-image-pull; otherwise no Secret (both is the module's refusal, not a case here) |
-| TestLibsDownloadImage | unset / mirror / digest / parsed | ImageRef and ImageText of the download image block |
+| TestLibsDownloadImage | unset / mirror / digest / parsed | ImageRef of the download image block: busybox 1.37 when unset, otherwise as written |
 | TestParseEnvImageBlock | - | the image keys of the module's block decode into it |
 | TestImagePullAccount | - | UserCred, PassCred and HasPullAccount, nil-safe; any half counts |
 | TestNormalizeRunAs | empty / bare / pair / default / other | the default step before the module's check: empty is 1000:0, a bare uid is uid:0, anything else is kept |
@@ -312,6 +343,9 @@ Tests: [spec_test.go](../internal/spec/spec_test.go), [env_test.go](../internal/
 | TestDockerSet | - | defaults are filled on a copy and the section is left unchanged; cpu is passed only when stated; a nil image gives the zero block |
 | TestPodmanSet | - | the same for podman |
 | TestKubernetesSet | - | the same for kubernetes |
+| TestOwner | - | the identity every artifact carries: tool solmq-conn-util, solution accelerator, developed-by apac-psg, the instance as given, the version only when given |
+| TestLeaderLabels | "" / standalone / active_active / active_standby | le-mode always, role active only for standalone (the empty mode) and active_active |
+| TestContainerEnv | - | nil when nothing is set; JAVA_TOOL_OPTIONS (TLS flag first) and JDK_JAVA_OPTIONS each only when set, then the three syslog variables with a syslog block |
 
 ## internal/consolidate
 
@@ -617,27 +651,38 @@ Tests: [storescript_test.go](../internal/storescript/storescript_test.go)
 
 ## internal/deploy
 
-Render the Kubernetes manifests -- Namespace/ConfigMap/Secret/Deployment/Service, syslog, libs (PVC or download), and multi-instance layout.
+Build the Kubernetes manifests through the shared module's renderer -- Namespace/ConfigMap/Secrets/PV and claim/Deployment/Service from the kubernetes set's workload.Spec plus the tool's own parts, syslog, libs (PVC or download), and the remove manifest (Refs).
 
 Tests: [deploy_test.go](../internal/deploy/deploy_test.go), [imagepull_test.go](../internal/deploy/imagepull_test.go)
 
 | Test | Case | Verifies |
 |------|------|----------|
 | TestRenderFull | - | rendered output contains all expected fragments: configmap, secrets, deployment env/mounts/probes/resources, service; blank line preserved in block scalar |
-| TestRenderFull_ExactDocument | - | Render output matches wantRenderFull golden document byte-for-byte, including the pod securityContext of the default non-root run-as and the connector container's restrictions |
+| TestRenderFull_ExactDocument | - | Render output matches the module's whole six-document stream byte-for-byte: ownership labels and the lib annotation on every document, the pod's runAsUser/fsGroup and seccomp profile, the connector container's stated posture and ids, the credentials Secret as data projected one key at a time, the /tmp emptyDir |
+| TestRenderDeploymentNodeSelector | - | the pod spec carries nodeSelector after automountServiceAccountToken, keys sorted, every key and value quoted; no selector writes none |
+| TestRenderDeploymentTolerations | - | tolerations are written in Kubernetes' shape, the operator always, the other fields only when set, every string quoted, before the pod's securityContext |
+| TestRenderDeploymentAffinityAndSpread | verbatim + preferred | the operator's affinity block, converted, then spread's preferred anti-affinity on kubernetes.io/hostname against app: <name>, weight 100 |
+| TestRenderDeploymentAffinityAndSpread | required | spread: required alone writes a required anti-affinity term |
+| TestRenderDeploymentAffinityAndSpread | none | spread none or unset and no affinity write no affinity block |
+| TestRenderAffinityConvertsTheBlock | converted / empty value | plain keys bare, other keys and matchLabels keys quoted, int and bool bare, {} kept, the operator's order kept, the spread term after the block; an empty value gives no manifest and a kubernetes.placement.affinity error |
+| TestAffinityConversionRefusesWhatItCannotWrite | - | the affinity converter refuses a key that is not plain text, an empty value at the top, in a mapping and in a list, and a node that is no mapping, list or scalar, naming no key or value; an alias is followed |
+| TestPlainKeyQuotesWhatAReaderWouldMisread | - | an empty key, a boolean or null word in any case, a key starting with a digit and one holding '-' are written quoted; a plain word is bare |
+| TestRenderConfigMapStatusScript | - | the ConfigMap always carries the status script under its own `status` key, alongside application.yml |
 | TestRenderNoSecretsNoServiceNoTLS | - | output omits JAVA_TOOL_OPTIONS, envFrom, Secret, Service, stores volume, logback-spring.xml, syslog host, libs volume, initContainers |
 | TestRenderJavaOptionsEnv | - | javaOptions.tool and .jdk become JAVA_TOOL_OPTIONS / JDK_JAVA_OPTIONS env entries, the MQ TLS flag first, and the operator's options alone open the env: list |
-| TestEnvValueQuoteEscapes | - | envValueQuote doubles '$' (kubernetes expands $(VAR) in env values) and escapes quotes and backslashes -- the render-side half of the java-options gate |
 | TestRenderSyslogUDP | - | UDP syslog config emits SyslogAppender, appname/host/port env vars, logback mount; no LogstashTcpSocketAppender |
 | TestRenderSyslogTCP | - | TCP syslog config emits LogstashTcpSocketAppender and destination tag; no SyslogAppender or AsyncAppender |
 | TestRenderLibsPVCExisting | - | existing libs PVC yields claimName and mount, no initContainers or PersistentVolume |
-| TestRenderLibsPVCCreate | - | created libs PVC emits PV/PVC docs with NFS server/path and storage size, the claim named `<name>-libs` and its PV `<namespace>-<name>-libs-pv`, PV/PVC preceding the Deployment |
 | TestCreatedSecretsTakeDerivedNames | - | the credentials and stores Secrets are named and mounted as `<name>-credentials` / `<name>-stores` after kubernetes.name -- so two instances in one namespace cannot overwrite or delete each other's |
+| TestRenderLibsPVCCreate | - | created libs PVC emits PV/PVC docs with NFS server/path and storage size, the claim named `<name>-libs` and its PV `<namespace>-<name>-libs-pv`, PV/PVC preceding the Deployment |
 | TestRenderLibsDownload | emptyDir | init container wgets each jar url into /libs, mounted via emptyDir |
 | TestRenderLibsDownload | existing PVC download | download target uses claimName dl-pvc instead of emptyDir |
 | TestRenderLibsDownload | registry / default image | the download image block renders as registry/name:tag, and busybox:1.37 when unset |
+| TestLibsDownloadRunsReadOnlyAsTheContainer | pair 2000:3000 / default pair | the init container drops ALL and keeps a read-only root even when the connector's is writable, running as the container pair while the pod keeps 1000/0; a default pair writes no runAs lines |
+| TestReadOnlyRootMountsAWritableTmp | read-only / writable | a read-only root gets the emptyDir volume tmp and a writable /tmp mount; readOnlyRootFilesystem false gets neither |
+| TestRenderMountsSecretsThenConfigsThenVolumes | - | the exact volumeMounts block in the module's order: the secrets and stores volumes, application.yml and the status script by subPath, libs, then the writable tmp |
 | TestRenderNamespaceAlwaysFirst | - | Namespace doc is first in output and precedes ConfigMap |
-| TestRenderExistingSecrets | - | an existing credentials Secret and a store held only in an operator's Secret produce no Secret doc, referencing my-creds and projecting my-tls |
+| TestRenderExistingSecrets | - | an existing credentials Secret and a store held only in an operator's Secret produce no Secret doc; my-creds is projected per referenced key and my-tls per store |
 | TestStoresVolumeProjectsEverySource | two host-held stores | one projected volume (defaultMode 0400) over the tool's stores Secret, each store keyed and mounted by its name |
 | TestStoresVolumeProjectsEverySource | one file under two names | one file defined under two names is two keys and two paths |
 | TestStoresVolumeProjectsEverySource | two stores from one operator Secret | one source for the operator's Secret, each store's key mounted under the store's name |
@@ -645,59 +690,55 @@ Tests: [deploy_test.go](../internal/deploy/deploy_test.go), [imagepull_test.go](
 | TestStoresVolumeProjectsEverySource | a file beside a Secret is read from the Secret | a store naming both is projected from the operator's Secret only |
 | TestStoresVolumeProjectsEverySource | no store selected | no stores volume at all |
 | TestStoresVolumeProjectsEverySource | no model | storeSources returns nil: no store to list |
-| TestRenderConfigMapStatusScript | - | the ConfigMap always carries the status script under its own `status` key, alongside application.yml |
-| TestRenderDeploymentNodeSelector | - | the pod spec carries nodeSelector after automountServiceAccountToken, keys sorted, a key or value YAML would misread ("2", "true", "") quoted; no selector writes none |
-| TestRenderDeploymentTolerations | - | tolerations are written in Kubernetes' shape, each field only when set, a value YAML would misread quoted, before the pod's securityContext |
-| TestRenderDeploymentAffinityAndSpread | verbatim + preferred | the affinity block is written as it stands, then spread's preferred anti-affinity on kubernetes.io/hostname against app: <name>, weight 100 |
-| TestRenderDeploymentAffinityAndSpread | required | spread: required alone writes a required anti-affinity term |
-| TestRenderDeploymentAffinityAndSpread | none | spread none or unset and no affinity write no affinity block |
-| TestRenderStatusScriptMountAfterLibs | - | the single-file status mount is declared after the libs directory mount, so it is not shadowed, and carries `subPath: status` |
+| TestStoresSecretCarriesTheRawBytes | - | the raw store bytes are base64-encoded under the stores Secret's data, sorted by key |
 | TestProbesSplitLivenessFromReadiness | - | liveness stays a tcpSocket check so a slow downstream cannot become a restart loop, while readiness execs `sh <ContainerPath> --health` with an explicit timeoutSeconds (kubernetes defaults it to 1s) against a path the pod actually mounts |
 | TestManagementPort | Defaults.Management.Port 9999 | ManagementPort returns 9999, ignoring Kube.Service.Port entirely |
 | TestManagementPort | empty Defaults | ManagementPort returns 8090 (the connector default) |
 | TestManagementPort | nil Defaults | ManagementPort returns 8090 (the connector default) |
-| TestRenderLeaderModeLabels | nil Defaults / standalone | the le-mode label is standalone and role: active is present |
+| TestRenderLeaderModeLabels | nil Defaults behaves as standalone / standalone | the le-mode label is standalone and role: active is present |
 | TestRenderLeaderModeLabels | active_active | le-mode is active_active and role: active is present |
 | TestRenderLeaderModeLabels | active_standby | le-mode is active_standby and role: active is withheld (only the actuator knows the live role) |
 | TestRenderSelectorMatchLabelsAppOnly | - | spec.selector.matchLabels stays app-only even when the pod template carries le-mode/role, since a selector must stay immutable for the Deployment's life |
-| TestQuoteRes | 1 | quoteRes("1") returns quoted "1" |
-| TestQuoteRes | 250m | quoteRes("250m") returns unquoted 250m |
-| TestQuoteRes | 512Mi | quoteRes("512Mi") returns unquoted 512Mi |
 | TestRenderNoResources | - | empty Resources produces no resources: block in output |
-| TestRenderServicePort | port and targetPort differ | Render emits the port and targetPort of the one service.ports entry |
-| TestRenderServicePort | a single unnamed port | an unnamed single entry is named management |
-| TestRenderServicePort | no targetPort | targetPort defaults to the port |
-| TestRenderServicePort | two named ports | both render, in their order, under their names |
-| TestRenderServicePort | a stated type or protocol | neither is written yet (step 2 of the adoption round) |
-| TestTeardownPutsTheVolumeAfterItsClaim | volume given / none | deploy.Teardown writes the libs PersistentVolume right after its claim with no namespace, keeps the order given with one separator between documents, and writes no volume when none is given |
-| TestTeardownDropsTheNamespaceDocument | four objects / none | apply keeps the Namespace document; deploy.Teardown is exactly the given objects as name-only documents in the namespace, in the order given, with no Namespace; nothing to delete renders nothing |
-| TestTeardownNamesSecretsOnly | - | every line of a teardown is an apiVersion, a kind, the metadata key, a name, a namespace or a separator -- no type, data or spec -- and each Secret given is written by kind and name |
-| TestCredentialsSecretFollowsTheConfig | credentials referenced or not / an existing Secret | the credentials Secret is built and mounted only when the config references a credential; an existing Secret is mounted and never rendered |
+| TestRenderServicePort | distinct port and targetPort | Render emits the port and targetPort of the one service.ports entry |
+| TestRenderServicePort | an unnamed single port is called management | an unnamed single entry is named management |
+| TestRenderServicePort | no targetPort targets the port | targetPort defaults to the port |
+| TestRenderServicePort | two named ports in order, a stated protocol written | both render, in their order, under their names, with the stated protocol |
+| TestRenderServicePort | a stated type is written | the Service's type is written as stated, ClusterIP by default |
+| TestRenderVersionAnnotation | absent / set | every document carries the five ownership labels and the lib annotation; deploy.solace.com/version only when Input.Version is set, right after lib |
+| TestRenderReturnsNothingOnAnError | no image / a download image the module refuses / an empty application.yml | Render returns "" and an error naming the key that failed |
+| TestRefsDropsTheNamespaceDocument | - | apply keeps the Namespace document; Refs is exactly the given objects as name-only documents in the namespace, in the order given, with no Namespace |
+| TestNamespaceGenerateWritesAndDeployCreates | - | generate starts with the module's labelled, annotated Namespace and a separator, while kube.NamespaceManifest, which deploy creates, stays the bare four-line text |
+| TestRenderRefusesANamespaceThatIsNotALabel | - | a namespace that is not a DNS-1123 label (validate refuses it first) gets no manifest and an error naming the key, never the value |
 | TestOmitNamespaceDropsOnlyTheNamespace | - | Input.OmitNamespace leaves the Namespace document out of an apply -- the ConfigMap comes first with no leading separator and nothing else differs -- which is how a deploy settles the namespace on its own while `generate` keeps it |
-| TestWrittenIsWhatTheRenderEmits | no store, no pull secret / store and pull secret / no service ports / no credential and no account | Written narrows spec.CreatedNames to what one deploy render writes -- the stores Secret only when a store is carried, the image-pull Secret only when built, the credentials Secret only when the config references a credential, the Service only when service.ports lists a port -- so the permission probes and the objects written cannot drift |
+| TestWrittenIsWhatTheRenderEmits | no store, no pull secret / store and pull secret / a referenced pull secret / no service ports / no credential and no account | Written narrows spec.CreatedNames to what one deploy render writes -- the stores Secret only when a store is carried, the image-pull Secret only when built, the credentials Secret only when the config references a credential, the Service only when service.ports lists a port -- so the permission probes and the objects written cannot drift |
+| TestRefsPutsTheVolumeAfterItsClaim | volume given / none | Refs writes the libs PersistentVolume right after its claim with no namespace, keeps the order given with one separator between documents, and writes no volume when none is given |
+| TestRefsNamesSecretsOnly | - | every line of a remove manifest is an apiVersion, a kind, the metadata key, a name, a namespace or a separator -- no type, data or spec -- and each Secret given is written by kind and name |
+| TestRefsRefusesAKindItNeverDeploys | StatefulSet, PersistentVolume, Namespace / nil | a kind the set never holds is an error naming it, with no manifest; an empty set is refused by the module too |
+| TestCredentialsSecretFollowsTheConfig | credentials referenced or not / an existing Secret | the credentials Secret is built as data and projected one item per referenced key only when the config references a credential; an existing Secret is never rendered and is mounted per referenced key, and nothing when none is referenced |
 | TestLibsPVNameIsNamespaced | - | the same `libs.pvc.create.name` in two different namespaces derives two different PV names, each suffixed `-pv` and carrying its own namespace |
-| TestImagePullSecretStates | no block / name alone / created | imagePullSecrets is absent, rendered without a Secret, or rendered with one -- the middle case is what stops an apply overwriting a Secret the operator built |
-| TestImagePullSecretPayloadIsOpaqueToDeploy | - | deploy places the already-encoded payload verbatim and the registry password appears nowhere outside it |
-| TestEnvBlockOmittedWhenEmpty | nothing to emit | env: is omitted entirely rather than rendered with nothing beneath it, since the timezone is one optional top-level key |
-| TestEnvBlockOmittedWhenEmpty | TZ only / MQTLS only | either entry alone opens the block, and no timezone means no TZ entry |
-| TestRenderDeploymentHostAliases | - | extraHosts become the pod spec hostAliases: one item per entry with its names listed, IPv6 quoted, written after automountServiceAccountToken and before nodeSelector, and absent when unset |
+| TestRenderDeploymentHostAliases | - | extraHosts become the pod spec hostAliases: one item per entry with its names listed, every string quoted, written after automountServiceAccountToken and before nodeSelector, and absent when unset |
 | TestRenderDeploymentHostAliasesSkipsHostGateway | - | a host-gateway entry is left out of hostAliases while an address entry beside it still renders |
 | TestRenderDeploymentHostAliasesOnlyHostGateway | - | a list of only host-gateway entries writes no hostAliases block |
+| TestImagePullSecretStates | no block: no reference and no Secret / name alone: reference only / built: reference and Secret | imagePullSecrets is absent, rendered without a Secret, or rendered with the exact kubernetes.io/dockerconfigjson Secret -- the middle case is what stops an apply overwriting a Secret the operator built |
+| TestImagePullSecretPayloadHoldsTheAccount | - | the decoded .dockerconfigjson holds one auths entry with the account, and the registry password never appears in clear |
+| TestEnvBlockOmittedWhenEmpty | nothing to emit | env: is omitted entirely rather than rendered with nothing beneath it, since the timezone is one optional top-level key |
+| TestEnvBlockOmittedWhenEmpty | TZ only / MQTLS only | either entry alone opens the block, and no timezone means no TZ entry |
 
 ## internal/dockergen
 
-Render the docker compose file from the target model.
+Build the docker compose file through the shared module's compose renderer: the docker set's workload.Spec plus the tool's own parts.
 
 Tests: [dockergen_test.go](../internal/dockergen/dockergen_test.go)
 
 | Test | Case | Verifies |
 |------|------|----------|
-| TestRenderFull_WithEverything | - | full golden output with projectName, creds, store, libs, MQTLS, ports, timezone and the default run-as with its posture (user, privileged false, cap_drop ALL, no-new-privileges) matches exactly, the deploy digest label after the role label; the compose project is the document's first line, and every name, bind-mount entry, port, user and config or secret key is a double-quoted scalar (compose.Quote) while the image, numbers and constants stay bare |
-| TestRenderFull_Minimal | - | minimal golden output carries the deploy digest label and omits the leading name: line along with restart, ports, environment, env_file, volumes blocks; run-as image drops the user: line and keeps the rest of the posture |
+| TestRenderFull_WithEverything | - | the module's whole document for projectName, creds, store, libs, MQTLS, ports, timezone and the default run-as: pull_policy, restart, the stated posture (privileged false, cap_drop ALL, no-new-privileges, read_only) with the /tmp tmpfs, every string quoted, the five ownership labels, le-mode and role, then the deploy digest label |
+| TestRenderFull_Minimal | - | the module's whole document for a minimal input: the default project, pull_policy "missing", restart "always", run-as default writing no user: line but the rest of the posture, the /tmp tmpfs and the deploy digest label |
 | TestEnvironmentBranches | TZ only, MQTLS false | environment block contains only the quoted TZ: "UTC", no JAVA_TOOL_OPTIONS |
 | TestEnvironmentBranches | MQTLS only, no timezone | environment block contains only JAVA_TOOL_OPTIONS line, no TZ |
-| TestJavaOptionsEnvironment | - | both JVM options variables land, quoted by compose.Quote, in the service environment, the MQ TLS flag first in JAVA_TOOL_OPTIONS, jdk options alone open the block, and an empty java-options block adds nothing |
-| TestSecretsBranches | at least one secret | the per-service secrets list (long syntax, absolute target, quoted source) and the top-level environment-provider secrets block (quoted key, bare variable) are both emitted, through compose.ServiceSecrets and compose.TopSecrets |
+| TestJavaOptionsEnvironment | - | both JVM options variables land, quoted, in the service environment, the MQ TLS flag first in JAVA_TOOL_OPTIONS, jdk options alone open the block, and an empty java-options block adds nothing |
+| TestSecretsBranches | at least one secret | the per-service secrets list (long syntax, absolute target, quoted source) and the top-level environment-provider secrets block are both emitted |
 | TestSecretsBranches | no secrets | neither block, nor any env_file line, is ever emitted |
 | TestLabelsPerMode | empty defaults to standalone | le-mode label defaults to standalone and role: active is present |
 | TestLabelsPerMode | standalone / active_active | le-mode matches the mode and role: active is present |
@@ -709,8 +750,8 @@ Tests: [dockergen_test.go](../internal/dockergen/dockergen_test.go)
 | TestStoresOnlyAndLibsOnly | libs only | volumes block contains only the libs mount line |
 | TestSplitLinesNoTrailingNewline | - | app.yml lacking trailing newline still renders content line with no dropped element |
 | TestStatusScriptConfigSourceAndTarget | - | the service references a second quoted `<name>-status` config and mounts it at /app/external/.status-script |
-| TestHealthcheckRunsTheStatusScript | - | the service declares a healthcheck built from the statusscript constants, in the exec form (compose.FlowList) rather than CMD-SHELL, against the path the configs block mounts -- without it docker populates no .State.Health and the HEALTH column can only read n/a |
-| TestStatusScriptContentIsEscaped | - | the status script body is inlined under the status config's content: block, indented 6 spaces, blank line preserved as truly empty, and its shell `$` doubled |
+| TestHealthcheckRunsTheStatusScript | - | the service declares a healthcheck built from the statusscript constants, in the exec form rather than CMD-SHELL, against the path the configs block mounts -- without it docker populates no .State.Health and the HEALTH column can only read n/a |
+| TestStatusScriptContentIsEscaped | - | the status script body is inlined under the status config's content: block scalar, blank line preserved as truly empty, and its shell `$` doubled |
 | TestContentEscapesDollarsForCompose | $VAR / ${VAR} / ${VAR:-default} / $(cmd) / $$ | each shape reaches the content block with every `$` doubled, so compose's interpolation pass delivers it unchanged instead of blanking it or rejecting the document |
 | TestContentEscapesDollarsForCompose | no lone `$` | dropping every `$$` pair from the rendered document leaves no `$` behind anywhere |
 | TestAppYAMLSecretPlaceholdersAreNotInterpolated | - | application.yml's ${...} credential placeholders render doubled so compose cannot substitute the values the CLI passes it, while the `secrets:` provider entries -- compose's own -- stay unescaped |
@@ -721,22 +762,26 @@ Tests: [dockergen_test.go](../internal/dockergen/dockergen_test.go)
 | TestRenderCreatedStoresRunAsImageAndNone | runAs: default | the tmpfs names no uid or gid |
 | TestRenderCreatedStoresRunAsImageAndNone | no store selected | no entrypoint, command, tmpfs, script, stores label or encoded mount appears; the deploy digest label (`solace-connector/deploy-sha256`, `${_GEN_DEPLOY_SHA256:-}`) does, since it does not depend on a store |
 | TestRenderCreatedStoresRunAsImageAndNone | existing stores alone | the stores digest label, written with a :- default, and none of the created-store machinery |
-| TestRenderResources | - | memory, cpu and cpuset render as mem_limit "1g", cpus 1.5 (a bare number) and cpuset "0-1" right after the posture block and before ports; each key alone writes only itself; unset writes none of them |
+| TestRenderTmpfs | read-only root / read-only root with created stores / a stated runAs owns the stores / writable root / writable root with created stores | /tmp comes first under a read-only root, then the stores tmpfs with uid/gid from runAs; a writable root without created stores writes no tmpfs and no read_only |
+| TestRenderRestartDefaultsToAlways | - | an unset docker restart is written "always"; a stated one as given |
+| TestRenderDigestLabels | - | the stores digest label only with Digest, before the deploy digest; the deploy digest label is always present and closes the service's labels |
+| TestRenderRefusesWhatTheModuleRefuses | no image / ports beside network mode host / a secret name compose refuses | Render returns the module's error naming image.name, docker.network.ports or the secret's name, and no text |
+| TestRenderResources | - | memory, cpu and cpuset render as mem_limit "1g", cpus 1.5 (a bare number) and cpuset "0-1" right after the posture block; each key alone writes only itself; unset writes none of them |
 | TestRenderNetworkPorts | bare / IPv4-bound / bracketed IPv6 with /udp / range / nil | each network.ports entry is written as a quoted compose ports item; none means no ports: |
 | TestRenderExtraHosts | - | extra_hosts follows ports with one "host:ip" item per hostname, IPv4, IPv6 (host:::1) and host-gateway as written; unset writes no key |
 | TestTeardownNamesTheProjectAndServiceOnly | projectName / none | dockergen.Teardown is the project and the one service by name with image scratch and container_name, and nothing else; no projectName writes no name: line |
 
 ## internal/podmangen
 
-Render the quadlet unit from the target model.
+Build the quadlet unit through the shared module's quadlet renderer: the podman set's workload.Spec plus the tool's own parts.
 
 Tests: [podmangen_test.go](../internal/podmangen/podmangen_test.go)
 
 | Test | Case | Verifies |
 |------|------|----------|
 | TestRenderQuadletSecretsCarryNoValues | - | each credential appears only as a Secret= directive naming its store entry and absolute target; the value itself never reaches the unit, a world-readable file in the quadlet directory |
-| TestRenderQuadletFull | - | full input yields 1 unit named solmq-connector.container with content matching golden string: User=/Group= of the default run-as, NoNewPrivileges and DropCapability (quadlet.Posture), every Environment= quoted whole (quadlet.Environment), application.yml, the truststore and the status script as Secret= mounts, the libs directory the only Volume= |
-| TestRenderQuadletMinimal | - | minimal input yields 1 unit with content matching golden string (no Service section, no restart, no Volume=; run-as image writes no User=/Group= but keeps NoNewPrivileges and DropCapability) |
+| TestRenderQuadletFull | - | the module's whole unit solmq-connector.container: Pull=missing, the quoted ownership and tool labels, the deploy digest label (the sha256 of the unit without that line), User=/Group= of the default run-as, NoNewPrivileges, DropCapability and ReadOnly, Network=private, every Environment= quoted whole, application.yml, the truststore and the status script as Secret= mounts, the libs directory the only Volume= |
+| TestRenderQuadletMinimal | - | the module's whole unit for a minimal input: run-as default writes no User=/Group= but keeps the posture, no Volume=, and a [Service] section with Restart=always |
 | TestLeaderLabelsPerMode | empty defaults to standalone / standalone / active_active | the unit carries the le-mode label and role: active |
 | TestLeaderLabelsPerMode | active_standby | the unit carries le-mode active_standby and withholds role: active |
 | TestQuadletMountsNothingFromTheHostButLibs | - | with credentials, a store, the status script, syslog and libs all set, the libs directory is the one Volume= line and all six Secret= lines mount at an absolute target |
@@ -747,7 +792,9 @@ Tests: [podmangen_test.go](../internal/podmangen/podmangen_test.go)
 | TestSyslogAbsentEmitsNoMountOrEnv | - | no block, no mount, no env |
 | TestQuadletResources | - | memory, cpu and cpuset render as PodmanArgs=--memory=, --cpus= and --cpuset-cpus= lines in that order right after PublishPort=; each key alone writes only itself; unset writes no PodmanArgs= at all |
 | TestQuadletNetworkPorts | bare / IPv4-bound / bracketed IPv6 / nil | one PublishPort= line per network.ports entry; none means no line |
-| TestQuadletExtraHosts | - | one PodmanArgs=--add-host=host:ip line per hostname after the limits, IPv4, IPv6 (host:::1) and host-gateway as written |
+| TestQuadletExtraHosts | - | one AddHost=host:ip line per hostname, IPv4, IPv6 (host:::1) and host-gateway as written, and no --add-host |
+| TestRenderQuadletRefusesWhatTheModuleRefuses | no image / a store target quadlet refuses | RenderQuadlet returns the module's error naming image.name or the secret's target, and an empty Unit |
+| TestQuadletRootfulWantsMultiUserTarget | - | a rootless unit ends WantedBy=default.target; a rootful one WantedBy=multi-user.target |
 
 ## internal/runner
 
@@ -877,7 +924,6 @@ Tests: [runner_test.go](../internal/runner/runner_test.go)
 | TestHelpersPassTheCallersContextToTheRunner | KubernetesGetJSON (split) | the same through the parsed-output path |
 | TestHelpersPassTheCallersContextToTheRunner | PodmanDeploy (several commands) | the first of several commands is refused, so none of the sequence starts |
 | TestHelpersPassTheCallersContextToTheRunner | Preflight | the read-only probe is refused too, so a cancelled run reaches the platform with nothing |
-| TestPodmanSupportsHostGateway | - | 4.7 and newer (any suffix, a leading v) accept host-gateway as an --add-host address, older or unparsable versions do not |
 | TestPodmanHost | - | `podman info --format {{json .Host}}` is run with fixed arguments after the parsed command; the controllers and the CPU count are read from stdout alone, other fields are ignored, a cgroup v1 host decodes to no controllers, and command flags stay ahead of the fixed arguments |
 | TestPodmanHostErrors | - | a failing podman info is wrapped naming podman info with its output, output that is not JSON is an error naming the host section, and an unsafe command is rejected before anything runs |
 
@@ -1204,7 +1250,7 @@ Tests: [examples_test.go](../internal/examples/examples_test.go)
 
 ## internal/gen
 
-Orchestrate parse -> validate -> consolidate -> render, resolve credentials/stores, and assert the byte-for-byte golden fixtures.
+Orchestrate parse -> validate -> consolidate -> render, resolve credentials/stores, and assert the byte-for-byte golden fixtures. Since step 2 of the adoption round the artifacts are the shared module's renderers' bytes; validate also renders each platform once and reports what a renderer refuses (renderChecks).
 
 Tests: [gen_extra_test.go](../internal/gen/gen_extra_test.go), [gen_runas_test.go](../internal/gen/gen_runas_test.go), [golden_test.go](../internal/gen/golden_test.go), [htmlgolden_test.go](../internal/gen/htmlgolden_test.go), [imagepull_test.go](../internal/gen/imagepull_test.go), [remove_test.go](../internal/gen/remove_test.go), [stores_test.go](../internal/gen/stores_test.go)
 
@@ -1213,7 +1259,7 @@ Tests: [gen_extra_test.go](../internal/gen/gen_extra_test.go), [gen_runas_test.g
 | TestParsePassesVariableReferencesOn | - | parse() passes every ${...} on as written, credentials and other fields alike, with no warning |
 | TestConfigWritesVariableReferencesAsWritten | - | `${HOSTNAME}` in client-name and `${RECONNECT_RETRIES}` in solaceDefaults reach application.yml exactly as written, never expanded, with Env set |
 | TestParseRefusesAnUnknownKey | leader-election / docker.command / podman.ports / podman.base-dir / kubernetes.deployment | each generator renders nothing and names the refused key |
-| TestResolveStores | two selected stores with ReadFile | resolves 2 store files keyed by store name, in Model.Stores order |
+| TestResolveStores | two selected stores with ReadFile | resolves 2 store files keyed by store name, in Model.Stores order, each holding the raw bytes read |
 | TestResolveStores | no ReadFile provided | missing ReadFile returns error |
 | TestResolveStores | ReadFile returns error | read error propagates, naming tls.stores.<name>.existing.pkcs12 and the path |
 | TestResolveStores | no stores selected | nil stores yields 0, no error |
@@ -1225,7 +1271,8 @@ Tests: [gen_extra_test.go](../internal/gen/gen_extra_test.go), [gen_runas_test.g
 | TestPodmanUnitSecrets | - | remove reads from the instance's own unit every Secret= line named after the container -- credential, document, store -- in the unit's order, never another instance's secret or the bare prefix; no unit gives none |
 | TestKubernetesRemoveSet | name only / service ports / libs.pvc.create naming nfs / without nfs / an image account / an account beside imagePull.existing / a store the tool holds / a store in an operator Secret / a store Secret of the operator's on the derived name / a store password / a connection credential / a credential beside credentials.existing / credentials.existing on the derived name / everything | the Deployment and the ConfigMap from kubernetes.name alone, and each optional key adds exactly its object (Service, claim and its PV only with nfs, image-pull, stores, credentials) in delete order; an existing: Secret, a store's existing.secret (even on the derived stores name, beside a held store) and the derived name stated as existing are never in the set |
 | TestKubernetesRemoveSetNeedsTheNamespace | no namespace / no kubernetes section | a file without kubernetes.namespace is the actionable error naming the key; no kubernetes section is an error |
-| TestKubernetesRemovalManifest | - | the set's Manifest is its objects by kind and name in order, the PersistentVolume after its claim with no namespace, and no Namespace |
+| TestKubernetesRemovalManifest | - | the set's Manifest is its objects by kind and quoted name in order, the PersistentVolume after its claim with no namespace, and no Namespace |
+| TestKubernetesRemovalManifestRefusesAnUnknownKind | - | a set naming a kind the tool never deploys (a Pod) gives no manifest and an error naming the kind |
 | TestPodmanRemoveSecrets | env names only / credentials, syslog and a held store / unit only / both | env.yaml's names first (each credential's, application.yml and status-script, logback with syslog, a store secret per held store), then each Secret= name of the unit named after the container, each once; another instance's name and an unsafe argv token are skipped |
 | TestResolvePodmanFiles | document / binary store / 511999 bytes | a document passes through as rendered, a store is read byte for byte (NUL, CR and non-UTF-8 included), and 511999 bytes is accepted |
 | TestResolvePodmanFiles | missing / no file access / empty / 512000 bytes / empty document | each fails before anything is loaded, naming the field and path (wrapping the read error) and never the content |
@@ -1300,15 +1347,17 @@ Tests: [gen_extra_test.go](../internal/gen/gen_extra_test.go), [gen_runas_test.g
 | TestGenerateKubernetesOmitNamespaceAndWritten | - | KubeOpts.OmitNamespace renders a deploy without the Namespace document while the default (generate) keeps it first, and Written receives the kinds the manifest writes for the probes |
 | TestConfigCarriesSecurityUserRoles | - | end-to-end: a roles-bearing env.yaml validates clean and its role reaches the rendered application.yml, while the reserved account still renders none |
 | TestConfigNoSecretsLeak | - | every rendered password is a ${STABLE} placeholder except the one permitted literal: the reserved spec.StatusUserName account, whose value the override pins for the test |
-| TestGenerateDockerBasics | - | generates non-empty compose opening with the defaulted, quoted `name: "solace-ibmmq-connectors"` project line and containing the image; all four credential positions render as top-level environment-provider secrets, never inlined as values, and each ${STABLE} placeholder in application.yml is doubled so compose cannot interpolate the value in |
-| TestArtifactsStateTheirPosture | unset / 1234:5678 / 0 / default | kubernetes, compose and quadlet each carry the restrictions whatever the run-as (compose and quadlet through artifacttest.AssertComposePosture and AssertQuadletPosture: the block exactly once, quadlet inside [Container]), write its ids (fsGroup = the gid on kubernetes), add runAsNonRoot only for a non-root uid, write no ids for image, and harden the libs-download init container too |
-| TestArtifactsCarryNoWideningTokens | unset / 1234:5678 / 0 / default | no artifact carries a spelling that would widen the container's privileges: privileged, privilege escalation, added capabilities, unconfined seccomp or SELinux, host devices or sysctls, or the host's namespaces and network -- the shared artifacttest list plus the kubernetes spellings, run over every run-as and over a compose file and a unit with every optional block set |
-| TestQuadletKeysAreWithinTheFloor | each run-as / every optional block | every [Container] key of every unit shape is known and within podman 4.5, the floor the tool documents (artifacttest.AssertQuadletKeys) |
+| TestGenerateDockerBasics | - | with Resolver.Abs set (the module bind-mounts only absolute paths), generates non-empty compose opening with the defaulted, quoted `name: "solace-ibmmq-connectors"` project line and containing the image; all four credential positions render as top-level environment-provider secrets, never inlined as values, and each ${STABLE} placeholder in application.yml is doubled so compose cannot interpolate the value in |
+| TestArtifactsStateTheirPosture | unset / 1234:5678 / 0 / default | kubernetes, compose and quadlet each carry the restrictions whatever the run-as (artifacttest.AssertComposePosture, AssertQuadletPosture and AssertKubernetesPosture), write its ids (the pod and the container pair set alike, fsGroup = the gid), add runAsNonRoot only for a non-root uid, write no ids for image, and harden the libs-download init container too |
+| TestArtifactsCarryNoWideningTokens | unset / 1234:5678 / 0 / default | no artifact carries a spelling that would widen the container's privileges -- artifacttest.Widening on every compose file and unit shape, Widening plus KubernetesWidening on every manifest |
+| TestArtifactsCarryTheirOwnership | - | every compose file and unit shape and every kubernetes document carries the module's ownership labels for its instance (artifacttest.AssertComposeOwnership, AssertQuadletOwnership, AssertKubernetesOwnership with spec.Owner), the manifest the lib annotation and no version |
+| TestArtifactsStateTheirNetwork | - | every compose file and unit shape states one network (artifacttest.AssertNetwork): the default when network.mode is not written, host and none on their shapes |
+| TestQuadletKeysAreWithinTheFloor | each run-as / every optional block | every [Container] key of every unit shape without extraHosts is known and within podman 4.6, the floor the tool documents; the extraHosts unit is within podman.Floor (5.3) and fails 4.6 (artifacttest.AssertQuadletKeys) |
 | TestSecretTargetsAreAbsolutePaths | each run-as / every optional block | every service secret of every compose file and every Secret= line of every unit shape mounts at an absolute target (artifacttest.AssertSecretTargets) |
 | TestRunAsOfRefusesWhatValidateRefuses | - | the renderers' own parse of a run-as refuses what validate refuses, as an issue naming the section, never as the zero identity, which is root |
 | TestPlansCarryTheExpandedHostPathsTheyMount | docker stores+libs / podman / docker without mounts | each plan lists the host paths its artifact bind-mounts, named by env.yaml key, after a leading ~ is expanded through Resolver.Home (a nil Home is an error naming the key) and resolution against env.yaml: docker the selected stores (the keystore marked private) and libs.dir, podman libs.dir alone (its stores come from the secret store), and a docker spec with neither nothing |
 | TestGeneratePodmanQuadlet | - | produces the `<name>.container` unit with the application.yml and status-script file secrets, the service name and 4 credentials, each mounted from podman's store by its namespaced name at an absolute target under the secrets mount |
-| TestGenerateJavaOptionsReachEveryPlatform | - | a javaOptions block written as a >- folded block reaches the kubernetes manifest, the compose file and the quadlet unit as the same single line, and a ${...} or another unsafe value stops every platform's generation |
+| TestGenerateJavaOptionsReachEveryPlatform | - | a javaOptions block written as a >- folded block reaches the kubernetes manifest, the compose file and the quadlet unit as the same single line, in each renderer's quoting, and a ${...} or another unsafe value stops every platform's generation |
 | TestGeneratePodmanRejectsModeKey | run / quadlet | podman.mode is refused at load as an unknown key for either value |
 | TestGeneratePodmanNoModeKeyIsClean | - | an omitted mode: generates cleanly, guarding against applyPodmanDefaults ever defaulting the key, which would trip the rejection for every section |
 | TestResolveStatusPasswordFixedRand | - | with nothing to derive from, a fixed Rand hook yields the exact expected hex literal (16 bytes -> 32 lowercase hex chars), never a randomized value that would make the test flaky |
@@ -1322,7 +1371,7 @@ Tests: [gen_extra_test.go](../internal/gen/gen_extra_test.go), [gen_runas_test.g
 | TestStatusPasswordStaysRandomOffDockerAndPodman | - | generate config and kubernetes draw Rand even with credentials to derive from, since a kubernetes ConfigMap may be readable where the credentials are not |
 | TestConfigStatusPasswordRandErrorNoOutput | - | with -env credentials that cannot be resolved there is nothing to derive from, so the random path runs and its failure through Config is a hard error with no output |
 | TestGenerateKubernetesRefusesAnInjectedQuantity | memory with a newline | generate refuses it with the module's kubernetes.resources.memory message and the injected key never reaches the manifest |
-| TestGenerateKubernetesCarriesStatusScript | - | the ConfigMap gets a "status: \|" key carrying the rendered script, addressed to spec.StatusUserName on the resolved management port |
+| TestGenerateKubernetesCarriesStatusScript | - | the ConfigMap gets a quoted "status" key carrying the rendered script as a block, addressed to spec.StatusUserName on the resolved management port |
 | TestGenerateDockerCarriesStatusScript | - | compose gets a second top-level config (`<name>-status`) inlining the rendered script, mounted at statusscript.ContainerPath |
 | TestGeneratePodmanCarriesStatusScript | - | the plan carries `<name>-application.yml` and `<name>-status-script` with their rendered content, the unit mounts each from podman's secret store at its fixed path, and no Volume= appears without libs |
 | TestGeneratePodmanCarriesLogbackOnlyWithSyslog | no syslog | neither a `<name>-logback-spring.xml` file on the plan nor any logback mount in the unit |
@@ -1340,26 +1389,31 @@ Tests: [gen_extra_test.go](../internal/gen/gen_extra_test.go), [gen_runas_test.g
 | TestGeneratorPageSelfTestNormalizesEmptyFindings | - | the page's Self-test normalizes its own findings output the way it normalizes the golden block (trailing newlines trimmed, exactly one added), pinned by matching the normalization pattern in the page source, so the check needs no JS engine -- without the normalization the zero-findings case diffs a bare newline against an empty string and Self-test fails on the page's own fixture |
 | TestGoldenConfig | - | generated config output matches testdata/golden/application.yml byte-for-byte, one instance |
 | TestGoldenStoreFixtures | - | the golden spec's PKCS12 fixtures open with the passwords the spec gives them, so validate finds nothing about them; -update-fixtures rewrites them from fresh certificates |
-| TestGoldenKubernetesCreate | - | generated kubernetes manifests (namespace, configmap incl. status script, secret, stores keyed by store name holding the committed fixtures and projected by items, pv, pvc, deployment with secrets-volume/stores/syslog/libs mounts and le-mode/role labels, service) match golden fixture byte-for-byte |
-| TestConfigIsWhatDeployShips | - | generate config's application.yml is byte for byte what podman mounts from its secret store and what the compose file inlines (indented, every $ doubled); the kubernetes goldens embed the same file |
-| TestGoldenKubernetesNoSecrets | - | generated manifests with no Secret the tool creates but the stores, and no syslog or libs (namespace, configmap incl. status script, stores Secret, deployment mounting the operator's credentials Secret and the stores volume, service) match golden fixture byte-for-byte |
-| TestDockerConfigJSON | private registry / docker hub fallback | the payload is an auths map keyed by registry carrying the account plus the base64 user:password the engines send |
-| TestDockerConfigJSONEscapesAwkwardValues | - | a password carrying quotes, a backslash or JSON of its own round-trips as data rather than reshaping the document -- which is why it is marshalled, not concatenated |
+| TestGoldenKubernetesCreate | - | generated kubernetes manifests (namespace, configmap incl. status script, credentials Secret as data projected per key, stores keyed by store name holding the committed fixtures and projected by items, pv, pvc, deployment with secrets-volume/stores/syslog/libs/tmp mounts, ownership labels and le-mode/role labels, service) match the module's bytes, derived by hand |
+| TestConfigIsWhatDeployShips | - | with Resolver.Abs set, generate config's application.yml is byte for byte what podman mounts from its secret store and what the compose file inlines (indented, every $ doubled); the kubernetes goldens embed the same file |
+| TestGoldenKubernetesNoSecrets | - | generated manifests with no Secret the tool creates but the stores, and no syslog or libs (namespace, configmap incl. status script, stores Secret, deployment projecting the operator's credentials Secret per referenced key and the stores volume, service) match the module's bytes, derived by hand |
 | TestResolvePullSecret | reference only | resolves to the given name alone and never reads the registry password |
-| TestResolvePullSecret | built from the account | builds the payload from the environment |
+| TestResolvePullSecret | create resolves the account | resolves the registry, user and password from the environment into deploy.PullSecret, marked Build |
+| TestResolvePullSecret | no registry: the Docker Hub key | an account without a registry is keyed to the Docker Hub registry |
 | TestResolvePullSecret | both -env / both literal | all four halves resolve: the -env pair reads each variable, and a literal pair needs no environment access at all |
 | TestResolvePullSecret | unset userEnv | an unset user variable fails naming that variable, not only the password one |
 | TestResolvePullSecret | variable unset / no environment access | both fail loudly, naming the variable |
 | TestResolvePullSecret | no image block / partial image block | the guard that exists so a caller who skipped validate gets an error rather than a nil dereference; the partial-account error names what is missing |
 | TestGenerateKubernetesImagePull | no account / an existing Secret / an account / an account and an existing Secret / half an account | the wiring from config to rendered manifest: nothing, an imagePullSecrets entry alone, the entry plus a dockerconfigjson Secret named `<name>-image-pull`, the module's problem on kubernetes.secrets.imagePull.existing for an account beside an existing Secret (no manifest, no password in an issue), and half an account failing |
 | TestGenerateKubernetesImagePull | payload and leak check | the rendered payload decodes to the real account, and the registry password appears nowhere else in the manifest |
+| TestGenerateKubernetesImagePull | an awkward password round-trips as data | a password carrying quotes, a backslash or JSON of its own decodes back unchanged from the module's payload |
 | TestGenerateKubernetesImagePull | variable unset | building the Secret fails the generate with an issue naming the variable |
 | TestRetiredKeysAreRefusedAtLoad | - | the old credentials, stores and libs create.name keys are refused at load, each naming its line and pointing at docs/migration.md, by generate and by Validate alike |
 | TestConfigRendersTransformHeadersUnderItsWorkflow | - | the second workflow file's transform-headers renders verbatim under solace.connector.workflows.1 and nowhere under 0, and a misspelt transform-header: fails the render instead of being dropped |
 | TestConfigRendersTransformUnderItsWorkflow | - | the second workflow file's transform renders verbatim under solace.connector.workflows.1 and nowhere under 0, a ${...} inside an expression is left as written with no warning, and the transform-headers shape under transform, a transform under a side, and both sections in one file each fail the render |
 | TestTransformHeadersDeprecationIsLintOnly | - | Validate warns that transform-headers is deprecated while Config renders the same file with no such warning |
 | TestValidateReportsValidationOffOnEveryCommand | - | gen.Validate and gen.Config both report a connection's SSL_VALIDATE_CERTIFICATE: false; generate renders it beside an MQ binder validating with its own store, with no tool-written true and no collision warning |
-| TestGenerateExtraHostsAndResourcesReachEachPlatform | - | extraHosts written once reaches the kubernetes hostAliases, the compose extra_hosts and the quadlet --add-host lines, docker and podman resources reach mem_limit/cpus/cpuset and the PodmanArgs= lines; generate leaves the host-gateway entry out of the kubernetes manifest without a word, and Validate refuses it |
+| TestGenerateExtraHostsAndResourcesReachEachPlatform | - | extraHosts written once reaches the kubernetes hostAliases, the compose extra_hosts and the quadlet AddHost= lines, docker and podman resources reach mem_limit/cpus/cpuset and the PodmanArgs= lines; generate leaves the host-gateway entry out of the kubernetes manifest without a word, and Validate refuses it |
+| TestGenerateDockerRestartsAlwaysByDefault | not written / stated | compose writes `restart: "always"` when docker.restart is not written, and a stated word as given |
+| TestNetworkPortsBesideHostOrNoneAreRefused | - | network.ports beside network.mode host or none, on docker and podman: GenerateDocker, GeneratePodman and Validate each return the module's refusal as one Shared env.yaml issue |
+| TestRenderIssuesSplitsAJoinedError | - | renderIssues turns a joined error into one Shared env.yaml issue per error, and a lone error into one |
+| TestValidateReportsWhatTheRenderersRefuse | docker / podman | a relative libs.dir with no Resolver.Abs: Validate reports the module's mounts[0].source refusal as Shared through renderChecks; with Abs the file is clean |
+| TestGenerateKubernetesCarriesTheVersion | - | KubeOpts.Version 1.2.3 puts deploy.solace.com/version on every document right after the lib annotation; with none, no document carries it |
 
 ## internal/libs
 
@@ -1565,17 +1619,19 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestPodmanResourceProblems | cpuset range past the host / cpuset single core past the host / cpuset last core of the host | a core number at or above the CPU count is an error naming it and the host range, the last core passes |
 | TestPodmanResourceProblems | unknown cpu count skips the range checks | a host reporting no CPU count is not range-checked |
 | TestCpusetMax | - | the highest core of a cpuset list is read from numbers and ranges, and anything unreadable gives -1 |
-| TestPodmanLiveChecks | nothing asked, nothing run | no resources and no host-gateway entry make no podman call |
+| TestPodmanLiveChecks | nothing asked, nothing run | no resources and no extraHosts make no podman call |
 | TestPodmanLiveChecks | resources run one info | resources run one `podman info --format {{json .Host}}` and report the missing cpuset controller |
 | TestPodmanLiveChecks | rootful skips the controllers | a rootful scope reports no controller problem |
 | TestPodmanLiveChecks | an unreadable host is a warning | a failing podman info is a warning that podman.resources was not checked, never an error |
-| TestPodmanLiveChecks | host-gateway below 4.7 is an error | one `podman version` call answers for every host-gateway entry, and 4.6.2 is an error naming the first entry, podman 4.7 and the fix |
-| TestPodmanLiveChecks | host-gateway from 4.7 passes | 4.7.0 reports nothing |
-| TestPodmanLiveChecks | an unreadable version is a warning | a failing podman version is a warning that host-gateway was not checked |
+| TestPodmanLiveChecks | extraHosts below the floor is an error when validating | one `podman version` call answers for every entry, and 5.2.1 is an error naming podman 5.2, the 5.3 floor and the fix |
+| TestPodmanLiveChecks | extraHosts below the floor is a warning on deploy | 4.9.4-rhel on deploy is a warning that says the deploy goes on, never an error |
+| TestPodmanLiveChecks | extraHosts from the floor passes | 5.3.0, v5.8.2 and 6.0.0-rc1 report nothing |
+| TestPodmanLiveChecks | an unreadable version is a warning | a failing podman version is a warning that extraHosts was not checked against 5.3 |
+| TestPodmanLiveChecks | a version that cannot be told is a warning | a version that is not MAJOR.MINOR is a warning, even when validating |
 | TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite | memory controller missing | rootless deploy with podman.resources.memory and no memory controller exits non-zero naming the controller, after only the preflight and the info probe, with no unit written |
-| TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite | host-gateway on an old podman | deploy with a host-gateway entry on podman 4.6.2 is refused the same way, after only the preflight and the version probe |
-| TestValidateReportsPodmanHostProblems | - | validate reports the missing controllers, the cpuset past the host and the host-gateway version error in one run as env.yaml errors and exits 1; a capable host exits 0 |
-| TestValidatePodmanHostProbesAreOptional | - | validate on a podman spec with no resources and no host-gateway runs nothing |
+| TestDeployPodmanBelowTheExtraHostsFloorWarnsAndGoesOn | - | deploy with extraHosts on podman 4.6.2 warns that podman 4.6 is older than 5.3, reports no extraHosts error, and goes on past the version probe |
+| TestValidateReportsPodmanHostProblems | - | validate reports the missing controllers, the cpuset past the host and the extraHosts floor error in one run as env.yaml errors and exits 1; a capable host exits 0 |
+| TestValidatePodmanHostProbesAreOptional | - | validate on a podman spec with no resources and no extraHosts runs nothing |
 | TestDispatchHandlersMatchModel | verbs / generate targets / deploy platforms / completion shells | the dispatch handler sets and cliVerbs agree in *both* directions, so a command added to one cannot drift from the other |
 | TestPlatformMapsCoverThreeNames | - | platformNames, platformGenerators, actTargets and removeTargets agree in both directions -- a modeled platform with no handler, or a handler with no modeled entry, fails |
 | TestExitCodeContract | nil args | run(nil) returns exit code 2 |
@@ -1620,6 +1676,7 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestAllowCommandFlagRepeatableThreadsToRunner | - | `logs --command "lima podman"` without the flag exits 2 with zero runner calls; with `--allow-command` lima given twice, both calls (info, logs) run under `lima podman` |
 | TestDeployRefusesSudoCommandWhateverIsApproved | no approval / an unrelated approval | `docker.cli: sudo docker` is refused by the module's docker.cli check on deploy and by the guard's escalation rule on restart, named docker.cli: exit 2, zero runner calls, with or without `--allow-command` |
 | TestFailFastPrintsEverySharedProblemOrTheFirst | the first issue is shared / the first issue is the tool's own | when the first issue is from the module's check every shared issue is printed and none of the tool's own; otherwise only the first issue; exit 2 both ways |
+| TestUsageExitEachPrintsEveryJoinedProblem | joined / plain | a joined error prints one "error:" line per problem and a plain error one line; exit 2 both ways |
 | TestDeployKubernetesPreflightFailureStopsBeforeApply | - | a failing kubernetes preflight (auth can-i create deployments -n <ns>) stops with exit 1 and exactly 1 runner call |
 | TestDeployDockerPreflightFailureStopsBeforeWrite | - | a failing docker preflight (argv [docker info]) stops before the compose file is written, exit 1, exactly 1 runner call |
 | TestDeployPodmanPreflightFailureStopsBeforeWrite | - | a failing podman preflight (argv [podman info]) stops before the unit is written, exit 1, exactly 1 runner call |
@@ -1651,7 +1708,7 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestDownloadSetMapMatchesModel | - | downloadSets (main.go's set-name dispatch table), the model's download/jar Sets, and internal/libs.SetNames() all name exactly the same sets |
 | TestDownloadReadsDeployedImageFromEnv | default present / no env.yaml / explicit -e unreadable / defaulted malformed / no image block | the advisory config read: the image reaches libs.Input, an absent default is silent and still downloads, and only a file the operator named is systemic (exit 2) |
 | TestGenerateKubernetesStdout | - | exit 0 and stdout contains kind: Deployment |
-| TestGenerateDockerToFile | - | exit 0 and compose file opens with the defaulted, quoted project line, then contains services: and image: img:1 |
+| TestGenerateDockerToFile | - | exit 0 and compose file opens with the defaulted, quoted project line, then contains services: and image: "img:1" |
 | TestGeneratePodmanQuadletStdout | - | exit 0 and stdout contains unit banner '# === solmq-conn-util.container ===' |
 | TestGeneratePodmanOnlyLibsIsAHostPath | -e env.yaml from the file's own dir | the libs Volume= source is absolute even when -e is spelled relatively, and it is the only Volume=: the store selected in the same spec is a Secret= mount. A relative source is not a near-miss in a quadlet: systemd starts the unit with no useful cwd, and podman reads a source with no ./ or / prefix as a named volume, so `Volume=libs:...` would silently mount an empty volume over the jars |
 | TestDeployDockerSeamPipesComposeAndRuns | - | exit 0, no compose file on disk, 3 runner calls (preflight, the running probe, up) argv [docker compose -f - --project-directory <env.yaml's dir> up -d] with the compose file on stdin -- no -p, since the project is declared by the file's own name: key; the file carries the deploy digest label, and the child env ends with `_GEN_DEPLOY_SHA256` set to containercli.ComposeDigest of the file and the rest of the env |
@@ -1878,10 +1935,11 @@ names-only teardown cases),
 | TestRemoveKubernetesDeletesTheLibsVolumeAfterItsClaim | - | with libs.pvc.create naming nfs, remove probes deployments, persistentvolumeclaims, configmaps and persistentvolumes --all-namespaces, and deletes the Deployment, the claim, the PersistentVolume LibsPVName(ns, name-libs) with no namespace right after it, and the ConfigMap |
 | TestRemoveKubernetesSparesAnOperatorSecretWithADerivedName | credentials / imagePull | beside the material the tool would build it from, a derived Secret name stated in secrets.*.existing stays out of the delete and no secrets probe is asked, and that Secret then keeps the namespace |
 | TestRemoveRefusesAnUnsafeInstanceName | kubernetes.name upper case / kubernetes.name missing / kubernetes.namespace "--all-namespaces" / docker.name "--all" / podman.name "../solmq-conn" | exit 2 naming the key, nothing run, and a unit file above the quadlet directory left alone |
+| TestRemoveKubernetesRefusesANameTheManifestCannotHold | - | kubernetes.name 9conn with service.ports: remove, with and without --no-prompt, exits 2 with the module's Service name rule before the question, and nothing runs |
 | TestRemoveDockerRefusesAnUnsafeProjectName | --all / Solace_Connectors | a docker.projectName that is not a compose project name exits 2 naming the key, before the confirmation, with nothing run |
 | TestInstanceVerbsRefuseAFlagShapedName | docker.name "--format=x" / kubernetes.namespace "--all-namespaces", each for status container / logs / cli -- true | a name from env.yaml shaped like a flag is refused with exit 2 naming the key before anything runs |
 | TestRemoveKubernetesNeedsTheNamespace | remove / remove --no-prompt | a kubernetes remove of a file without kubernetes.namespace exits 2 with the error naming the key, before the confirmation is asked, and nothing runs |
-| TestDeployManifestOmitsTheNamespace | - | the manifest a deploy applies carries no Namespace document, while `generate --platform kubernetes` still emits one first |
+| TestDeployManifestOmitsTheNamespace | - | the manifest a deploy applies carries no Namespace document, while `generate --platform kubernetes` still emits the module's Namespace first: quoted name, the five ownership labels, the lib annotation and deploy.solace.com/version |
 | TestDeployNamespaceFlow | exists / absent allowed / absent refused / absent unanswered / unknown allowed / unknown refused / unknown unanswered / Namespace apply fails | an existing namespace asks no cluster permission and applies nothing extra; an absent or unreadable one asks `create namespaces` and applies the Namespace on its own before the manifest; absent and refused is MissingNamespace (exit 1, nothing applied); unreadable and refused warns and carries on; an unanswered probe or a failed Namespace apply is an error |
 | TestDeployWaitsForTheRollout | rolled out / refused / timed out; failed apply | the deploy waits for the Deployment after the apply and keeps one ok: line; a refused wait warns and exits 0, a timeout exits 1, and a failed apply is not waited on |
 | TestKubernetesProbeSets | credentials secret / service and libs claim with volume / no created secret | a deploy asks create of each kind the manifest writes -- once each, the Secret only when written, the Service only when enabled, persistentvolumes with --all-namespaces for libs.pvc.create; a remove asks delete of exactly the kinds it deletes from the keys the env file states (never secrets for the workflows' credentials) -- and never a namespaces probe other than the gate's delete |
@@ -1894,8 +1952,6 @@ names-only teardown cases),
 | TestRemoveNamespaceRefusesClusterNamespaces | default / kube-system / kube-public / kube-node-lease | refused before the occupancy listing even runs, so no emptiness result can authorise deleting one |
 | TestRemoveNamespaceProbeFailureLeavesItAlone | - | a failed listing leaves the namespace in place and says so, exit 0; a namespace is not worth deleting on a guess |
 | TestRemoveFailedTeardownSkipsTheNamespace | - | a failed teardown never probes or deletes the namespace: whatever did not come down is still in there |
-| TestNamespaceManifestMatchesWhatRenderEmits | - | the manifest `generate` writes starts with exactly the shared kube.NamespaceManifest text a deploy applies on its own, then a separator, so the two cannot drift |
-| TestRenderRefusesANamespaceThatIsNotALabel | - | Render writes the Namespace document through kube.NamespaceManifest, so a namespace that is not a DNS-1123 label (validate refuses it first) gets no manifest and an error naming it |
 | TestOwnedObjectsCoverEverythingThisReleaseCreates | every key stated / their-creds and their-pull / the derived names as existing | the safety net behind the occupancy check: a file stating every key that makes an object gives all seven, with their kinds, under the names deploy gives them; objects merely referenced (existing:, libs.pvc.existing) are *not* ours, nor is a derived name stated as existing -- the operator manages them and their presence is a real reason to keep the namespace |
 | TestRemoveNamespaceWithoutANamespaceSaysSo | - | a kubernetes section with no namespace has nothing to remove, and says so rather than acting on an empty name |
 | TestRemoveKubernetesSeamRejectsUnsafeCommand | - | a remove whose command the guard refuses exits 2 with nothing run: the namespace gate takes the argv the command was guarded into, so there is no second path around the allowlist |

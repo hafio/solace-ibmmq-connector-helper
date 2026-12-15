@@ -29,7 +29,7 @@ import (
 // Deleting is deliberately not part of the manifest delete. Deleting a Namespace
 // cascades to everything inside it, so a manifest carrying one -- piped to
 // `kubectl delete -f -` -- takes workloads this tool never deployed along with its
-// own. remove therefore deletes without a Namespace document (deploy.Teardown)
+// own. remove therefore deletes without a Namespace document (deploy.Refs)
 // and the namespace is settled here instead, in nsgate's order: refused outright for
 // the namespaces no tool should ever delete, and offered only once nothing else is
 // living in it.

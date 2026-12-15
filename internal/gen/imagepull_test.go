@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/deploy"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
 
@@ -26,54 +27,17 @@ func decodeAuths(t *testing.T, payload string) map[string]map[string]string {
 	return doc.Auths
 }
 
-// TestDockerConfigJSON pins the payload shape the kubelet reads: an auths map
-// keyed by registry, carrying the account plus the base64 "user:password" the
-// engines actually send. Both the Docker Hub fallback key and a private
-// registry are covered, since getting the key wrong means the credential is
-// simply never found.
-func TestDockerConfigJSON(t *testing.T) {
-	for _, tt := range []struct {
-		name, registry string
-	}{
-		{"private registry", "registry.internal:5000"},
-		{"docker hub fallback", spec.DefaultRegistry},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			payload, err := dockerConfigJSON(tt.registry, "svc", "hunter2")
-			if err != nil {
-				t.Fatal(err)
-			}
-			auths := decodeAuths(t, payload)
-			entry, ok := auths[tt.registry]
-			if !ok {
-				t.Fatalf("auths has no entry for %q: %v", tt.registry, auths)
-			}
-			if entry["username"] != "svc" || entry["password"] != "hunter2" {
-				t.Errorf("account = %v", entry)
-			}
-			if want := base64.StdEncoding.EncodeToString([]byte("svc:hunter2")); entry["auth"] != want {
-				t.Errorf("auth = %q, want %q", entry["auth"], want)
-			}
-		})
+// pullPayload returns the base64 .dockerconfigjson value of the image-pull
+// Secret in a rendered manifest, failing the test when there is none.
+func pullPayload(t *testing.T, manifest string) string {
+	t.Helper()
+	const key = "\".dockerconfigjson\": \""
+	i := strings.Index(manifest, key)
+	if i < 0 {
+		t.Fatalf("the manifest carries no .dockerconfigjson:\n%s", manifest)
 	}
-}
-
-// TestDockerConfigJSONEscapesAwkwardValues is why the document is marshalled
-// rather than concatenated: a password carrying a quote or a backslash must end
-// up as data, not reshape the JSON around it.
-func TestDockerConfigJSONEscapesAwkwardValues(t *testing.T) {
-	pass := `he said "hi"\ and {"auths":{}}`
-	payload, err := dockerConfigJSON("registry.internal", "svc", pass)
-	if err != nil {
-		t.Fatal(err)
-	}
-	auths := decodeAuths(t, payload)
-	if got := auths["registry.internal"]["password"]; got != pass {
-		t.Errorf("password round-trip = %q, want %q", got, pass)
-	}
-	if len(auths) != 1 {
-		t.Errorf("the password reshaped the document: %v", auths)
-	}
+	payload, _, _ := strings.Cut(manifest[i+len(key):], "\"")
+	return payload
 }
 
 // pullImage is a top-level image block on registry.internal with the given
@@ -98,7 +62,7 @@ func TestResolvePullSecret(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ps.Name != "regcred" || ps.DockerConfigJSON != "" {
+		if *ps != (deploy.PullSecret{Name: "regcred"}) {
 			t.Errorf("ps = %+v, want the name alone", ps)
 		}
 		if read {
@@ -107,7 +71,7 @@ func TestResolvePullSecret(t *testing.T) {
 	})
 
 	// Both halves are literal/variable pairs, so all four combinations have to
-	// reach the same payload. The Env forms are the ones a committed env.yaml
+	// reach the same account. The Env forms are the ones a committed env.yaml
 	// should use, and the literal forms are what every other credential position
 	// here also allows -- neither is a special case.
 	t.Run("both credentials in their Env form", func(t *testing.T) {
@@ -125,9 +89,8 @@ func TestResolvePullSecret(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := decodeAuths(t, ps.DockerConfigJSON)["registry.internal"]
-		if got["username"] != "svc" || got["password"] != "hunter2" {
-			t.Errorf("auths entry = %v, want the values read from the environment", got)
+		if want := (deploy.PullSecret{Name: "solmq-image-pull", Build: true, Registry: "registry.internal", Username: "svc", Password: "hunter2"}); *ps != want {
+			t.Errorf("ps = %+v, want the account read from the environment", ps)
 		}
 	})
 
@@ -138,9 +101,22 @@ func TestResolvePullSecret(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := decodeAuths(t, ps.DockerConfigJSON)["registry.internal"]
-		if got["username"] != "svc" || got["password"] != "hunter2" {
-			t.Errorf("auths entry = %v", got)
+		if want := (deploy.PullSecret{Name: "solmq-image-pull", Build: true, Registry: "registry.internal", Username: "svc", Password: "hunter2"}); *ps != want {
+			t.Errorf("ps = %+v, want the literal account", ps)
+		}
+	})
+
+	// The registry is the auths key the kubelet looks the account up by: an
+	// image with no registry is pulled from Docker Hub, under its own key.
+	t.Run("no registry: the Docker Hub key", func(t *testing.T) {
+		hub := pullImage("svc", "", "hunter2", "")
+		hub.Registry = ""
+		ps, err := resolvePullSecret("solmq-image-pull", true, hub, Resolver{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ps.Registry != spec.DefaultRegistry {
+			t.Errorf("registry = %q, want %q", ps.Registry, spec.DefaultRegistry)
 		}
 	})
 
@@ -156,14 +132,14 @@ func TestResolvePullSecret(t *testing.T) {
 		}
 	})
 
-	t.Run("create builds the payload", func(t *testing.T) {
+	t.Run("create resolves the account", func(t *testing.T) {
 		ps, err := resolvePullSecret("solmq-image-pull", true, img,
 			Resolver{Env: func(k string) (string, bool) { return "hunter2", k == "REGISTRY_PASSWORD" }})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if auths := decodeAuths(t, ps.DockerConfigJSON); auths["registry.internal"]["password"] != "hunter2" {
-			t.Errorf("auths = %v", auths)
+		if !ps.Build || ps.Username != "svc" || ps.Password != "hunter2" {
+			t.Errorf("ps = %+v, want a Secret to build from svc and the variable's value", ps)
 		}
 	})
 
@@ -256,7 +232,7 @@ func TestGenerateKubernetesImagePull(t *testing.T) {
 		if len(errs) > 0 {
 			t.Fatalf("unexpected errors: %v", errs)
 		}
-		if !strings.Contains(out, "imagePullSecrets:\n        - name: regcred\n") {
+		if !strings.Contains(out, "imagePullSecrets:\n      - name: \"regcred\"\n") {
 			t.Errorf("imagePullSecrets entry missing:\n%s", out)
 		}
 		if strings.Contains(out, "dockerconfigjson") {
@@ -271,10 +247,10 @@ func TestGenerateKubernetesImagePull(t *testing.T) {
 		}
 		// Named after kubernetes.name, so a second instance in the namespace
 		// can neither overwrite it nor delete it on remove.
-		if !strings.Contains(out, "imagePullSecrets:\n        - name: solmq-image-pull\n") {
+		if !strings.Contains(out, "imagePullSecrets:\n      - name: \"solmq-image-pull\"\n") {
 			t.Errorf("imagePullSecrets entry missing:\n%s", out)
 		}
-		if !strings.Contains(out, "kind: Secret\nmetadata:\n  name: solmq-image-pull\n") {
+		if !strings.Contains(out, "kind: Secret\nmetadata:\n  name: \"solmq-image-pull\"\n") {
 			t.Errorf("the created Secret must carry the derived name:\n%s", out)
 		}
 		if !strings.Contains(out, "type: kubernetes.io/dockerconfigjson\n") {
@@ -282,15 +258,27 @@ func TestGenerateKubernetesImagePull(t *testing.T) {
 		}
 		// Pull the payload back out and confirm it round-trips to the real
 		// account -- and that the password is nowhere else in the manifest.
-		const key = ".dockerconfigjson: "
-		i := strings.Index(out, key)
-		payload := strings.SplitN(out[i+len(key):], "\n", 2)[0]
+		payload := pullPayload(t, out)
 		auths := decodeAuths(t, payload)
 		if got := auths["registry.internal"]; got["username"] != "svc" || got["password"] != "hunter2" {
 			t.Errorf("auths entry = %v", got)
 		}
 		if strings.Contains(strings.ReplaceAll(out, payload, ""), "hunter2") {
 			t.Errorf("the registry password leaked outside the Secret payload:\n%s", out)
+		}
+	})
+
+	// The module marshals the payload rather than concatenating it: a password
+	// carrying a quote or a backslash ends up as data, not reshaping the JSON.
+	t.Run("an awkward password round-trips as data", func(t *testing.T) {
+		const pass = `he said "hi"\ and {"auths":{}}`
+		out, errs := run("both", "", func(k string) (string, bool) { return pass, k == "REGISTRY_PASSWORD" })
+		if len(errs) > 0 {
+			t.Fatalf("unexpected errors: %v", errs)
+		}
+		auths := decodeAuths(t, pullPayload(t, out))
+		if got := auths["registry.internal"]["password"]; got != pass || len(auths) != 1 {
+			t.Errorf("auths = %v, want the one registry with the password as written", auths)
 		}
 	})
 

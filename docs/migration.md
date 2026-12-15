@@ -74,6 +74,23 @@ The keys are explained in [configuration.md](configuration.md).
   Its port no longer defaults to the management port: state it.
 - **`docker.projectName` may hold `_`.** The rule is compose's own now:
   lower-case letters, digits, `_` and `-`, starting with a letter or digit.
+- **Every artifact is written anew.** The shared module writes the compose
+  file, the quadlet unit and the manifests: each string quoted, the five
+  ownership labels on everything, the privilege posture and the pull policy
+  stated. The first `deploy` after the upgrade recreates the container or
+  rolls the pods even when nothing else changed.
+- **The docker restart default is `always`.** It was `unless-stopped`; write
+  `restart: unless-stopped` to keep it.
+- **`/tmp` stays writable under the read-only root**: a `tmpfs` on docker, an
+  `emptyDir` on kubernetes; podman keeps one on its own.
+- **podman needs 4.6 or newer, and 5.3 or newer with `extraHosts`.** Extra
+  hosts are written as `AddHost=` lines, which quadlet takes from 5.3. Below
+  5.3, `validate` reports an error and `deploy` warns and goes on.
+- **`network.ports` beside `network.mode: host` or `none` is an error.** Neither
+  network publishes a port; earlier releases dropped them.
+- **The kubernetes credentials Secret is mounted one key at a time.** A
+  `secrets.credentials.existing` Secret that lacks a key the config names stops
+  the pod at mount.
 
 ## 2. Renamed keys
 
@@ -128,7 +145,7 @@ Only the top-level names below change outside the platform sections and
 | `kubernetes.deployment.spread` | `kubernetes.placement.spread` |
 | `kubernetes.deployment.affinity` | `kubernetes.placement.affinity` |
 | `kubernetes.service.enabled: true` with `kubernetes.service.port` | `kubernetes.service.ports`, a list: `- port: 8090`. A `port: "8081:8090"` becomes `port: 8081` with `targetPort: 8090`. No list, no Service |
-| `kubernetes.run-as: "<uid>:<gid>"` | `kubernetes.containerSecurity.runAsUser: <uid>` and `runAsGroup: <gid>`, which set the pod's ids today, and `kubernetes.securityContext.runAsUser: <uid>` and `fsGroup: <gid>`, so the pod's own pair matches when a later release writes it. Both pairs default to `1000` and `0`, so `"1000:0"` can go |
+| `kubernetes.run-as: "<uid>:<gid>"` | `kubernetes.containerSecurity.runAsUser: <uid>` and `runAsGroup: <gid>`, the container's ids, and `kubernetes.securityContext.runAsUser: <uid>` and `fsGroup: <gid>`, the pod's. Both pairs default to `1000` and `0`, so `"1000:0"` can go |
 | `kubernetes.run-as: image` | `default` in all four ids: `containerSecurity.runAsUser`, `containerSecurity.runAsGroup`, `securityContext.runAsUser`, `securityContext.fsGroup` |
 | `kubernetes.secrets.credentials.existing` | unchanged |
 | `kubernetes.secrets.image-pull.name` | `kubernetes.secrets.imagePull.existing` |
@@ -163,23 +180,23 @@ Each of these is now an unknown key, and the load stops naming it.
 ## 4. New keys
 
 Each has a default, so a file needs none of them. A key marked *later* is
-checked now and written into the artifacts by a later release.
+checked now and used by a later release.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `docker.compose` | unset | `plugin` or `standalone`; *later* |
 | `docker.context` | unset | `--context` for every docker command |
-| `docker.imagePullPolicy`, `podman.imagePullPolicy` | `missing` | when the engine pulls the image; *later* |
-| `docker.readOnlyRoot`, `podman.readOnlyRoot` | `true` | a read-only root file system; *later* |
-| `docker.network.mode`, `podman.network.mode` | unset | the engine's network word; *later* |
+| `docker.imagePullPolicy`, `podman.imagePullPolicy` | `missing` | when the engine pulls the image |
+| `docker.readOnlyRoot`, `podman.readOnlyRoot` | `true` | a read-only root file system |
+| `docker.network.mode`, `podman.network.mode` | unset | the engine's network word |
 | `kubernetes.contextFile` | unset | `--kubeconfig` for every kubectl command |
 | `kubernetes.context` | unset | `--context` for every kubectl command |
-| `kubernetes.imagePullPolicy` | unset | `Always`, `IfNotPresent` or `Never`; *later* |
-| `kubernetes.service.type` | `ClusterIP` | `ClusterIP`, `NodePort` or `LoadBalancer`; *later* |
-| `kubernetes.service.ports[].name`, `.port`, `.targetPort`, `.protocol` | none; `targetPort` is `port`, `protocol` is TCP | the Service's ports; `protocol` *later* |
-| `kubernetes.securityContext.runAsUser`, `.fsGroup` | `1000`, `0` | the pod's ids; *later* |
+| `kubernetes.imagePullPolicy` | unset | `Always`, `IfNotPresent` or `Never` |
+| `kubernetes.service.type` | `ClusterIP` | `ClusterIP`, `NodePort` or `LoadBalancer` |
+| `kubernetes.service.ports[].name`, `.port`, `.targetPort`, `.protocol` | none; `targetPort` is `port`, `protocol` is TCP | the Service's ports |
+| `kubernetes.securityContext.runAsUser`, `.fsGroup` | `1000`, `0` | the pod's ids |
 | `kubernetes.containerSecurity.runAsUser`, `.runAsGroup` | `1000`, `0` | the connector's identity, which replaces `run-as` |
-| `kubernetes.containerSecurity.readOnlyRootFilesystem` | `true` | a read-only root file system; *later* |
+| `kubernetes.containerSecurity.readOnlyRootFilesystem` | `true` | a read-only root file system |
 
 ## 5. A whole file, before and after
 

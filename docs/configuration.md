@@ -925,8 +925,10 @@ Rules:
   fine. Every problem of every entry is reported, each at its entry, such as
   `extraHosts[1].ip`.
 - `host-gateway` is the host itself. It works on docker and podman only.
-- `host-gateway` on podman needs podman 4.7 or newer. `deploy` and `validate` check the
-  installed version.
+- On podman any entry needs podman 5.3 or newer, the first release whose quadlet
+  takes `AddHost=`. `deploy` and `validate` ask the installed podman: below 5.3
+  `validate` reports an error and `deploy` warns and goes on; a version that
+  cannot be read is a warning in both.
 - A pod's `hostAliases` takes an address only, so on kubernetes a `host-gateway`
   entry is an error in `validate` when the `kubernetes` section is present.
   Every other command leaves the entry out of the Deployment without a word, so
@@ -936,7 +938,7 @@ Rules:
 | Platform | Where each hostname goes |
 |---|---|
 | docker | compose `extra_hosts:`, one `<hostname>:<ip>` item per hostname |
-| podman | one `PodmanArgs=--add-host=<hostname>:<ip>` line per hostname in the unit |
+| podman | one `AddHost=<hostname>:<ip>` line per hostname in the unit |
 | kubernetes | the pod's `hostAliases:`, one item per entry |
 
 ### Connector 2.x and 3.x
@@ -963,9 +965,15 @@ Each section is optional. `generate` renders the resolved platform's artifacts,
 [operations.md](operations.md#1-commands)). A run whose resolved section is
 absent is an error.
 
-Some keys are marked *checked now, written later*: they are read and checked in
-this release, so a wrong value fails as it will later, but the artifacts do not
-carry them yet. A later release writes them.
+Every artifact is written by the shared module's renderers. Each one states its
+privilege posture (section 9.5), quotes every string it writes, and carries the
+five ownership labels `app.kubernetes.io/managed-by` and
+`services.solace.com/product` (`solmq-conn-util`), `services.solace.com/solution`
+(`accelerator`), `services.solace.com/developed-by` (`apac-psg`) and
+`deploy.solace.com/instance` (the section's `name`). Kubernetes documents also
+carry the `deploy.solace.com/lib` annotation and `deploy.solace.com/version`,
+the tool's version. A value the module refuses stops `validate`, `generate`
+and `deploy`, every problem listed.
 
 ### 9.1 Keys common to every platform
 
@@ -975,7 +983,7 @@ carry them yet. A later release writes them.
 | `context` | docker, kubernetes | the docker context or kubeconfig context every command runs against, passed as `--context`; optional |
 | `contextFile` | kubernetes | the kubeconfig file, passed as `--kubeconfig`; optional. A leading `~` is expanded |
 | `name` | all | the instance name, a DNS label (docker and podman default to `connector`; kubernetes requires it). Every object the tool creates is named after it, and `status`, `logs` and `cli` find instances by it |
-| `imagePullPolicy` | all | when the engine pulls the image, in the engine's own words; default `missing` on docker and podman, none on kubernetes. Checked now, written later |
+| `imagePullPolicy` | all | when the engine pulls the image, in the engine's own words; default `missing` on docker and podman (compose `pull_policy:`, the unit's `Pull=`), none on kubernetes (`imagePullPolicy:` when set) |
 | `runAs` | docker, podman | `"<uid>:<gid>"`, `"<uid>"` (gid 0), or `default`; default `1000:0` ([section 9.5](#95-run-as-and-hardening)). Kubernetes states the identity in `securityContext` and `containerSecurity` |
 | `libs` | all | where the IBM MQ jars come from; fill with `download jar mq` ([operations.md](operations.md#10-download-jar)) |
 
@@ -1048,8 +1056,8 @@ kubernetes:
 | Key | Meaning |
 |---|---|
 | `cli`, `context`, `contextFile` | the command line ([section 9.1](#91-keys-common-to-every-platform)) |
-| `name`, `namespace` | required DNS labels. `generate kubernetes` emits a `kind: Namespace` document first, so a manual apply works; `deploy` applies none and creates the namespace on its own only when it is absent. Every name derived from `name` (`<name>-credentials`, `<name>-image-pull` and the rest) and `<namespace>-<name>-libs-pv` must stay within 63 characters |
-| `imagePullPolicy` | `Always`, `IfNotPresent` or `Never`; unset writes none. Checked now, written later |
+| `name`, `namespace` | required DNS labels. `generate kubernetes` emits a labelled `kind: Namespace` document first, so a manual apply works; `deploy` applies none and creates the namespace on its own only when it is absent. Every name derived from `name` (`<name>-credentials`, `<name>-image-pull` and the rest) and `<namespace>-<name>-libs-pv` must stay within 63 characters |
+| `imagePullPolicy` | `Always`, `IfNotPresent` or `Never`; unset writes none |
 | `replicas` | default `1`; 1 or more. `standalone` requires `1` |
 | `resources.cpu`, `resources.memory` | Kubernetes quantities such as `500m` and `1Gi`, written as identical requests and limits. A `cpu` of zero is an error. There is no `cpuset`: a pod spec has no field that pins to cores |
 | `placement.spread` | `none` (default), `preferred` or `required`: pod anti-affinity on `kubernetes.io/hostname`. `required` leaves replicas beyond the node count `Pending` |
@@ -1057,15 +1065,15 @@ kubernetes:
 | `placement.tolerations` | Kubernetes' own fields: `key`, `operator`, `value`, `effect`, `tolerationSeconds`. `validate` applies the API server's rules. An entry with no field at all is an error: Kubernetes reads it as tolerating every taint |
 | `placement.affinity` | written as it stands; `validate` checks only the outline and refuses `podAntiAffinity` together with a `spread` other than `none` |
 | `service.ports` | the Service's ports, one entry each: `name` (a DNS label, required when there are several), `port` (1 to 65535), `targetPort` (the container port; default `port`) and `protocol` (`TCP` or `UDP`). No two entries share a port and protocol. With no entry the tool writes no Service. A single unnamed port is named `management` |
-| `service.type` | `ClusterIP` (default), `NodePort` or `LoadBalancer`. Checked now, written later: until then the Service carries no type, which Kubernetes reads as `ClusterIP`. `service.ports[].protocol` is likewise checked now and written later |
-| `securityContext.runAsUser`, `fsGroup` | the pod's ids: each a plain id from 0 to 2147483647, or `default`; both or neither; default `1000` and `0`. Checked now, written later: until then the pod takes its ids from `containerSecurity` |
-| `containerSecurity.runAsUser`, `runAsGroup` | the connector's identity: each a plain id, or `default`; both or neither; default `1000` and `0`. Written as the pod's `runAsUser` and `runAsGroup`, with the gid also as `fsGroup`. `default` in both writes no ids ([section 9.5](#95-run-as-and-hardening)) |
-| `containerSecurity.readOnlyRootFilesystem` | `true` (default) or `false`. Checked now, written later |
-| `secrets.credentials.existing` | a Secret you manage, mounted in place of `<name>-credentials`; it must carry the keys of [section 10.2](#102-mount-names). Unset: the tool builds `<name>-credentials` from the resolved values whenever the config names a credential |
+| `service.type` | `ClusterIP` (default), `NodePort` or `LoadBalancer`, written as the Service's `type`. `service.ports[].protocol` is written when stated |
+| `securityContext.runAsUser`, `fsGroup` | the pod's ids: each a plain id from 0 to 2147483647, or `default`; both or neither; default `1000` and `0`. Written as the pod's `runAsUser` and `fsGroup`; `default` in both writes neither |
+| `containerSecurity.runAsUser`, `runAsGroup` | the connector's identity: each a plain id, or `default`; both or neither; default `1000` and `0`. Written as the container's `runAsUser` and `runAsGroup`, with `runAsNonRoot: true` when the uid is not 0, and the same on the libs-download init container. `default` in both writes no ids ([section 9.5](#95-run-as-and-hardening)) |
+| `containerSecurity.readOnlyRootFilesystem` | `true` (default) or `false`. With `true` the pod mounts an `emptyDir` at `/tmp`, which stays writable |
+| `secrets.credentials.existing` | a Secret you manage, mounted in place of `<name>-credentials`, one key at a time; it must carry the keys of [section 10.2](#102-mount-names), and a key it lacks stops the pod at mount. Unset: the tool builds `<name>-credentials` from the resolved values whenever the config names a credential |
 | `secrets.imagePull.existing` | a pull Secret you made. Unset: the tool builds `<name>-image-pull` from the `image` account when one is set ([section 10.4](#104-registry-credentials)). Set beside an `image` account: refused, keep one |
 | `libs.pvc.existing` | a PVC that already holds the jars; never deleted by `remove` |
 | `libs.pvc.create` | `storage` (default `1Gi`) and `nfs.server` / `nfs.path`: an NFS PersistentVolume `<namespace>-<name>-libs-pv` and claim `<name>-libs`. Capacity and NFS settings are immutable once created; `deploy` warns when it re-applies an existing PV |
-| `libs.download` | `urls`, `image` (`registry`, `name`, `tag`, as the top-level `image`; default `busybox` with tag `1.37`), optional `pvc`; an initContainer wgets each URL into `/libs` |
+| `libs.download` | `urls`, `image` (`registry`, `name`, `tag`, as the top-level `image`; default `busybox` with tag `1.37`), optional `pvc`; an initContainer wgets each URL into `/libs`, with a read-only root and the connector's container ids |
 
 TLS stores need no kubernetes setting. Every store a connection selects reaches
 the pod in one projected volume at `/app/external/classpath/truststores`, mode
@@ -1116,7 +1124,7 @@ docker:
   context: build-host            # optional; --context
   name: solmq-connector
   projectName: solace-ibmmq-connectors   # the compose project
-  restart: unless-stopped
+  restart: always                # the default
   runAs: "1000:0"
   network:
     ports:
@@ -1136,12 +1144,12 @@ docker:
 | `compose` | how compose runs: `plugin` or `standalone`; unset is the default. Checked now, used later: until then the tool runs `docker compose` |
 | `projectName` | the compose project, emitted as the file's `name:`; default `solace-ibmmq-connectors`. Lower-case letters, digits, `_` and `-`, starting with a letter or digit. `status` reads it back off the container and flags a mismatch |
 | `name` | the container name, a DNS label; default `connector` |
-| `restart` | compose's words: `no`, `always`, `on-failure`, `on-failure:<n>`, `unless-stopped` (default) |
-| `imagePullPolicy` | compose's pull policy: `always`, `missing` (default), `never`, `daily`, `weekly`, `if_not_present`, or `every_<duration>` such as `every_12h`. Checked now, written later |
+| `restart` | compose's words: `no`, `always` (default), `on-failure`, `on-failure:<n>`, `unless-stopped` |
+| `imagePullPolicy` | compose's pull policy: `always`, `missing` (default), `never`, `daily`, `weekly`, `if_not_present`, or `every_<duration>` such as `every_12h` |
 | `runAs` | the identity ([section 9.5](#95-run-as-and-hardening)) |
-| `readOnlyRoot` | `true` (default) or `false`: whether the container's root file system is read-only. Checked now, written later |
-| `network.mode` | `bridge`, `host` or `none`; unset is compose's default. Checked now, written later |
-| `network.ports` | `[ip:]host:container[/tcp\|/udp]`, one entry each. A bare port `N` means `N:N`, a range such as `8080-8081` works on both sides, and an IPv6 bind address goes in brackets. Ports run 1 to 65535. Omit it and nothing is published; the tool never needs one |
+| `readOnlyRoot` | `true` (default) or `false`: whether the container's root file system is read-only (compose `read_only:`). With `true`, `/tmp` is a `tmpfs` and stays writable |
+| `network.mode` | `bridge`, `host` or `none`, written as `network_mode:`; unset gives the project's own `default` bridge network |
+| `network.ports` | `[ip:]host:container[/tcp\|/udp]`, one entry each. A bare port `N` means `N:N`, a range such as `8080-8081` works on both sides, and an IPv6 bind address goes in brackets. Ports run 1 to 65535. Omit it and nothing is published; the tool never needs one. Ports beside `network.mode` `host` or `none` are refused: neither network publishes a port |
 | `resources.cpu` | a quota of CPUs, a plain number such as `1.5`, above 0. Not a Kubernetes quantity such as `500m`. Written as compose `cpus:` |
 | `resources.cpuset` | the cores to pin to, comma-separated numbers and `low-high` ranges such as `0-3,5`. Written as compose `cpuset:` |
 | `resources.memory` | `<n>[b\|k\|m\|g]` in either case; the unit is required and the value is at least `6m`. Not a Kubernetes quantity such as `1Gi`. Written as compose `mem_limit:`. This is the limit the JVM sees |
@@ -1160,11 +1168,13 @@ What `deploy` produces:
   `/app/external/classpath/truststores/<store name>`. `deploy` and `validate`
   refuse a missing file or a directory there.
 - A created store travels as a base64 compose secret and is decoded into memory
-  at every start. The file then also carries `command:` and an init script. A
+  at every start. The file then also carries `entrypoint:`, `command:` and an
+  init script, and a second `tmpfs` entry for the stores directory. A
   hand-run `docker compose up` on such a file fails naming the unset
   `_GEN_TLS_<STORE>_STORE` variable.
 - The service is labelled with a digest of every selected store, so `compose
-  up` recreates the container exactly when a store changed.
+  up` recreates the container exactly when a store changed, and with a deploy
+  digest of the file and its environment, so a rotated credential does too.
 - A healthcheck runs the status script's `--health` mode every 30s, which fills
   the `HEALTH` column of `status container`. Nothing restarts on failure.
 
@@ -1203,11 +1213,11 @@ podman:
 | `rootful` | `false` by default: podman is deployed rootless, as the user running `deploy`, with no `sudo`. `true` deploys the rootful engine and needs root. A non-root user setting it is refused, and so is root without it (exit 2, nothing runs): deploying on behalf of a rootless user is not built yet, so run as that user itself |
 | `name` | the container name, a DNS label; default `connector` |
 | `restart` | systemd's `Restart=` values: `no`, `always` (default), `on-success`, `on-failure`, `on-abnormal`, `on-abort`, `on-watchdog`. Compose's `unless-stopped` is an error |
-| `imagePullPolicy` | quadlet's pull policy: `always`, `missing` (default), `never` or `newer`. Checked now, written later |
+| `imagePullPolicy` | quadlet's pull policy: `always`, `missing` (default), `never` or `newer`, written as `Pull=` |
 | `runAs` | the identity ([section 9.5](#95-run-as-and-hardening)) |
-| `readOnlyRoot` | as docker. Checked now, written later |
-| `network.mode` | `private`, `bridge`, `pasta`, `slirp4netns`, `host` or `none`; unset is podman's default. Checked now, written later |
-| `network.ports`, `libs.dir` | as docker |
+| `readOnlyRoot` | as docker, written as `ReadOnly=`; podman keeps `/tmp` writable on its own |
+| `network.mode` | `private`, `bridge`, `pasta`, `slirp4netns`, `host` or `none`, written as `Network=`; unset writes `Network=private` |
+| `network.ports`, `libs.dir` | as docker, ports beside `host` or `none` refused alike |
 | `resources` | `cpu`, `cpuset` and `memory` follow the docker rules. Each set key becomes a `PodmanArgs=` line: `--cpus`, `--cpuset-cpus`, `--memory` |
 
 What `deploy` produces: one `.container` quadlet unit, and nothing else on
@@ -1252,7 +1262,9 @@ every selected store are loaded into podman's secret store and mounted back by
   `deploy` creates.
 - With the default `file` driver the secrets live under
   `~/.local/share/containers/storage/secrets/` (rootless) or
-  `/var/lib/containers/storage/secrets/` (root). Requires podman 4.5 or newer.
+  `/var/lib/containers/storage/secrets/` (root).
+- Every unit needs podman 4.6 or newer, and podman 5.3 or newer when it carries
+  `extraHosts` ([Extra hosts](#extra-hosts)).
 
 ### 9.5 Run-as and hardening
 
@@ -1271,11 +1283,13 @@ On kubernetes it is `containerSecurity.runAsUser` and `runAsGroup`, default
 ([section 9.2](#92-kubernetes)).
 
 Quote the value. A uid of 0 warns. The restrictions are always written:
-kubernetes `runAsNonRoot`, `fsGroup`, `seccompProfile: RuntimeDefault`,
-`allowPrivilegeEscalation: false`, all capabilities dropped; docker `privileged:
-false`, `cap_drop: [ALL]`, `no-new-privileges`; podman `NoNewPrivileges=true`,
-`DropCapability=all`. Under `default` the connector is root without root's
-capabilities.
+kubernetes `seccompProfile: RuntimeDefault` and `automountServiceAccountToken:
+false` on the pod, and `allowPrivilegeEscalation: false`, `privileged: false`,
+all capabilities dropped, `readOnlyRootFilesystem` and, for a uid other than 0,
+`runAsNonRoot: true` on every container; docker `privileged: false`, `cap_drop:
+- ALL`, `no-new-privileges=true` and `read_only`; podman `NoNewPrivileges=true`,
+`DropCapability=all` and `ReadOnly=`. Under `default` the connector is root
+without root's capabilities.
 
 What the identity has to read:
 
@@ -1303,9 +1317,8 @@ be read) and `podman system migrate`. Or pick an id inside the range, or set
 exits 1 before it stores or writes anything; `validate` reports a host error.
 
 **OpenShift**: set `containerSecurity.runAsUser` and `runAsGroup` to `default`,
-and `securityContext.runAsUser` and `fsGroup` too, so the later release that
-writes the pod's pair leaves the ids to the SCC as well. The restrictions match
-the `restricted-v2` SCC.
+and `securityContext.runAsUser` and `fsGroup` too, so the pod's pair is left to
+the SCC as well. The restrictions match the `restricted-v2` SCC.
 
 ### 9.6 What remove deletes
 
@@ -1379,9 +1392,9 @@ names it wrote, so `application.yml` reads `${SOL_PASSWORD}` and a
 
 | Platform | Delivery | Requires |
 |---|---|---|
-| kubernetes | the `<name>-credentials` Secret, built by the tool, or your `secrets.credentials.existing` one, mounted as a volume, `0400`, no `envFrom`; `automountServiceAccountToken: false` | nothing: the tool builds the Secret whenever the config names a credential |
+| kubernetes | the `<name>-credentials` Secret, built by the tool, or your `secrets.credentials.existing` one, mounted as a projected volume one key at a time, `0400`, no `envFrom`; `automountServiceAccountToken: false` | nothing: the tool builds the Secret whenever the config names a credential |
 | docker | compose `secrets:` from the environment provider, injected into the compose child process only | Compose v2.23.1+ |
-| podman | podman secrets `<name>-<KEY>`, mounted by `Secret=` lines; removed by `remove` | podman 4.5+ |
+| podman | podman secrets `<name>-<KEY>`, mounted by `Secret=` lines; removed by `remove` | podman 4.6+ |
 
 For a kubernetes `existing` Secret, create it from your `-env` names:
 

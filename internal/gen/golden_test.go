@@ -147,6 +147,20 @@ func dirReader() func(string) ([]byte, error) {
 	}
 }
 
+// dirAbs resolves a path of the golden env.yaml against the spec folder, as
+// the CLI resolves one against env.yaml's folder: the module writes a bind
+// mount only from an absolute host path.
+func dirAbs(p string) string {
+	if filepath.IsAbs(p) {
+		return p
+	}
+	abs, err := filepath.Abs(filepath.Join(specsDir, p))
+	if err != nil {
+		return p
+	}
+	return abs
+}
+
 func mustRead(t *testing.T, p string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(p)
@@ -181,7 +195,7 @@ func TestGoldenConfig(t *testing.T) {
 func TestConfigIsWhatDeployShips(t *testing.T) {
 	setGoldenCredEnv(t)
 	req := loadSpecs(t)
-	res := gen.Resolver{Env: os.LookupEnv, ReadFile: dirReader()}
+	res := gen.Resolver{Env: os.LookupEnv, ReadFile: dirReader(), Abs: dirAbs}
 	cfg, errs, _ := gen.Config(req, res)
 	if len(errs) > 0 {
 		t.Fatalf("config: %v", errs)
@@ -233,14 +247,14 @@ func TestGoldenKubernetesCreate(t *testing.T) {
 
 	appYAML := norm(string(mustRead(t, "../../testdata/golden/application.yml")))
 	want := norm(strings.Join([]string{
-		namespaceDoc, // deploy always emits the Namespace first
+		namespaceDoc(), // deploy always emits the Namespace first
 		configMapDoc(appYAML, true),
-		credDoc,
+		credDoc(),
 		storesDoc(t),
-		pvDoc,
-		pvcDoc,
-		deploymentDoc("solmq-connector-credentials", true, true, true), // credentials + stores + syslog + libs
-		serviceDoc,
+		pvDoc(),
+		pvcDoc(),
+		deploymentDoc("solmq-connector-credentials", true, true), // credentials + stores + syslog + libs
+		serviceDoc(),
 	}, "---\n"))
 	if norm(out) != want {
 		t.Errorf("kubernetes(create) mismatch\n%s", lineDiff(want, norm(out)))
@@ -262,11 +276,11 @@ func TestGoldenKubernetesNoSecrets(t *testing.T) {
 	// and a selected store the tool holds is delivered with nothing to
 	// configure, as on docker and podman.
 	want := norm(strings.Join([]string{
-		namespaceDoc,
+		namespaceDoc(),
 		configMapDoc(appYAML, false),
 		storesDoc(t),
-		deploymentDoc("their-creds", true, false, false), // their credentials + stores; no syslog or libs
-		serviceDoc,
+		deploymentDoc("their-creds", false, false), // their credentials + stores; no syslog or libs
+		serviceDoc(),
 	}, "---\n"))
 	if norm(out) != want {
 		t.Errorf("kubernetes(no-secrets) mismatch\n%s", lineDiff(want, norm(out)))
@@ -275,282 +289,304 @@ func TestGoldenKubernetesNoSecrets(t *testing.T) {
 
 // ---- expected document builders ---------------------------------------------
 
-const namespaceDoc = `apiVersion: v1
-kind: Namespace
-metadata:
-  name: solace-connectors
-`
+// goldenNamespace is the golden spec's kubernetes.namespace.
+const goldenNamespace = "solace-connectors"
 
-func configMapDoc(appYAML string, withLogback bool) string {
-	var b strings.Builder
-	b.WriteString("apiVersion: v1\nkind: ConfigMap\nmetadata:\n")
-	b.WriteString("  name: solmq-connector-config\n  namespace: solace-connectors\n")
-	b.WriteString("data:\n  application.yml: |\n")
-	for _, ln := range strings.Split(strings.TrimSuffix(appYAML, "\n"), "\n") {
+// ownedMeta is the metadata the module writes on every document of the golden
+// instance: the name, the namespace when the kind has one, the five ownership
+// labels in the module's order -- the tool, its solution and team, and the
+// instance, which is kubernetes.name -- and the lib annotation, go-deploy-devel
+// in a test build, which the linker never stamps. KubeOpts.Version is empty
+// here, so no version annotation follows it.
+func ownedMeta(name, namespace string) string {
+	m := "metadata:\n  name: " + quote(name) + "\n"
+	if namespace != "" {
+		m += "  namespace: " + quote(namespace) + "\n"
+	}
+	return m + `  labels:
+    "app.kubernetes.io/managed-by": "solmq-conn-util"
+    "services.solace.com/product": "solmq-conn-util"
+    "services.solace.com/solution": "accelerator"
+    "services.solace.com/developed-by": "apac-psg"
+    "deploy.solace.com/instance": "solmq-connector"
+  annotations:
+    "deploy.solace.com/lib": "go-deploy-devel"
+`
+}
+
+// blockLines writes text as the lines of a block scalar four spaces in, an
+// empty line as a bare newline, as the module writes a ConfigMap value.
+func blockLines(b *strings.Builder, text string) {
+	for _, ln := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
 		if ln == "" {
 			b.WriteString("\n")
 		} else {
 			b.WriteString("    " + ln + "\n")
 		}
 	}
+}
+
+// namespaceDoc is the Namespace, cluster-scoped, so its metadata has no
+// namespace.
+func namespaceDoc() string {
+	return "apiVersion: v1\nkind: Namespace\n" + ownedMeta(goldenNamespace, "")
+}
+
+// configMapDoc is the ConfigMap: its keys in sorted order, each value a block
+// whose one trailing newline needs no chomping indicator.
+func configMapDoc(appYAML string, withLogback bool) string {
+	var b strings.Builder
+	b.WriteString("apiVersion: v1\nkind: ConfigMap\n" + ownedMeta("solmq-connector-config", goldenNamespace))
+	b.WriteString("data:\n  \"application.yml\": |\n")
+	blockLines(&b, appYAML)
 	if withLogback {
-		b.WriteString("  logback-spring.xml: |\n")
-		for _, ln := range strings.Split(strings.TrimSuffix(logback.XML("udp"), "\n"), "\n") {
-			if ln == "" {
-				b.WriteString("\n")
-			} else {
-				b.WriteString("    " + ln + "\n")
-			}
-		}
+		b.WriteString("  \"logback-spring.xml\": |\n")
+		blockLines(&b, logback.XML("udp"))
 	}
 	// The status script is always present, regardless of secrets/syslog/libs:
 	// the operator execs it inside the container in every configuration. 8090
 	// mirrors the golden fixture's management.port, unaffected by which
 	// kubernetes: block (create vs. no-secrets) the caller swapped in.
-	b.WriteString("  status: |\n")
-	for _, ln := range strings.Split(strings.TrimSuffix(statusscript.Render(8090, spec.StatusUserName), "\n"), "\n") {
-		if ln == "" {
-			b.WriteString("\n")
-		} else {
-			b.WriteString("    " + ln + "\n")
-		}
-	}
+	b.WriteString("  \"status\": |\n")
+	blockLines(&b, statusscript.Render(8090, spec.StatusUserName))
 	return b.String()
 }
 
-// credDoc lists every credential the golden spec's config references, in
-// first-use order: the two mq-conn-1 positions, the two shared store
-// passwords (referenced first by the mq-conn-1 bundle), prod-solace,
-// mq-archive and sol-conn-1. The leaderElection session adds nothing: it
-// conn-refs prod-solace, so it reuses that binder's two names rather than
-// mounting the same value a second time. The
-// golden spec configures no operator security.users, so the reserved
-// solmq-status account (goldenStatusPassword, a literal rather than a
+// credDoc is the credentials Secret: every credential the golden spec's config
+// references, under data in sorted key order, each value base64 of the text.
+// The leaderElection session adds nothing: it conn-refs prod-solace, so it
+// reuses that binder's two names rather than mounting the same value a second
+// time. The golden spec configures no operator security.users, so the
+// reserved solmq-status account (goldenStatusPassword, a literal rather than a
 // secretRef) is the only management user and never appears here.
 //
 // The key names show both halves of the naming rule: usernames are literal in
 // the spec, so they take the derived name for their position
-// (MQ_CONN_1_USER, PROD_SOLACE_CLIENT_USERNAME, ...), while every password is
-// -env and is keyed by the host variable the spec names -- so SOL_PASSWORD, not
-// PROD_SOLACE_CLIENT_PASSWORD. That is what makes this list reproducible by hand
-// for a `secrets.credentials.existing` Secret: the keys are read straight off the spec.
-// The values are the literal text and the six t.Setenv values set by
-// setGoldenCredEnv respectively.
-const credDoc = `apiVersion: v1
-kind: Secret
-metadata:
-  name: solmq-connector-credentials
-  namespace: solace-connectors
-type: Opaque
-stringData:
-  _GEN_MQ_CONN_1_USER: "appuser"
-  MQ_CORE_PASSWORD: "mqcore-pw"
-  TRUSTSTORE_PASSWORD: "ts-pw"
-  KEYSTORE_PASSWORD: "ks-pw"
-  _GEN_PROD_SOLACE_CLIENT_USERNAME: "connector"
-  SOL_PASSWORD: "sol-pw"
-  _GEN_MQ_ARCHIVE_USER: "appuser"
-  MQ_ARCHIVE_PASSWORD: "mqarchive-pw"
-  _GEN_SOL_CONN_1_CLIENT_USERNAME: "bridge"
-  EDGE_SOL_PASSWORD: "edge-pw"
-`
+// (_GEN_MQ_CONN_1_USER, _GEN_PROD_SOLACE_CLIENT_USERNAME, ...), while every
+// password is -env and is keyed by the host variable the spec names -- so
+// SOL_PASSWORD, not PROD_SOLACE_CLIENT_PASSWORD. That is what makes this list
+// reproducible by hand for a `secrets.credentials.existing` Secret: the keys
+// are read straight off the spec. The values are the literal text and the six
+// t.Setenv values set by setGoldenCredEnv respectively.
+func credDoc() string {
+	var b strings.Builder
+	b.WriteString("apiVersion: v1\nkind: Secret\n" + ownedMeta("solmq-connector-credentials", goldenNamespace))
+	b.WriteString("type: Opaque\ndata:\n")
+	for _, kv := range [][2]string{
+		{"EDGE_SOL_PASSWORD", "edge-pw"},
+		{"KEYSTORE_PASSWORD", "ks-pw"},
+		{"MQ_ARCHIVE_PASSWORD", "mqarchive-pw"},
+		{"MQ_CORE_PASSWORD", "mqcore-pw"},
+		{"SOL_PASSWORD", "sol-pw"},
+		{"TRUSTSTORE_PASSWORD", "ts-pw"},
+		{"_GEN_MQ_ARCHIVE_USER", "appuser"},
+		{"_GEN_MQ_CONN_1_USER", "appuser"},
+		{"_GEN_PROD_SOLACE_CLIENT_USERNAME", "connector"},
+		{"_GEN_SOL_CONN_1_CLIENT_USERNAME", "bridge"},
+	} {
+		b.WriteString("  " + quote(kv[0]) + ": " + quote(base64.StdEncoding.EncodeToString([]byte(kv[1]))) + "\n")
+	}
+	return b.String()
+}
 
 // storesDoc is the stores Secret the golden spec renders: each selected store
 // keyed by its name, holding the committed fixture it names, base64-encoded.
 func storesDoc(t *testing.T) string {
 	t.Helper()
 	enc := func(file string) string {
-		return base64.StdEncoding.EncodeToString(mustRead(t, filepath.Join(specsDir, "certs", file)))
+		return quote(base64.StdEncoding.EncodeToString(mustRead(t, filepath.Join(specsDir, "certs", file))))
 	}
-	return `apiVersion: v1
-kind: Secret
-metadata:
-  name: solmq-connector-stores
-  namespace: solace-connectors
-type: Opaque
-data:
-  mq-ca: ` + enc("truststore.p12") + `
-  mq-client: ` + enc("keystore.p12") + `
-  solace-ca: ` + enc("truststore.p12") + `
-  solace-client: ` + enc("keystore.p12") + `
+	return "apiVersion: v1\nkind: Secret\n" + ownedMeta("solmq-connector-stores", goldenNamespace) +
+		"type: Opaque\ndata:\n" +
+		"  \"mq-ca\": " + enc("truststore.p12") + "\n" +
+		"  \"mq-client\": " + enc("keystore.p12") + "\n" +
+		"  \"solace-ca\": " + enc("truststore.p12") + "\n" +
+		"  \"solace-client\": " + enc("keystore.p12") + "\n"
+}
+
+// pvDoc is the libs PersistentVolume, cluster-scoped.
+func pvDoc() string {
+	return "apiVersion: v1\nkind: PersistentVolume\n" + ownedMeta("solace-connectors-solmq-connector-libs-pv", "") + `spec:
+  persistentVolumeReclaimPolicy: Retain
+  capacity:
+    storage: "1Gi"
+  accessModes:
+  - ReadWriteMany
+  nfs:
+    server: "nfs1.corp.example"
+    path: "/solace-libs"
+    readOnly: true
 `
 }
 
-const pvDoc = `apiVersion: v1
-kind: PersistentVolume
-metadata:
-  name: solace-connectors-solmq-connector-libs-pv
-spec:
-  persistentVolumeReclaimPolicy: Retain
-  capacity:
-    storage: 1Gi
-  accessModes:
-    - ReadWriteMany
-  nfs:
-    server: nfs1.corp.example
-    path: /solace-libs
-    readOnly: true
-`
-
-const pvcDoc = `apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: solmq-connector-libs
-  namespace: solace-connectors
-spec:
+// pvcDoc is the libs claim, bound to pvDoc's volume by name.
+func pvcDoc() string {
+	return "apiVersion: v1\nkind: PersistentVolumeClaim\n" + ownedMeta("solmq-connector-libs", goldenNamespace) + `spec:
   storageClassName: ""
-  volumeName: solace-connectors-solmq-connector-libs-pv
+  volumeName: "solace-connectors-solmq-connector-libs-pv"
   accessModes:
-    - ReadWriteMany
+  - ReadWriteMany
   resources:
     requests:
-      storage: 1Gi
+      storage: "1Gi"
 `
+}
 
-const serviceDoc = `apiVersion: v1
-kind: Service
-metadata:
-  name: solmq-connector
-  namespace: solace-connectors
-spec:
+// serviceDoc is the Service of the one management port, of the default type.
+func serviceDoc() string {
+	return "apiVersion: v1\nkind: Service\n" + ownedMeta("solmq-connector", goldenNamespace) + `spec:
+  type: ClusterIP
   selector:
-    app: solmq-connector
+    "app": "solmq-connector"
   ports:
-    - name: management
-      port: 8090
-      targetPort: 8090
+  - name: "management"
+    port: 8090
+    targetPort: 8090
 `
+}
+
+// configMount is one ConfigMap key mounted by subPath at target.
+func configMount(target, key string) string {
+	return "        - name: \"config\"\n          mountPath: " + quote(target) + "\n          subPath: " + quote(key) +
+		"\n          readOnly: true\n"
+}
+
+// projectedItems writes one item per key of a projected Secret, each mounted
+// under its own name.
+func projectedItems(b *strings.Builder, keys ...string) {
+	for _, k := range keys {
+		b.WriteString("              - key: " + quote(k) + "\n                path: " + quote(k) + "\n")
+	}
+}
 
 // deploymentDoc builds the expected Deployment manifest. credsSecret names the
-// Secret behind the credentials volume + mount ("" for none): no envFrom exists any more --
-// credentials are mounted as files under deploy.SecretsMountPath (one of the
-// two directories the connector's spring.config.import configtree names, S3: no secret in an env var a
-// child process or crash dump could see) -- and automountServiceAccountToken
-// is always false regardless of credsSecret (the connector never calls the
+// Secret the credentials are projected from, one item per credential in the
+// order the config first uses each: no envFrom exists -- credentials are
+// mounted as files under deploy.SecretsMountPath (one of the two directories
+// the connector's spring.config.import configtree names, S3: no secret in an
+// env var a child process or crash dump could see) -- and
+// automountServiceAccountToken is always false (the connector never calls the
 // Kubernetes API). The pod runs as the default non-root identity with the
-// posture every pod carries.
-func deploymentDoc(credsSecret string, stores, syslog, libs bool) string {
+// posture every pod carries, its root read-only with a writable emptyDir at
+// /tmp.
+func deploymentDoc(credsSecret string, syslog, libs bool) string {
 	var b strings.Builder
-	b.WriteString(`apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: solmq-connector
-  namespace: solace-connectors
-spec:
+	b.WriteString("apiVersion: apps/v1\nkind: Deployment\n" + ownedMeta("solmq-connector", goldenNamespace))
+	b.WriteString(`spec:
   replicas: 2
   selector:
     matchLabels:
-      app: solmq-connector
+      "app": "solmq-connector"
   template:
     metadata:
       labels:
-        app: solmq-connector
-        solace-connector/le-mode: active_standby
+        "app": "solmq-connector"
+        "solace-connector/le-mode": "active_standby"
     spec:
       automountServiceAccountToken: false
       securityContext:
         runAsUser: 1000
-        runAsGroup: 0
         fsGroup: 0
-        runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
       containers:
-        - name: connector
-          image: solace/solace-pubsub-connector-ibmmq:2.13.0
-          securityContext:
-            allowPrivilegeEscalation: false
-            privileged: false
-            capabilities:
-              drop:
-                - ALL
-          ports:
-            - name: management
-              containerPort: 8090
-          env:
-            - name: TZ
-              value: Asia/Singapore
-            - name: JAVA_TOOL_OPTIONS
-              value: "-Dcom.ibm.mq.cfg.useIBMCipherMappings=false"
+      - name: "connector"
+        image: "solace/solace-pubsub-connector-ibmmq:2.13.0"
+        securityContext:
+          allowPrivilegeEscalation: false
+          privileged: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          runAsUser: 1000
+          runAsGroup: 0
+          runAsNonRoot: true
+        ports:
+        - name: "management"
+          containerPort: 8090
+        env:
+        - name: "TZ"
+          value: "Asia/Singapore"
+        - name: "JAVA_TOOL_OPTIONS"
+          value: "-Dcom.ibm.mq.cfg.useIBMCipherMappings=false"
 `)
 	if syslog {
-		b.WriteString(`            - name: LOGGING_SYSLOG_APPNAME
-              value: solmq-connector
-            - name: LOGGING_SYSLOG_HOST
-              value: syslog.corp.example
-            - name: LOGGING_SYSLOG_PORT
-              value: "514"
+		b.WriteString(`        - name: "LOGGING_SYSLOG_APPNAME"
+          value: "solmq-connector"
+        - name: "LOGGING_SYSLOG_HOST"
+          value: "syslog.corp.example"
+        - name: "LOGGING_SYSLOG_PORT"
+          value: "514"
 `)
 	}
-	b.WriteString("          volumeMounts:\n")
-	if credsSecret != "" {
-		b.WriteString("            - name: secrets\n              mountPath: " + deploy.SecretsMountPath + "\n              readOnly: true\n")
-	}
-	b.WriteString(`            - name: config
-              mountPath: /app/external/spring/config/application.yml
-              subPath: application.yml
-              readOnly: true
-`)
+	// The Secret volumes first, then each ConfigMap key in the order the
+	// configs are listed, then the libs volume and the writable /tmp.
+	b.WriteString("        volumeMounts:\n")
+	b.WriteString("        - name: \"secrets\"\n          mountPath: " + quote(deploy.SecretsMountPath) + "\n          readOnly: true\n")
+	b.WriteString("        - name: \"stores\"\n          mountPath: " + quote(spec.DefaultStoresMountPath) + "\n          readOnly: true\n")
+	b.WriteString(configMount(statusscript.ConfigPath, "application.yml"))
 	if syslog {
-		b.WriteString(`            - name: config
-              mountPath: /app/external/classpath/logback-spring.xml
-              subPath: logback-spring.xml
-              readOnly: true
-`)
+		b.WriteString(configMount(logback.ContainerPath, logback.FileName))
 	}
-	if stores {
-		b.WriteString("            - name: stores\n              mountPath: /app/external/classpath/truststores\n              readOnly: true\n")
-	}
+	b.WriteString(configMount(statusscript.ContainerPath, "status"))
 	if libs {
-		b.WriteString("            - name: libs\n              mountPath: /app/external/libs\n              readOnly: true\n")
+		b.WriteString("        - name: \"libs\"\n          mountPath: " + quote(spec.DefaultLibsMountPath) + "\n          readOnly: true\n")
 	}
-	// The status-script mount is unconditional and always last (deploy.go:
-	// renderDeployment), so a libs directory mount above never shadows it.
-	b.WriteString("            - name: config\n              mountPath: /app/external/.status-script\n              subPath: status\n              readOnly: true\n")
-	b.WriteString(`          livenessProbe:
-            tcpSocket:
-              port: 8090
-            initialDelaySeconds: 30
-            periodSeconds: 15
-          readinessProbe:
-            exec:
-              command:
-                - sh
-                - /app/external/.status-script
-                - --health
-            initialDelaySeconds: 15
-            periodSeconds: 10
-            timeoutSeconds: 5
-            failureThreshold: 3
-          resources:
-            requests:
-              cpu: "1"
-              memory: 1Gi
-            limits:
-              cpu: "1"
-              memory: 1Gi
+	b.WriteString("        - name: \"tmp\"\n          mountPath: " + quote(deploy.TmpDir) + "\n")
+	b.WriteString(`        livenessProbe:
+          tcpSocket:
+            port: 8090
+          initialDelaySeconds: 30
+          periodSeconds: 15
+        readinessProbe:
+          exec:
+            command:
+            - "sh"
+            - "/app/external/.status-script"
+            - "--health"
+          initialDelaySeconds: 15
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        resources:
+          requests:
+            cpu: "1"
+            memory: "1Gi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
       volumes:
-        - name: config
-          configMap:
-            name: solmq-connector-config
+      - name: "config"
+        configMap:
+          name: "solmq-connector-config"
+      - name: "secrets"
+        projected:
+          defaultMode: 0400
+          sources:
+          - secret:
+              name: ` + quote(credsSecret) + `
+              items:
 `)
-	if credsSecret != "" {
-		b.WriteString("        - name: secrets\n          secret:\n            secretName: " + credsSecret + "\n            defaultMode: 0400\n")
-	}
-	if stores {
-		b.WriteString("        - name: stores\n          projected:\n            defaultMode: 0400\n            sources:\n" +
-			"              - secret:\n                  name: solmq-connector-stores\n                  items:\n" +
-			"                    - key: \"mq-ca\"\n                      path: mq-ca\n" +
-			"                    - key: \"mq-client\"\n                      path: mq-client\n" +
-			"                    - key: \"solace-ca\"\n                      path: solace-ca\n" +
-			"                    - key: \"solace-client\"\n                      path: solace-client\n")
-	}
+	projectedItems(&b, "_GEN_MQ_CONN_1_USER", "MQ_CORE_PASSWORD", "TRUSTSTORE_PASSWORD", "KEYSTORE_PASSWORD",
+		"_GEN_PROD_SOLACE_CLIENT_USERNAME", "SOL_PASSWORD", "_GEN_MQ_ARCHIVE_USER", "MQ_ARCHIVE_PASSWORD",
+		"_GEN_SOL_CONN_1_CLIENT_USERNAME", "EDGE_SOL_PASSWORD")
+	b.WriteString(`      - name: "stores"
+        projected:
+          defaultMode: 0400
+          sources:
+          - secret:
+              name: "solmq-connector-stores"
+              items:
+`)
+	projectedItems(&b, "mq-ca", "mq-client", "solace-ca", "solace-client")
 	if libs {
-		b.WriteString(`        - name: libs
-          persistentVolumeClaim:
-            claimName: solmq-connector-libs
+		b.WriteString(`      - name: "libs"
+        persistentVolumeClaim:
+          claimName: "solmq-connector-libs"
 `)
 	}
+	b.WriteString("      - name: \"tmp\"\n        emptyDir: {}\n")
 	return b.String()
 }
 

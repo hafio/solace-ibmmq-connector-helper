@@ -173,12 +173,13 @@ func TestCreatedStoresOnEachPlatform(t *testing.T) {
 	if len(errs) > 0 {
 		t.Fatalf("kubernetes: %v", errs)
 	}
-	at := strings.Index(first, "\n  ts: ")
+	const key = "\n  \"ts\": \""
+	at := strings.Index(first, key)
 	if at < 0 {
 		t.Fatalf("the stores Secret carries no ts key:\n%s", first)
 	}
-	enc := first[at+len("\n  ts: "):]
-	enc = enc[:strings.IndexByte(enc, '\n')]
+	enc := first[at+len(key):]
+	enc = enc[:strings.IndexByte(enc, '"')]
 	raw, err := base64.StdEncoding.DecodeString(enc)
 	if err != nil {
 		t.Fatal(err)
@@ -200,7 +201,7 @@ func TestCreatedStoresOnEachPlatform(t *testing.T) {
 	if len(reads) != 0 {
 		t.Errorf("a store kept in an operator's Secret is not built on kubernetes, but read %v", reads)
 	}
-	if strings.Contains(out, "  name: c-stores\n  namespace") || !strings.Contains(out, "- secret:\n                  name: my-tls\n") {
+	if strings.Contains(out, "  name: \"c-stores\"\n  namespace") || !strings.Contains(out, "- secret:\n              name: \"my-tls\"\n") {
 		t.Errorf("want no tool stores Secret and the operator's projected:\n%s", out)
 	}
 
@@ -232,7 +233,7 @@ func TestCreatedStoresOnEachPlatform(t *testing.T) {
 	if len(dp.Stores) != 1 || dp.Stores[0].Secret != "_GEN_TLS_TS_STORE" || !dp.Stores[0].Build.Trusted || dp.Image != "img:v1" || len(dp.Mounts) != 0 {
 		t.Fatalf("docker plan = %+v, want one trusted created store, no bind mount", dp)
 	}
-	if !strings.Contains(dp.Compose, "      - source: \"_GEN_TLS_TS_STORE\"\n        target: /app/external/var/stores/ts\n") {
+	if !strings.Contains(dp.Compose, "    - source: \"_GEN_TLS_TS_STORE\"\n      target: \"/app/external/var/stores/ts\"\n") {
 		t.Errorf("the compose does not carry the created store:\n%s", dp.Compose)
 	}
 	env, _, err := ResolveDockerStores(dp, res, 131072, "linux")
@@ -454,7 +455,7 @@ func TestValidateReadsWhatDeployReads(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var reads []string
-			res := Resolver{Env: storeEnv, Now: func() time.Time { return now }, GOOS: c.goos, ReadFile: func(p string) ([]byte, error) {
+			res := Resolver{Env: storeEnv, Now: func() time.Time { return now }, GOOS: c.goos, Abs: envAbs, ReadFile: func(p string) ([]byte, error) {
 				reads = append(reads, p)
 				return storeFiles(files)(p)
 			}}

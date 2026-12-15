@@ -38,7 +38,9 @@ var kubeTeardownObjects = inNS(
 )
 
 // teardownObjects lists the documents of a teardown manifest in order, each as
-// kind/name, followed by " -n <namespace>" when the document carries one.
+// kind/name, followed by " -n <namespace>" when the document carries one. The
+// module writes the kind bare and the name and namespace quoted
+// (kubernetes.Manifest.Refs); the quotes are dropped here.
 func teardownObjects(manifest string) []string {
 	var out []string
 	for _, doc := range strings.Split(manifest, "---\n") {
@@ -48,9 +50,9 @@ func teardownObjects(manifest string) []string {
 			case strings.HasPrefix(ln, "kind: "):
 				kind = strings.TrimPrefix(ln, "kind: ")
 			case strings.HasPrefix(ln, "  name: "):
-				name = strings.TrimPrefix(ln, "  name: ")
+				name = strings.Trim(strings.TrimPrefix(ln, "  name: "), `"`)
 			case strings.HasPrefix(ln, "  namespace: "):
-				ns = strings.TrimPrefix(ln, "  namespace: ")
+				ns = strings.Trim(strings.TrimPrefix(ln, "  namespace: "), `"`)
 			}
 		}
 		obj := kind + "/" + name
@@ -224,6 +226,29 @@ func TestRemoveKubernetesNeedsTheNamespace(t *testing.T) {
 				t.Errorf("nothing may run, got %+v", f.calls)
 			}
 		})
+	}
+}
+
+// A name the module refuses to write into the delete manifest stops remove
+// with exit 2 and the module's problem, before the question and before
+// anything runs: a kubernetes.name that starts with a digit is a DNS-1123
+// label, which checkInstanceName passes, but no Service name, which must start
+// with a letter (kubernetes.Manifest.Refs, through
+// gen.KubernetesRemoval.Manifest, held in checkRemoveNames).
+func TestRemoveKubernetesRefusesANameTheManifestCannotHold(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "env.yaml", "kubernetes:\n  name: 9conn\n  namespace: solace-connectors\n  service:\n    ports:\n    - port: 8090\n")
+	for _, args := range [][]string{{"remove", noPromptFlagName}, {"remove"}} {
+		f := useFakeRunner(t)
+		a := testApp(f)
+		asked := withPrompter(&a, true, "y\ny\n")
+		code, stderr := runKube(t, a, filepath.Join(dir, "env.yaml"), args...)
+		if code != 2 || !strings.Contains(stderr, "error: kubernetes: Service: name: must be a DNS label that starts with a letter") {
+			t.Errorf("%v: exit=%d, want 2 with the module's Service name rule:\n%s", args, code, stderr)
+		}
+		if len(f.calls) != 0 || asked.Len() != 0 {
+			t.Errorf("%v: nothing may run or be asked, got calls %+v and question %q", args, f.calls, asked.String())
+		}
 	}
 }
 

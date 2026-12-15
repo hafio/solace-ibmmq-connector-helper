@@ -44,7 +44,13 @@ func checkRemoveNames(platform string, e *spec.Env) error {
 		if err != nil {
 			return err
 		}
-		return checkInstanceName("kubernetes.namespace", set.Namespace)
+		if err := checkInstanceName("kubernetes.namespace", set.Namespace); err != nil {
+			return err
+		}
+		// A name the module will not write in the delete manifest is refused
+		// here too, before the question rather than after it.
+		_, err = set.Manifest()
+		return err
 	case validate.PlatformDocker:
 		if err := checkInstanceName("docker.name", e.Docker.Name); err != nil {
 			return err
@@ -71,6 +77,10 @@ func removeKubernetes(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 	if serr != nil {
 		return usageExit(serr)
 	}
+	manifest, merr := set.Manifest()
+	if merr != nil {
+		return usageExitEach(merr)
+	}
 	base, berr := runner.ParseCommand(validate.PlatformKubernetes, k.CommandLine(), o.approvals)
 	if berr != nil {
 		return report(o.action, tgtKubernetes, "", berr)
@@ -82,7 +92,7 @@ func removeKubernetes(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 	if code, ok := preflight(r, o.action, validate.PlatformKubernetes, k.CommandLine(), false, kprobes, o.approvals); !ok {
 		return code
 	}
-	out, rerr := runner.Kubernetes(bg(), r, k.CommandLine(), o.action, set.Manifest(), o.approvals)
+	out, rerr := runner.Kubernetes(bg(), r, k.CommandLine(), o.action, manifest, o.approvals)
 	if code := report(o.action, tgtKubernetes, out, rerr); code != 0 {
 		// A failed teardown leaves the namespace alone: whatever did not come
 		// down is still in there.

@@ -189,6 +189,13 @@ in [configuration.md](configuration.md), the verbs in
   up to 511999 bytes.
 - **Podman: `restart: unless-stopped` is an error.** Use systemd's words;
   `always` means the same thing.
+- **Podman: `extraHosts` needs podman 5.3.** The unit writes each entry as
+  `AddHost=`, which quadlet takes from 5.3. `validate` reports an older podman
+  as an error; `deploy` warns and goes on, and the unit may then fail to load.
+  Upgrade podman, or remove `extraHosts`.
+- **Kubernetes: a key missing from `secrets.credentials.existing` stops the
+  pod at mount.** The Secret is mounted one key at a time; `deploy` checks the
+  keys before applying and names the one that is missing.
 - **Kubernetes: `deploy` does not restart pods** when only `application.yml`,
   the status script or a store changed. Run `restart`.
 - **Kubernetes: a store in `<name>-stores` is limited to 256 KiB.**

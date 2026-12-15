@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/containerart/artifacttest"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/certfixture"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/consolidate"
@@ -106,6 +108,10 @@ func TestResolveStores(t *testing.T) {
 	sf, _, err := resolveStores(stores, spec.TLSConfig{}, Resolver{ReadFile: func(string) ([]byte, error) { return pfxShell(t, 64), nil }})
 	if err != nil || len(sf) != 2 || sf[0].Name != "mq-ca" || sf[1].Name != "mq-client" {
 		t.Fatalf("sf=%+v err=%v", sf, err)
+	}
+	// Each entry is the store's own bytes: the module base64-encodes the data.
+	if want := pfxShell(t, 64); !slices.Equal(sf[0].Data, want) || !slices.Equal(sf[1].Data, want) {
+		t.Errorf("store data = %d and %d bytes, want the %d bytes read", len(sf[0].Data), len(sf[1].Data), len(want))
 	}
 	if _, _, err := resolveStores(stores, spec.TLSConfig{}, Resolver{}); err == nil {
 		t.Error("no ReadFile should error")
@@ -818,7 +824,7 @@ docker:
     - 8090
 `
 	req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthWorkflowFiles(1)}
-	plan, errs, _ := GenerateDocker(req, Resolver{})
+	plan, errs, _ := GenerateDocker(req, Resolver{Abs: envAbs})
 	if len(errs) > 0 {
 		t.Fatalf("unexpected errors: %v", errs)
 	}
@@ -902,12 +908,7 @@ func TestPlansCarryTheExpandedHostPathsTheyMount(t *testing.T) {
 	res := Resolver{
 		Env:  func(string) (string, bool) { return "v", true },
 		Home: func() (string, error) { return "/home/op", nil },
-		Abs: func(p string) string {
-			if strings.HasPrefix(p, "/") {
-				return p
-			}
-			return "/env/" + p
-		},
+		Abs:  envAbs,
 	}
 	req := func(env string) Request {
 		return Request{Env: &File{Name: "env.yaml", Data: []byte(env)}, Workflows: synthTLSWorkflowFiles(1, "ts", "ks")}
@@ -1261,10 +1262,10 @@ func TestGenerateJavaOptionsReachEveryPlatform(t *testing.T) {
 	if len(errs) > 0 {
 		t.Fatalf("kubernetes: unexpected errors: %v", errs)
 	}
-	if v := valueOf(k8s, "- name: JAVA_TOOL_OPTIONS\n              value: "); !strings.HasSuffix(v, `-Xms512m -Xmx768m"`) {
+	if v := valueOf(k8s, "- name: \"JAVA_TOOL_OPTIONS\"\n          value: "); !strings.HasSuffix(v, `-Xms512m -Xmx768m"`) {
 		t.Errorf("kubernetes JAVA_TOOL_OPTIONS = %s, want it to end with the folded options:\n%s", v, k8s)
 	}
-	if v := valueOf(k8s, "- name: JDK_JAVA_OPTIONS\n              value: "); v != `"-Dregion=apac"` {
+	if v := valueOf(k8s, "- name: \"JDK_JAVA_OPTIONS\"\n          value: "); v != `"-Dregion=apac"` {
 		t.Errorf("kubernetes JDK_JAVA_OPTIONS = %s, want \"-Dregion=apac\"", v)
 	}
 
@@ -1272,10 +1273,10 @@ func TestGenerateJavaOptionsReachEveryPlatform(t *testing.T) {
 	if len(errs) > 0 {
 		t.Fatalf("docker: unexpected errors: %v", errs)
 	}
-	if v := valueOf(compose.Compose, "JAVA_TOOL_OPTIONS: "); !strings.HasSuffix(v, `-Xms512m -Xmx768m"`) {
+	if v := valueOf(compose.Compose, "\"JAVA_TOOL_OPTIONS\": "); !strings.HasSuffix(v, `-Xms512m -Xmx768m"`) {
 		t.Errorf("compose JAVA_TOOL_OPTIONS = %s, want it to end with the folded options:\n%s", v, compose.Compose)
 	}
-	if v := valueOf(compose.Compose, "JDK_JAVA_OPTIONS: "); v != `"-Dregion=apac"` {
+	if v := valueOf(compose.Compose, "\"JDK_JAVA_OPTIONS\": "); v != `"-Dregion=apac"` {
 		t.Errorf("compose JDK_JAVA_OPTIONS = %s, want \"-Dregion=apac\"", v)
 	}
 
@@ -1618,7 +1619,7 @@ func TestGenerateKubernetesCarriesStatusScript(t *testing.T) {
 	if len(errs) > 0 {
 		t.Fatalf("unexpected errors: %v", errs)
 	}
-	if !strings.Contains(out, "  status: |\n") {
+	if !strings.Contains(out, "  \"status\": |\n") {
 		t.Errorf("ConfigMap missing the status: | key:\n%s", out)
 	}
 	if !strings.Contains(out, "USER_NAME="+spec.StatusUserName) {
@@ -1645,7 +1646,7 @@ func TestGenerateDockerCarriesStatusScript(t *testing.T) {
 	if !strings.Contains(plan.Compose, "USER_NAME="+spec.StatusUserName) {
 		t.Errorf("compose missing the rendered status script body:\n%s", plan.Compose)
 	}
-	if !strings.Contains(plan.Compose, "target: "+statusscript.ContainerPath) {
+	if !strings.Contains(plan.Compose, "target: \""+statusscript.ContainerPath+"\"\n") {
 		t.Errorf("compose missing the status mount target %q:\n%s", statusscript.ContainerPath, plan.Compose)
 	}
 }
@@ -1806,7 +1807,7 @@ func TestStoresSharingAFileNameMountApart(t *testing.T) {
 			req := func(section string) Request {
 				return Request{Env: &File{Name: "env.yaml", Data: []byte("image:\n  name: img\n  tag: v1\n" + stores + section)}, Workflows: synthTLSWorkflowFiles(1, "ts", "ks")}
 			}
-			res := Resolver{Rand: fixedStatusRand, Env: func(string) (string, bool) { return "v", true }, ReadFile: func(p string) ([]byte, error) { return pfxShellOf(t, []byte("STORE "+p)), nil }}
+			res := Resolver{Rand: fixedStatusRand, Env: func(string) (string, bool) { return "v", true }, Abs: envAbs, ReadFile: func(p string) ([]byte, error) { return pfxShellOf(t, []byte("STORE "+p)), nil }}
 
 			dp, errs, _ := GenerateDocker(req("docker:\n  cli: docker\n  name: c\n"), res)
 			if len(errs) > 0 {
@@ -1836,10 +1837,10 @@ func TestStoresSharingAFileNameMountApart(t *testing.T) {
 				t.Fatalf("kubernetes: unexpected errors: %v", errs)
 			}
 			for _, want := range []string{
-				"  ts: " + b64(pfxShellOf(t, []byte("STORE "+c.trust))) + "\n",
-				"  ks: " + b64(pfxShellOf(t, []byte("STORE "+c.key))) + "\n",
-				"- key: \"ts\"\n                      path: ts\n",
-				"- key: \"ks\"\n                      path: ks\n",
+				"  \"ts\": \"" + b64(pfxShellOf(t, []byte("STORE "+c.trust))) + "\"\n",
+				"  \"ks\": \"" + b64(pfxShellOf(t, []byte("STORE "+c.key))) + "\"\n",
+				"- key: \"ts\"\n                path: \"ts\"\n",
+				"- key: \"ks\"\n                path: \"ks\"\n",
 			} {
 				if !strings.Contains(k8s, want) {
 					t.Errorf("kubernetes manifest missing %q:\n%s", want, k8s)
@@ -1847,6 +1848,16 @@ func TestStoresSharingAFileNameMountApart(t *testing.T) {
 			}
 		})
 	}
+}
+
+// envAbs resolves a path the way the CLI resolves one against env.yaml's
+// folder, here a fixed /env, and leaves an absolute one as it is: the module
+// bind-mounts only an absolute host path.
+func envAbs(p string) string {
+	if strings.HasPrefix(p, "/") {
+		return p
+	}
+	return path.Join("/env", p)
 }
 
 func issuesContain(errs []Issue, sub string) bool {
@@ -1943,7 +1954,7 @@ kubernetes:
 	if len(errs) > 0 {
 		t.Fatalf("generate: %v", errs)
 	}
-	for _, want := range []string{"  name: c-stores\n", "  ts: " + b64(store) + "\n", "- secret:\n                  name: c-stores\n"} {
+	for _, want := range []string{"  name: \"c-stores\"\n", "  \"ts\": \"" + b64(store) + "\"\n", "- secret:\n              name: \"c-stores\"\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("manifest missing %q:\n%s", want, out)
 		}
@@ -2037,7 +2048,7 @@ func TestGenerateExtraHostsAndResourcesReachEachPlatform(t *testing.T) {
 	if len(errs) > 0 {
 		t.Fatalf("kubernetes: unexpected errors: %v", errs)
 	}
-	if want := "      hostAliases:\n        - ip: \"10.0.0.5\"\n          hostnames:\n            - \"mq1.internal\"\n            - \"mq1\"\n"; !strings.Contains(k8s, want) {
+	if want := "      hostAliases:\n      - ip: \"10.0.0.5\"\n        hostnames:\n        - \"mq1.internal\"\n        - \"mq1\"\n"; !strings.Contains(k8s, want) {
 		t.Errorf("kubernetes hostAliases missing, want:\n%s\ngot:\n%s", want, k8s)
 	}
 
@@ -2045,7 +2056,7 @@ func TestGenerateExtraHostsAndResourcesReachEachPlatform(t *testing.T) {
 	if len(errs) > 0 {
 		t.Fatalf("docker: unexpected errors: %v", errs)
 	}
-	for _, want := range []string{"    mem_limit: \"1g\"\n    cpus: 1.5\n    cpuset: \"0-1\"\n", "    extra_hosts:\n      - \"mq1.internal:10.0.0.5\"\n      - \"mq1:10.0.0.5\"\n      - \"host.docker.internal:host-gateway\"\n"} {
+	for _, want := range []string{"    mem_limit: \"1g\"\n    cpus: 1.5\n    cpuset: \"0-1\"\n", "    extra_hosts:\n    - \"mq1.internal:10.0.0.5\"\n    - \"mq1:10.0.0.5\"\n    - \"host.docker.internal:host-gateway\"\n"} {
 		if !strings.Contains(compose.Compose, want) {
 			t.Errorf("compose missing %q:\n%s", want, compose.Compose)
 		}
@@ -2055,7 +2066,7 @@ func TestGenerateExtraHostsAndResourcesReachEachPlatform(t *testing.T) {
 	if len(errs) > 0 {
 		t.Fatalf("podman: unexpected errors: %v", errs)
 	}
-	for _, want := range []string{"PodmanArgs=--memory=1g\nPodmanArgs=--cpus=1.5\nPodmanArgs=--cpuset-cpus=0-1\n", "PodmanArgs=--add-host=mq1.internal:10.0.0.5\n", "PodmanArgs=--add-host=host.docker.internal:host-gateway\n"} {
+	for _, want := range []string{"PodmanArgs=--memory=1g\nPodmanArgs=--cpus=1.5\nPodmanArgs=--cpuset-cpus=0-1\n", "AddHost=mq1.internal:10.0.0.5\nAddHost=mq1:10.0.0.5\nAddHost=host.docker.internal:host-gateway\n"} {
 		if !strings.Contains(quadlet.Unit.Content, want) {
 			t.Errorf("quadlet missing %q:\n%s", want, quadlet.Unit.Content)
 		}
@@ -2074,4 +2085,121 @@ func TestGenerateExtraHostsAndResourcesReachEachPlatform(t *testing.T) {
 	if !issuesContain(verrs, `extraHosts[1].ip "host-gateway": has no form on Kubernetes`) {
 		t.Errorf("validate must refuse host-gateway on kubernetes, got %v", verrs)
 	}
+}
+
+// TestGenerateDockerRestartsAlwaysByDefault pins the docker restart default:
+// with no docker.restart the module writes always, the policy the podman unit
+// has too, and a stated word is written as given.
+func TestGenerateDockerRestartsAlwaysByDefault(t *testing.T) {
+	for _, c := range []struct{ name, restart, want string }{
+		{"not written", "", "    restart: \"always\"\n"},
+		{"stated", "  restart: unless-stopped\n", "    restart: \"unless-stopped\"\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			env := "image:\n  name: img\n  tag: v1\ndocker:\n  cli: docker\n  name: solmq\n" + c.restart
+			req := Request{Env: &File{Name: "env.yaml", Data: []byte(env)}, Workflows: synthWorkflowFiles(1)}
+			plan, errs, _ := GenerateDocker(req, Resolver{Rand: fixedStatusRand})
+			if len(errs) > 0 {
+				t.Fatalf("unexpected errors: %v", errs)
+			}
+			if !strings.Contains(plan.Compose, c.want) {
+				t.Errorf("compose missing %q:\n%s", c.want, plan.Compose)
+			}
+		})
+	}
+}
+
+// TestNetworkPortsBesideHostOrNoneAreRefused pins the module's rule on docker
+// and podman: network.ports under a network.mode of host or none, which
+// publish no port, is refused -- by generate before anything renders, and by
+// validate -- with the module's message, marked Shared.
+func TestNetworkPortsBesideHostOrNoneAreRefused(t *testing.T) {
+	res := Resolver{Rand: fixedStatusRand, Env: func(string) (string, bool) { return "v", true }}
+	for _, mode := range []string{"host", "none"} {
+		for _, c := range []struct {
+			platform, section string
+			generate          func(Request) []Issue
+		}{
+			{"docker", "docker:\n  cli: docker\n  name: solmq\n", func(r Request) []Issue { _, e, _ := GenerateDocker(r, res); return e }},
+			{"podman", "podman:\n  name: solmq\n", func(r Request) []Issue { _, e, _ := GeneratePodman(r, res); return e }},
+		} {
+			t.Run(c.platform+" "+mode, func(t *testing.T) {
+				env := "image:\n  name: img\n  tag: v1\n" + c.section + "  network:\n    mode: " + mode + "\n    ports:\n    - 8090\n"
+				req := Request{Env: &File{Name: "env.yaml", Data: []byte(env)}, Workflows: synthWorkflowFiles(1)}
+				want := Issue{File: fileEnv, Shared: true, Msg: c.platform + ".network.ports: is set while " + c.platform +
+					".network.mode is " + mode + ", a network that publishes no port: remove network.ports or choose another network.mode"}
+				verrs, _ := Validate(req, res)
+				for what, errs := range map[string][]Issue{"generate": c.generate(req), "validate": verrs} {
+					if !slices.Contains(errs, want) {
+						t.Errorf("%s: want the Shared issue %q, got %v", what, want.Msg, errs)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestRenderIssuesSplitsAJoinedError pins renderIssues: the module joins every
+// problem it finds, and each becomes an issue of its own, on env.yaml and
+// marked Shared, so one run prints the whole list; a lone error is one issue.
+func TestRenderIssuesSplitsAJoinedError(t *testing.T) {
+	got := renderIssues(errors.Join(errors.New("first problem"), errors.New("second problem")))
+	want := []Issue{{File: fileEnv, Msg: "first problem", Shared: true}, {File: fileEnv, Msg: "second problem", Shared: true}}
+	if !slices.Equal(got, want) {
+		t.Errorf("renderIssues(joined) = %v, want %v", got, want)
+	}
+	if got, want := renderIssues(errors.New("one problem")), []Issue{{File: fileEnv, Msg: "one problem", Shared: true}}; !slices.Equal(got, want) {
+		t.Errorf("renderIssues(one) = %v, want %v", got, want)
+	}
+}
+
+// TestValidateReportsWhatTheRenderersRefuse pins renderChecks: on a spec that
+// is otherwise clean, validate renders each platform env.yaml has a section
+// for, as generate would, and reports what the module's renderers refuse,
+// marked Shared -- here a libs.dir no Resolver.Abs made absolute, which the
+// module will not bind-mount -- so a clean validate means generate renders
+// too. Resolved, the same spec validates clean.
+func TestValidateReportsWhatTheRenderersRefuse(t *testing.T) {
+	const base = "image:\n  name: img\n  tag: v1\n"
+	const rule = "mounts[0].source: must be an absolute path"
+	for _, c := range []struct{ platform, section, want string }{
+		{"docker", "docker:\n  cli: docker\n  name: solmq\n  libs:\n    dir: ./jars\n", `compose: service "solmq": ` + rule},
+		{"podman", "podman:\n  name: solmq\n  libs:\n    dir: ./jars\n", `quadlet: unit "solmq": ` + rule},
+	} {
+		t.Run(c.platform, func(t *testing.T) {
+			req := Request{Env: &File{Name: "env.yaml", Data: []byte(base + c.section)}, Workflows: synthWorkflowFiles(1)}
+			res := Resolver{Rand: fixedStatusRand, Env: func(string) (string, bool) { return "v", true }}
+			errs, _ := Validate(req, res)
+			if len(errs) != 1 || !errs[0].Shared || !strings.HasPrefix(errs[0].Msg, c.want) {
+				t.Errorf("errs = %v, want one Shared issue starting %q", errs, c.want)
+			}
+			res.Abs = envAbs
+			if errs, _ := Validate(req, res); len(errs) != 0 {
+				t.Errorf("with the path resolved, errs = %v, want none", errs)
+			}
+		})
+	}
+}
+
+// TestGenerateKubernetesCarriesTheVersion pins KubeOpts.Version: every
+// document of the manifest carries it as the deploy.solace.com/version
+// annotation, after the lib annotation, and with no version no document
+// carries the annotation at all.
+func TestGenerateKubernetesCarriesTheVersion(t *testing.T) {
+	envData := "image:\n  name: img\n  tag: v1\nkubernetes:\n  cli: kubectl\n  name: solmq\n  namespace: ns\n" +
+		"  secrets:\n    credentials:\n      existing: their-creds\n"
+	req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthWorkflowFiles(1)}
+	out, errs, _ := GenerateKubernetes(req, Resolver{Rand: fixedStatusRand}, KubeOpts{Version: "1.2.3"})
+	if len(errs) > 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+	artifacttest.AssertKubernetesOwnership(t, "kubernetes with a version", out, spec.Owner("solmq", "1.2.3"))
+	out, errs, _ = GenerateKubernetes(req, Resolver{Rand: fixedStatusRand}, KubeOpts{})
+	if len(errs) > 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+	if strings.Contains(out, "deploy.solace.com/version") {
+		t.Errorf("no version must write no version annotation:\n%s", out)
+	}
+	artifacttest.AssertKubernetesOwnership(t, "kubernetes without a version", out, spec.Owner("solmq", ""))
 }

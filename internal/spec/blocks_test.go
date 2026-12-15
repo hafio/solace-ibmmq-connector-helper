@@ -18,7 +18,7 @@ func TestDockerSet(t *testing.T) {
 	got := DockerSet(imageOf("", "team/connector", "1"), "UTC", hosts, d)
 	want := envblock.DockerEnv{Image: imageOf("", "team/connector", "1").Image, Timezone: "UTC", ExtraHosts: hosts}
 	want.Docker = envblock.Docker{CLI: DefaultDockerCommand, ProjectName: DefaultComposeProject, Name: DefaultConnectorName}
-	want.Docker.Restart, want.Docker.ImagePullPolicy = DefaultRestart, DefaultPullPolicy
+	want.Docker.ImagePullPolicy = DefaultPullPolicy
 	want.Docker.RunAs, want.Docker.ReadOnlyRoot = DefaultRunAs, boolPtr(true)
 	want.Network = envblock.Network{Ports: []string{"8090"}}
 	want.Resources = envblock.Resources{Memory: "1g"}
