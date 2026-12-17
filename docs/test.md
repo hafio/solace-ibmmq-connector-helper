@@ -197,7 +197,7 @@ from the `_GEN_` file variables on docker) measured 96.5%.
 - Tests are cross-referenced by file and test name only -- no line numbers (they rot as
   tests move).
 
-_Snapshot: 1134 test functions, 1583 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
+_Snapshot: 1138 test functions, 1587 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
 
 ## internal/scan
 
@@ -1076,6 +1076,9 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 | TestLibsPVNameLengthIsCapped | - | a 30-char namespace and a 30-char kubernetes.name derive a PV name (`<namespace>-<name>-libs-pv`) that exceeds the 63-char DNS-1123 limit, which errors naming both fields; shortening both to fit is not flagged, so the check cannot simply always fire |
 | TestDerivedNamesMustFitALabel | - | the longest name derived from kubernetes.name that the config builds (here `<name>-credentials`) must fit a DNS-1123 label, naming it; with credentials.existing set it derives nothing |
 | TestDerivedNamesFollowWhatIsBuilt | 53-character name | the image-pull Secret is derived only from a registry account, the credentials Secret only when credentials are referenced |
+| TestExistingKeyOnASecretTheToolWrites | 10 rows | each of credentials.existing, imagePull.existing and a store's existing.secret.name against each name deploy writes (`-config`, `-credentials`, `-stores`, `-image-pull`): one error naming the key and the Secret, with the remedy |
+| TestExistingKeyOnAnUnwrittenNameIsAllowed | 6 rows | credentials.existing on `<name>-credentials`, imagePull.existing on `<name>-image-pull`, an unrelated name, `<name>-stores` when every store is in a Secret, and a store with both create and existing.secret are allowed |
+| TestExistingKeyCheckSkipsWhatIsRefusedOrOff | 3 rows | the rule is quiet for an empty kubernetes.name, a refused one, and a context with kubernetes checks off |
 | TestTransformHeadersValidBlockPasses | - | a well-formed transform-headers block raises no error and no warning |
 | TestTransformHeadersShapeErrors | not a mapping / no expressions / expressions as a list / an expression that is not a string / a header set twice | each shape the connector would not apply is an error on every run |
 | TestTransformHeadersWarnings | - | a key beside expressions (a likely typo, passed through) and an empty expressions mapping are warnings, not errors |
@@ -1613,6 +1616,7 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestStopRunsPastAKeyDeployRefuses | - | with kubernetes.imagePullPolicy "sometimes", stop exits 0 after its probe and the scale to 0, since it reads only the names and client keys; deploy with the same file exits 2, runs nothing and names kubernetes.imagePullPolicy |
 | TestLifecycleVerbsRefuseBeforeActing | - | a failed preflight stops before acting, a name that is not a DNS-1123 label is refused before anything runs (exit 2), a positional argument is a usage error, and no compose file is written |
 | TestDeployKubernetesSeamRejectsUnsafeCommand | - | an unsafe kubernetes.cli yields exit 2 and zero runner calls |
+| TestDeployKubernetesRefusesAnExistingKeyOnASecretItWrites | - | credentials.existing on `<name>-config` fails deploy with exit 2 and zero kubectl calls, and fails validate and generate kubernetes with the same message; a docker generate from the same file is not affected |
 | TestFailFastPrintsEverySharedProblemOrTheFirst | the first issue is shared / the first issue is the tool's own | when the first issue is from the module's check every shared issue is printed and none of the tool's own; otherwise only the first issue; exit 2 both ways |
 | TestUsageExitEachPrintsEveryJoinedProblem | joined / plain | a joined error prints one `[fail] remove kubernetes:` line with the first problem and each other on a `>` line, a plain error one line; exit 2 both ways |
 | TestDeployKubernetesPreflightFailureStopsBeforeApply | - | a failing kubernetes preflight (auth can-i create deployments -n <ns>) stops with exit 1 and exactly 1 runner call |

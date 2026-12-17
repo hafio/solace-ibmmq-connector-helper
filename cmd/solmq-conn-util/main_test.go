@@ -1129,6 +1129,44 @@ func TestDeployKubernetesSeamRejectsUnsafeCommand(t *testing.T) {
 	}
 }
 
+// TestDeployKubernetesRefusesAnExistingKeyOnASecretItWrites: credentials.existing
+// on <name>-config, a Secret deploy writes itself, is a usage error that names the
+// key, the Secret and the remedy, before a single call reaches kubectl. validate
+// and generate refuse it too, and a docker deploy from the same file is not
+// affected.
+func TestDeployKubernetesRefusesAnExistingKeyOnASecretItWrites(t *testing.T) {
+	f := useFakeRunner(t)
+	dir := t.TempDir()
+	write(t, dir, "env.yaml", sharedEnv+kubeEnv+"  secrets:\n    credentials:\n      existing: solmq-connector-config\n"+dockerEnv)
+	write(t, dir, "10.yaml", validWF)
+	env := filepath.Join(dir, "env.yaml")
+	const msg = `kubernetes.secrets.credentials.existing names the Secret "solmq-connector-config", but deploy writes a Secret of that name itself: copy your Secret under another name, remove the old one from the namespace, name the new one in this key, then run again`
+
+	code, stderr := runKube(t, testApp(f), env, "deploy")
+	if code != 2 || !strings.Contains(stderr, msg) {
+		t.Fatalf("deploy exit=%d, want 2 with the message\n%s", code, stderr)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("nothing must reach kubectl, got %d calls", len(f.calls))
+	}
+	for _, args := range [][]string{{"validate", "-e", env}, {"generate", "--platform", "kubernetes", "-e", env}} {
+		var c int
+		var se string
+		so := captureStdout(t, func() { se = captureStderr(t, func() { c = dispatch(args, testApp(f)) }) })
+		se += so
+		if c != 2 || !strings.Contains(se, msg) {
+			t.Errorf("%v exit=%d, want 2 with the message\n%s", args, c, se)
+		}
+	}
+	var c int
+	se := captureStderr(t, func() {
+		c = dispatch([]string{"generate", "--platform", "docker", "-e", env}, testApp(f))
+	})
+	if strings.Contains(se, "deploy writes a Secret of that name itself") {
+		t.Errorf("docker generate must not apply the kubernetes rule (exit %d)\n%s", c, se)
+	}
+}
+
 // TestRemoveKubernetesSeamPromptsBeforeTearingDown is the confirmation half of
 // TestRemoveKubernetesSeamHappyPath above: an accepted answer produces exactly
 // the same calls, so the prompt gates the teardown without changing it.

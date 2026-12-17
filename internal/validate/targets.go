@@ -225,6 +225,46 @@ func checkKube(add, warn func(string, string, ...any), ctx Context, resolved []s
 	checkKubeRoot(warn, k, refused)
 	checkImagePull(add, ctx)
 	checkLibs(add, k)
+	if k.Name != "" && !refused["kubernetes.name"] {
+		checkOwnSecretNames(add, ctx, usesCredentials(resolved, ctx.Defaults))
+	}
+}
+
+// checkOwnSecretNames refuses an existing: key that names a Secret deploy
+// writes itself for this env file. deploy would add its keys to the operator's
+// Secret and remove would leave them there. A name the tool writes nothing under
+// is allowed, so credentials.existing may be <name>-credentials: the tool then
+// writes no such Secret. The keys are walked in a fixed order, the stores in
+// name order.
+func checkOwnSecretNames(add func(string, string, ...any), ctx Context, creds bool) {
+	k := ctx.Kube
+	written := map[string]bool{k.Name + spec.ConfigSecretSuffix: true}
+	if n, created := k.CredentialsSecretName(); created && creds {
+		written[n] = true
+	}
+	for _, name := range ctx.Defaults.TLS.StoreNames() {
+		if st := ctx.Defaults.TLS.Store(name); (st.Created() || st.Path() != "") && st.SecretRef() == nil {
+			n, _ := k.StoresSecretName()
+			written[n] = true
+		}
+	}
+	if ctx.Image != nil {
+		if n, created := k.ImagePullSecretName(ctx.Image); created {
+			written[n] = true
+		}
+	}
+	check := func(key, secret string) {
+		if secret != "" && written[secret] {
+			add(fileEnv, "%s names the Secret %q, but deploy writes a Secret of that name itself: copy your Secret under another name, remove the old one from the namespace, name the new one in this key, then run again", key, secret)
+		}
+	}
+	check("kubernetes.secrets.credentials.existing", k.Secrets.Credentials.Existing)
+	check("kubernetes.secrets.imagePull.existing", k.Secrets.ImagePull.Existing)
+	for _, name := range ctx.Defaults.TLS.StoreNames() {
+		if ref := ctx.Defaults.TLS.Store(name).SecretRef(); ref != nil {
+			check("tls.stores."+name+".existing.secret.name", ref.Name)
+		}
+	}
 }
 
 // checkImagePull holds the image-pull Secret the tool builds to its material:

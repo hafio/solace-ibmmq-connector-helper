@@ -207,6 +207,12 @@ in [configuration.md](configuration.md), the verbs in
 - **Kubernetes: a key missing from `secrets.credentials.existing` stops the
   pod at mount.** The Secret is mounted one key at a time; `deploy` checks the
   keys before applying and names the one that is missing.
+- **Kubernetes: an `existing` key names a Secret `deploy` writes itself.** `validate`,
+  `generate` and `deploy` refuse it with exit 2, before anything runs: `deploy` would
+  add its keys to your Secret and `remove` would leave them there. Copy your Secret
+  under another name, remove the old one from the namespace, name the new one in the
+  key, then run again. The names the tool writes are `<name>-config` always, and
+  `<name>-credentials`, `<name>-stores` and `<name>-image-pull` when the file asks for them.
 - **Kubernetes: `deploy` needs `create secrets` and `start` and `stop` need `patch`
   on `deployments/scale`.** The config Secret is always written, and `kubectl
   scale` writes the scale subresource; `restart` needs `patch` on `deployments`.

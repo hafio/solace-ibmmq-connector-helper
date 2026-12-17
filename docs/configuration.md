@@ -1134,6 +1134,13 @@ Everything the tool creates is named after `kubernetes.name`: `<name>-config`,
 instances in one namespace can never share an object. To share one libs claim
 on purpose, create it yourself and reference it with `libs.pvc.existing`.
 
+A Secret you name in `secrets.credentials.existing`, `secrets.imagePull.existing` or a
+store's `existing.secret.name` must not carry a name `deploy` writes itself for the
+same file (`<name>-config`, and `<name>-credentials`, `<name>-stores` or
+`<name>-image-pull` when the file has them built): `validate`, `generate` and
+`deploy` refuse it. Copy your Secret under another name, remove the old one from the
+namespace, name the new one in the key, then run again.
+
 `<name>-config` is a Secret holding `application.yml`, the status script and, with
 `logging.syslog`, the logback config, each mounted by `subPath` so a file keeps the
 text the pod started with. A Secret is base64, so the files together may hold about
