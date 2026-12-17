@@ -227,7 +227,7 @@ func TestWorkflowCapValues(t *testing.T) {
 	}
 }
 
-// TestDeployNameTooLong pins the kube ConfigMap name-length guard now that
+// TestDeployNameTooLong pins the kube config Secret name-length guard now that
 // there is no per-shard instance suffix: it is simply kubernetes.name +
 // "-config" <= 63. The name itself is a valid label, so the module's check
 // passes it and the tool's own rule on the derived names reports it.

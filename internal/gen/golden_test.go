@@ -190,8 +190,8 @@ func TestGoldenConfig(t *testing.T) {
 
 // generate config writes the application.yml deploy ships: the kubernetes
 // goldens embed the very file TestGoldenConfig pins, and here the podman unit
-// mounts it byte for byte from podman's secret store and the compose file
-// inlines it -- indented, with compose's every '$' doubled.
+// mounts it byte for byte from podman's secret store and docker hands it to the
+// compose child's environment unchanged, the compose file holding none of it.
 func TestConfigIsWhatDeployShips(t *testing.T) {
 	setGoldenCredEnv(t)
 	req := loadSpecs(t)
@@ -222,16 +222,17 @@ func TestConfigIsWhatDeployShips(t *testing.T) {
 	if len(errs) > 0 {
 		t.Fatalf("docker: %v", errs)
 	}
-	var inlined strings.Builder
-	for _, ln := range strings.SplitAfter(cfg, "\n") {
-		if ln == "\n" || ln == "" {
-			inlined.WriteString(ln)
-			continue
+	var shippedText string
+	for _, f := range dp.Files {
+		if f.Var == "_GEN_APPLICATION_YML" {
+			shippedText = f.Text
 		}
-		inlined.WriteString("      " + strings.ReplaceAll(ln, "$", "$$"))
 	}
-	if !strings.Contains(dp.Compose, "    content: |\n"+inlined.String()) {
-		t.Errorf("docker ships a different application.yml than generate config writes:\n%s", dp.Compose)
+	if shippedText != cfg {
+		t.Errorf("docker ships a different application.yml than generate config writes")
+	}
+	if strings.Contains(dp.Compose, "content:") {
+		t.Errorf("the docker compose file holds file text:\n%s", dp.Compose)
 	}
 }
 
@@ -248,7 +249,7 @@ func TestGoldenKubernetesCreate(t *testing.T) {
 	appYAML := norm(string(mustRead(t, "../../testdata/golden/application.yml")))
 	want := norm(strings.Join([]string{
 		namespaceDoc(), // deploy always emits the Namespace first
-		configMapDoc(appYAML, true),
+		configSecretDoc(appYAML, true),
 		credDoc(),
 		storesDoc(t),
 		pvDoc(),
@@ -265,19 +266,19 @@ func TestGoldenKubernetesNoSecrets(t *testing.T) {
 	setGoldenCredEnv(t)
 	req := loadSpecs(t)
 	// Swap in a syslog/libs-free kubernetes: section that creates no Secret but
-	// the stores (defaults unchanged).
+	// the config Secret and the stores (defaults unchanged).
 	req.Env = &gen.File{Name: "env.yaml", Data: envWithKubeNoSyslog(t, kubeNoSecrets)}
 	out, errs, _ := gen.GenerateKubernetes(req, gen.Resolver{Env: os.LookupEnv, ReadFile: dirReader()}, gen.KubeOpts{})
 	if len(errs) > 0 {
 		t.Fatalf("unexpected errors: %v", errs)
 	}
 	appYAML := norm(string(mustRead(t, "../../testdata/golden/application.yml")))
-	// No Secret but the stores is created: the credentials are the operator's,
+	// No Secret but the config and the stores is created: the credentials are the operator's,
 	// and a selected store the tool holds is delivered with nothing to
 	// configure, as on docker and podman.
 	want := norm(strings.Join([]string{
 		namespaceDoc(),
-		configMapDoc(appYAML, false),
+		configSecretDoc(appYAML, false),
 		storesDoc(t),
 		deploymentDoc("their-creds", false, false), // their credentials + stores; no syslog or libs
 		serviceDoc(),
@@ -314,41 +315,30 @@ func ownedMeta(name, namespace string) string {
 `
 }
 
-// blockLines writes text as the lines of a block scalar four spaces in, an
-// empty line as a bare newline, as the module writes a ConfigMap value.
-func blockLines(b *strings.Builder, text string) {
-	for _, ln := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
-		if ln == "" {
-			b.WriteString("\n")
-		} else {
-			b.WriteString("    " + ln + "\n")
-		}
-	}
-}
-
 // namespaceDoc is the Namespace, cluster-scoped, so its metadata has no
 // namespace.
 func namespaceDoc() string {
 	return "apiVersion: v1\nkind: Namespace\n" + ownedMeta(goldenNamespace, "")
 }
 
-// configMapDoc is the ConfigMap: its keys in sorted order, each value a block
-// whose one trailing newline needs no chomping indicator.
-func configMapDoc(appYAML string, withLogback bool) string {
+// configSecretDoc is the config Secret: the generated files under data in sorted
+// key order, each value base64 of the file's text.
+func configSecretDoc(appYAML string, withLogback bool) string {
 	var b strings.Builder
-	b.WriteString("apiVersion: v1\nkind: ConfigMap\n" + ownedMeta("solmq-connector-config", goldenNamespace))
-	b.WriteString("data:\n  \"application.yml\": |\n")
-	blockLines(&b, appYAML)
+	b.WriteString("apiVersion: v1\nkind: Secret\n" + ownedMeta("solmq-connector-config", goldenNamespace))
+	b.WriteString("type: Opaque\ndata:\n")
+	file := func(key, text string) {
+		b.WriteString("  " + quote(key) + ": " + quote(base64.StdEncoding.EncodeToString([]byte(text))) + "\n")
+	}
+	file("application.yml", appYAML)
 	if withLogback {
-		b.WriteString("  \"logback-spring.xml\": |\n")
-		blockLines(&b, logback.XML("udp"))
+		file("logback-spring.xml", logback.XML("udp"))
 	}
 	// The status script is always present, regardless of secrets/syslog/libs:
 	// the operator execs it inside the container in every configuration. 8090
 	// mirrors the golden fixture's management.port, unaffected by which
 	// kubernetes: block (create vs. no-secrets) the caller swapped in.
-	b.WriteString("  \"status\": |\n")
-	blockLines(&b, statusscript.Render(8090, spec.StatusUserName))
+	file("status", statusscript.Render(8090, spec.StatusUserName))
 	return b.String()
 }
 
@@ -445,7 +435,7 @@ func serviceDoc() string {
 `
 }
 
-// configMount is one ConfigMap key mounted by subPath at target.
+// configMount is one key of the config Secret mounted by subPath at target.
 func configMount(target, key string) string {
 	return "        - name: \"config\"\n          mountPath: " + quote(target) + "\n          subPath: " + quote(key) +
 		"\n          readOnly: true\n"
@@ -520,7 +510,7 @@ func deploymentDoc(credsSecret string, syslog, libs bool) string {
           value: "514"
 `)
 	}
-	// The Secret volumes first, then each ConfigMap key in the order the
+	// The Secret volumes first, then each config Secret key in the order the
 	// configs are listed, then the libs volume and the writable /tmp.
 	b.WriteString("        volumeMounts:\n")
 	b.WriteString("        - name: \"secrets\"\n          mountPath: " + quote(deploy.SecretsMountPath) + "\n          readOnly: true\n")
@@ -558,8 +548,9 @@ func deploymentDoc(credsSecret string, syslog, libs bool) string {
             memory: "1Gi"
       volumes:
       - name: "config"
-        configMap:
-          name: "solmq-connector-config"
+        secret:
+          secretName: "solmq-connector-config"
+          defaultMode: 0400
       - name: "secrets"
         projected:
           defaultMode: 0400

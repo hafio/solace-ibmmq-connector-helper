@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"strings"
 	"syscall"
+	"unicode/utf16"
 
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/consolidate"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/dockergen"
@@ -379,6 +380,57 @@ func dockerEnvSizeError(ds DockerStore, n, enc, envMax int, host string) error {
 		return nil
 	}
 	return fmt.Errorf("tls.stores.%s is %d bytes, %d once base64-encoded, over the %d an environment variable holds on %s; trim the certificates, or deploy with podman or kubernetes", ds.Build.Name, n, enc, envMax, host)
+}
+
+// dockerFilesSizeError refuses each generated file whose text, as the environment
+// variable that carries it to compose, overflows what one variable holds on
+// host (EnvVarMax): NAME=value and its terminating NUL, in bytes, or on Windows
+// in the UTF-16 characters the OS counts. The message names the file, its size
+// and the limit, and never the text.
+func dockerFilesSizeError(files []dockergen.File, host string) []error {
+	limit := EnvVarMax(host)
+	unit := "bytes"
+	if host == "windows" {
+		unit = "characters"
+	}
+	var out []error
+	for _, f := range files {
+		if n := envEntrySize(f.Var, f.Text, host); n > limit {
+			out = append(out, fmt.Errorf("the %s would be %d %s as the environment variable %s, over the %d one holds on %s; split these workflows across instances, or deploy with podman or kubernetes", f.What, n, unit, f.Var, limit, host))
+		}
+	}
+	return out
+}
+
+// envEntrySize is what the variable name=value takes in the environment on
+// host, its terminating NUL included: bytes, or UTF-16 characters on Windows.
+func envEntrySize(name, value, host string) int {
+	entry := name + "=" + value
+	if host == "windows" {
+		return len(utf16.Encode([]rune(entry))) + 1
+	}
+	return len(entry) + 1
+}
+
+// DockerFileKVs is the environment `docker compose up` runs with for the
+// generated files: the text of each under the variable the compose file reads
+// it from. The result is secret material: callers hand it to the child
+// environment only.
+func DockerFileKVs(plan DockerPlan) []KV {
+	out := make([]KV, 0, len(plan.Files))
+	for _, f := range plan.Files {
+		out = append(out, KV{Key: f.Var, Val: f.Text})
+	}
+	return out
+}
+
+// issuesOf is each error as an issue on env.yaml.
+func issuesOf(errs []error) []Issue {
+	out := make([]Issue, 0, len(errs))
+	for _, e := range errs {
+		out = append(out, Issue{File: fileEnv, Msg: e.Error()})
+	}
+	return out
 }
 
 // EnvVarMax is the most one environment variable -- NAME=value and its

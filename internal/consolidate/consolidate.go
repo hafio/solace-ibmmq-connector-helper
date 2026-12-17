@@ -530,9 +530,10 @@ func applyStatusAccess(m *Model, d *spec.Defaults, statusPassword string, secret
 	// environment at deploy time, so routing this one through it would put
 	// an export back on the operator for an account the tool owns end to
 	// end and generates a fresh password for. The cost is that the value
-	// sits in the generated config artifacts (on Kubernetes, a ConfigMap
-	// rather than a Secret), which is why the account is read-only and the
-	// password is regenerated on every render. The script's own
+	// sits in the generated config artifacts (on Kubernetes, the config
+	// Secret, which may be readable where the credentials' Secret is not),
+	// which is why the account is read-only and the password is regenerated on
+	// every render. The script's own
 	// ${...} -> /run/secrets fallback still covers configs written before
 	// this account existed.
 	m.Security.Users = append(users, spec.User{Name: spec.StatusUserName, Password: statusPassword})

@@ -112,8 +112,9 @@ failed host check, 0 otherwise (warnings and skipped rows alone exit 0).
 
 - Reports every error `generate` and `deploy` would stop at, including the TLS
   store checks: it opens each existing PKCS12 with its password, builds each
-  created store in memory, holds every store and the kubernetes ConfigMap to
-  the platform's size limit, and checks docker bind-mount sources.
+  created store in memory, holds every store, each docker generated file and the
+  kubernetes config Secret to the platform's size limit, and checks docker
+  bind-mount sources.
 - An unset `-env` variable is a warning, so it runs without production secrets
   exported. A created store is then built with a stand-in password. A variable
   set but empty is an error.
@@ -157,7 +158,7 @@ line once per run when it is not the standard one:
 | Platform | Runs |
 |---|---|
 | kubernetes | asks `auth can-i create` of each kind it writes (below); reads every Secret you manage that the pod mounts and stops if one lacks a key; reads the namespace and creates it, on its own, only if it is absent; then `<command> apply -f -` with the manifest on stdin, which carries no Namespace document; then waits for the rollout |
-| docker | lists the running containers (`ps --all --no-trunc --filter status=running`) and, for a running one, reads its deploy digest label (`container inspect`); asks if compose would recreate it (below); then `<command> compose -f - --project-directory <env.yaml's folder> up -d`, with the compose file on stdin and credentials and the deploy digest in the child environment |
+| docker | lists the running containers (`ps --all --no-trunc --filter status=running`) and, for a running one, reads its deploy digest label (`container inspect`); asks if compose would recreate it (below); then `<command> compose -f - --project-directory <env.yaml's folder> up -d`, with the compose file on stdin, and the credentials, the text of each generated file (`_GEN_APPLICATION_YML`, `_GEN_STATUS_SCRIPT`, `_GEN_LOGBACK`, `_GEN_STORES_INIT`) and the deploy digest in the child environment |
 | podman | resolves the scope (below), compares the unit and each secret with what is installed, asks if a running unit would restart (below), writes the unit if it changed, `systemctl [--user] daemon-reload` if anything changed, reads the program the unit runs (`systemctl show -p ExecStart`) and refuses unless `podman.cli` is that same program (below), then stores only the changed secrets, and `start`, or `restart` if the unit was running and something changed |
 
 Before anything is written or applied, a read-only preflight runs: `info` on
@@ -168,9 +169,10 @@ and rootful podman:
 
 | Verb | Asks |
 |---|---|
-| `deploy` | `create` of each kind the manifest writes: `deployments`, `configmaps` and, when written, `services`, `secrets` (a Secret only when one is written: the credentials Secret when created, the stores Secret when a store is carried in it, the image-pull Secret when built), `persistentvolumeclaims` and, for `libs.pvc.create`, `persistentvolumes` (asked cluster-wide, since it is cluster-scoped) |
-| `remove` | `delete` of exactly the kinds it deletes, derived from the keys the env file states: `deployments` and `configmaps` always, `services`, `persistentvolumeclaims`, `secrets` and, cluster-wide, `persistentvolumes` only when the file makes one (section 5) |
-| `start`, `stop`, `restart` | `patch deployments` |
+| `deploy` | `create` of each kind the manifest writes: `deployments`, `secrets` (always: the config Secret, and with it the credentials Secret when created, the stores Secret when a store is carried in it, the image-pull Secret when built) and, when written, `services`, `persistentvolumeclaims` and, for `libs.pvc.create`, `persistentvolumes` (asked cluster-wide, since it is cluster-scoped) |
+| `remove` | `delete` of exactly the kinds it deletes, derived from the keys the env file states: `deployments` and `secrets` always (the config Secret), `services`, `persistentvolumeclaims` and, cluster-wide, `persistentvolumes` only when the file makes one (section 5) |
+| `start`, `stop` | `patch deployments/scale` (`kubectl scale` writes the scale subresource) |
+| `restart` | `patch deployments` |
 | `status`, `logs`, `cli` | nothing on kubernetes: they read what they may and report what they are refused. docker and podman still run `info` |
 
 Every probe of a command runs before its first write, and the first refusal
@@ -322,7 +324,7 @@ question never fails a remove.
   | Secret `<name>-image-pull` | a registry account in `image` (`user`, `pass`, `userEnv`, `passEnv`) |
   | Secret `<name>-stores` | a `tls.stores` entry the tool holds (`create` or `existing.pkcs12`) |
   | Secret `<name>-credentials` | a credential: a connection's username or password, the leader-election session's, a management user's or a store's password |
-  | ConfigMap `<name>-config` | always |
+  | Secret `<name>-config` | always |
 
   A Secret named in `secrets.credentials.existing`,
   `secrets.imagePull.existing` or a store's `existing.secret.name` is yours and
@@ -532,7 +534,7 @@ the `application` and `all` views only; with `container` they are a usage error.
 
 - Container side: the worker node, image digest, start time, CPU and memory
   against allocation, and the objects the pod or container references
-  (ConfigMap, Secrets, PVCs) with their presence, each instance as a group under
+  (Secrets, ConfigMaps, PVCs) with their presence, each instance as a group under
   the table. `image-expected` is a `[warn]` row, printed only when the running image
   differs from `env.yaml`.
 - Application side: uptime, version, java, the config path the script read,
@@ -815,8 +817,8 @@ added.
 
 | Platform | Artifacts |
 |---|---|
-| kubernetes | a Namespace; a ConfigMap (`application.yml` and the status script, `subPath` mounts); a Deployment with a `tcpSocket` liveness probe and a readiness probe running `--health`; an optional Service; the `<name>-credentials` and `<name>-stores` Secrets; any libs PV/PVC |
-| docker | a `docker-compose.yml`: `application.yml` and the script inlined as `configs:` (`$` doubled), credentials as environment-provider `secrets:`, bind mounts for stores and libs, a healthcheck, and the stores digest label |
+| kubernetes | a Namespace; a Secret `<name>-config` (`application.yml`, the status script and, with syslog, the logback config, `subPath` mounts, mode 0400); a Deployment with a `tcpSocket` liveness probe and a readiness probe running `--health`; an optional Service; the `<name>-credentials` and `<name>-stores` Secrets; any libs PV/PVC |
+| docker | a `docker-compose.yml`: `application.yml` and the script as environment-provider `secrets:` read from `_GEN_` variables `deploy` sets (the file holds no text of them), credentials the same way, bind mounts for stores and libs, a healthcheck, and the stores digest label |
 | podman | a `.container` quadlet unit mounting everything from podman's secret store, which `deploy` fills |
 
 ## 12. Shell completion

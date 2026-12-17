@@ -36,11 +36,11 @@ const (
 )
 
 // kubeTeardownObjects is what a remove of kubeEnv deletes, as teardownObjects
-// lists it: kubeEnv states the names alone, so the Deployment and the ConfigMap
+// lists it: kubeEnv states the names alone, so the Deployment and the config Secret
 // (gen.KubernetesRemoveSet), in the instance's namespace, and no Namespace.
 var kubeTeardownObjects = inNS(
 	"Deployment/solmq-connector",
-	"ConfigMap/solmq-connector-config",
+	"Secret/solmq-connector-config",
 )
 
 // teardownObjects lists the documents of a teardown manifest in order, each as
@@ -205,7 +205,7 @@ func TestRemoveKubernetesDeletesTheLibsVolumeAfterItsClaim(t *testing.T) {
 	probes := []string{
 		"delete deployments -n solace-connectors",
 		"delete persistentvolumeclaims -n solace-connectors",
-		"delete configmaps -n solace-connectors",
+		"delete secrets -n solace-connectors",
 		"delete persistentvolumes --all-namespaces",
 	}
 	if got := canIAsked(f.calls); len(got) < len(probes) || !reflect.DeepEqual(got[:len(probes)], probes) {
@@ -221,7 +221,7 @@ func TestRemoveKubernetesDeletesTheLibsVolumeAfterItsClaim(t *testing.T) {
 	want := slices.Concat(
 		inNS("Deployment/solmq-connector", "PersistentVolumeClaim/solmq-connector-libs"),
 		[]string{"PersistentVolume/" + spec.LibsPVName("solace-connectors", "solmq-connector-libs")},
-		inNS("ConfigMap/solmq-connector-config"),
+		inNS("Secret/solmq-connector-config"),
 	)
 	if got := teardownObjects(del.stdin); !reflect.DeepEqual(got, want) {
 		t.Errorf("the teardown deletes %v, want %v:\n%s", got, want, del.stdin)
@@ -231,8 +231,9 @@ func TestRemoveKubernetesDeletesTheLibsVolumeAfterItsClaim(t *testing.T) {
 // An operator Secret named as the tool would name its own -- secrets.credentials.existing
 // or secrets.imagePull.existing set to the derived name, beside the material the
 // tool would otherwise build it from -- is the operator's: remove leaves it out
-// of what it deletes and asks no delete of secrets, and, since it is not the
-// release's, it keeps the namespace. Both flags are passed, so the gate reads the
+// of what it deletes (the one delete of secrets it asks is for the config Secret,
+// which remove always deletes) and, since it is not the release's, it keeps the
+// namespace. Both flags are passed, so the gate reads the
 // namespace (--no-prompt alone keeps it unread, TestRemoveNamespaceGate).
 func TestRemoveKubernetesSparesAnOperatorSecretWithADerivedName(t *testing.T) {
 	for _, c := range []struct {
@@ -253,8 +254,8 @@ func TestRemoveKubernetesSparesAnOperatorSecretWithADerivedName(t *testing.T) {
 			if len(q.calls) != removeProbes+3 {
 				t.Fatalf("want %d calls, got %d: %+v", removeProbes+3, len(q.calls), q.calls)
 			}
-			if got := canIAsked(q.calls); slices.Contains(got, "delete secrets -n solace-connectors") {
-				t.Errorf("no Secret is deleted, so none is probed: %v", got)
+			if got, want := canIAsked(q.calls), []string{"delete deployments -n solace-connectors", "delete secrets -n solace-connectors"}; !reflect.DeepEqual(got, want) {
+				t.Errorf("only the config Secret is a Secret to delete, so probes %v, want %v", got, want)
 			}
 			if got := teardownObjects(q.calls[removeProbes].stdin); !reflect.DeepEqual(got, kubeTeardownObjects) {
 				t.Errorf("the teardown deletes %v, want %v:\n%s", got, kubeTeardownObjects, q.calls[removeProbes].stdin)
@@ -265,6 +266,28 @@ func TestRemoveKubernetesSparesAnOperatorSecretWithADerivedName(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// An operator Secret on the config Secret's derived name -- credentials.existing
+// set to <name>-config -- is the operator's too: remove deletes the Deployment
+// alone, asks no delete of secrets, and keeps the namespace for it.
+func TestRemoveKubernetesSparesAnOperatorSecretOnTheConfigName(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "env.yaml", kubeEnv+"  secrets:\n    credentials:\n      existing: solmq-connector-config\n")
+	q := &occupiedRunner{items: []string{occupant("Secret", "solmq-connector-config")}}
+	code, stderr := runKube(t, testApp(q), filepath.Join(dir, "env.yaml"), "remove", noPromptFlagName, deleteNamespaceFlagName)
+	if code != 0 {
+		t.Fatalf("exit=%d, want 0\n%s", code, stderr)
+	}
+	if got, want := canIAsked(q.calls), []string{"delete deployments -n solace-connectors"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("probes = %v, want %v", got, want)
+	}
+	if got, want := teardownObjects(q.calls[1].stdin), inNS("Deployment/solmq-connector"); !reflect.DeepEqual(got, want) {
+		t.Errorf("the teardown deletes %v, want %v", got, want)
+	}
+	if !strings.Contains(stderr, "secret/solmq-connector-config") || !strings.Contains(stderr, "was left in place: it still holds") {
+		t.Errorf("the operator's Secret should keep the namespace, got:\n%s", stderr)
 	}
 }
 

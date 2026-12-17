@@ -837,12 +837,13 @@ Every generated `application.yml` carries a read-only actuator account named
   lowercase hex characters, an HMAC keyed by the deployment's resolved credentials over its
   name), so it is the same on every regenerate until a credential or the name changes. On
   kubernetes, for `generate config`, and with no credential to key on, it generates a random
-  one from a CSPRNG instead: on kubernetes the password sits in a ConfigMap, which may be
-  readable where the credentials are not, and a derived value would let that reader check
-  guesses at a credential offline.
+  one from a CSPRNG instead: on kubernetes the password sits in the config Secret
+  `<name>-config`, which may be readable where the credentials' Secret is not, and a
+  derived value would let that reader check guesses at a credential offline.
 - It is rendered as a literal inside `application.yml`, so anyone who can read
-  the ConfigMap, the compose file or the podman secret can read it. Never reuse
-  a password you use elsewhere.
+  the config Secret, the environment `deploy` hands compose or the podman secret
+  can read it; the compose file itself holds none of it. Never reuse a password you
+  use elsewhere.
 - The account is GET-only on `health`, `leaderelection` and `workflows`.
 
 ## 8. Image, timezone and JVM options
@@ -1133,6 +1134,13 @@ Everything the tool creates is named after `kubernetes.name`: `<name>-config`,
 instances in one namespace can never share an object. To share one libs claim
 on purpose, create it yourself and reference it with `libs.pvc.existing`.
 
+`<name>-config` is a Secret holding `application.yml`, the status script and, with
+`logging.syslog`, the logback config, each mounted by `subPath` so a file keeps the
+text the pod started with. A Secret is base64, so the files together may hold about
+189 KiB (what `kubectl apply` carries in its last-applied annotation, 256 KiB, less
+the base64 growth); `validate` and `deploy` refuse more, naming the Secret and each
+file. `deploy` therefore always needs `create secrets`.
+
 ### 9.3 docker
 
 ```yaml
@@ -1175,24 +1183,32 @@ docker:
 
 What `deploy` produces:
 
-- `application.yml` and the status script are inlined under compose
-  `configs:`, with every `$` doubled. Keep the doubling if you edit a generated
-  file by hand.
+- `application.yml`, the status script and, with `logging.syslog`, the logback
+  config are compose `secrets:`, each read from a variable of the reserved
+  `_GEN_` prefix that `deploy` sets in the environment of the `docker compose`
+  child (`_GEN_APPLICATION_YML`, `_GEN_STATUS_SCRIPT`, `_GEN_LOGBACK`, and
+  `_GEN_STORES_INIT` with a created store). The compose file holds the names and
+  none of the text, so `generate` shows no file and no status password; read the
+  config with `generate config`. A file must fit one environment variable: 131072
+  bytes on Linux, 32767 characters on Windows. `validate` and `deploy` refuse a
+  larger one, naming the file: split the workflows across instances, or deploy with
+  podman or kubernetes.
 - Credentials are compose `secrets:` read from the environment `deploy` hands
-  compose. A spec written entirely in the `-env` form, with no created store,
-  yields a file you can also bring up yourself with those variables exported.
-  Requires Compose v2.23.1 or newer.
+  compose. A compose file from `generate` cannot be brought up by hand without
+  the `_GEN_` file variables, and without the credential variables of an `-env`
+  credential. Requires Compose v2.23.1 or newer.
 - Each selected existing store is bind-mounted at
   `/app/external/classpath/truststores/<store name>`. `deploy` and `validate`
   refuse a missing file or a directory there.
 - A created store travels as a base64 compose secret and is decoded into memory
   at every start. The file then also carries `entrypoint:`, `command:` and an
-  init script, and a second `tmpfs` entry for the stores directory. A
-  hand-run `docker compose up` on such a file fails naming the unset
-  `_GEN_TLS_<STORE>_STORE` variable.
+  init script (held in `_GEN_STORES_INIT`), and a second `tmpfs` entry for the
+  stores directory. A hand-run `docker compose up` on such a file fails naming the
+  unset `_GEN_TLS_<STORE>_STORE` variable.
 - The service is labelled with a digest of every selected store, so `compose
   up` recreates the container exactly when a store changed, and with a deploy
-  digest of the file and its environment, so a rotated credential does too.
+  digest of the file and its environment -- the generated files' text included --
+  so a rotated credential or a changed `application.yml` does too.
 - A healthcheck runs the status script's `--health` mode every 30s, which fills
   the `HEALTH` column of `status container`. Nothing restarts on failure.
 
@@ -1313,7 +1329,8 @@ without root's capabilities.
 
 What the identity has to read:
 
-- **kubernetes**: Secrets mount `0400` and `fsGroup` makes them readable. An
+- **kubernetes**: Secrets, the config Secret included, mount `0400` and `fsGroup`
+  makes them readable. An
   NFS volume behind `libs` ignores `fsGroup`, so the export must be readable
   (and writable for `libs.download`) by the run-as uid or gid.
 - **docker**: store files and `libs.dir` are bind-mounted with their host
@@ -1351,7 +1368,7 @@ stays. An object that is not there is not an error either.
 
 | Platform | Always | Only when the file states |
 |---|---|---|
-| kubernetes | Deployment `<name>`, ConfigMap `<name>-config` | Service: `service.ports` with a port. Claim `<name>-libs`: `libs.pvc.create`; its PersistentVolume when that block names `nfs`. `<name>-image-pull`: a registry account in `image`. `<name>-stores`: a `tls.stores` entry the tool holds (`create` or `existing.pkcs12`). `<name>-credentials`: a credential (a connection's username or password, the leader-election session's, a management user's or a store's password) |
+| kubernetes | Deployment `<name>`, Secret `<name>-config` (the generated files) | Service: `service.ports` with a port. Claim `<name>-libs`: `libs.pvc.create`; its PersistentVolume when that block names `nfs`. `<name>-image-pull`: a registry account in `image`. `<name>-stores`: a `tls.stores` entry the tool holds (`create` or `existing.pkcs12`). `<name>-credentials`: a credential (a connection's username or password, the leader-election session's, a management user's or a store's password) |
 | docker | the compose project `projectName` and its `name` service, with its network | - |
 | podman | the unit, the `application.yml` and status-script secrets | each credential's secret, the logback secret with `logging.syslog`, a store secret per `tls.stores` entry the tool holds; and every secret the deployed unit still names |
 
@@ -1376,7 +1393,8 @@ Each credential becomes a file under `/app/external/var/secrets/`, and the
 connector reads it through `spring.config.import: optional:configtree:`. No
 credential value appears in `application.yml`, a compose file, a quadlet unit or
 any file the tool leaves on disk. Two exceptions: the `solmq-status` password
-([section 7.1](#71-the-reserved-status-account)) and the kubernetes manifest
+([section 7.1](#71-the-reserved-status-account)), which sits in `application.yml`
+and so in the secret that holds it on every platform, and the kubernetes manifest
 `generate --platform kubernetes` prints, which embeds every Secret.
 
 ### 10.1 Declaring a credential

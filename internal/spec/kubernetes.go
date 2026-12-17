@@ -147,7 +147,7 @@ func LibsPVName(namespace, claim string) string { return namespace + "-" + claim
 // name is too: two instances can never render, and then tear down, the same
 // Secret or claim.
 const (
-	ConfigMapSuffix         = "-config"
+	ConfigSecretSuffix      = "-config"
 	CredentialsSecretSuffix = "-credentials"
 	StoresSecretSuffix      = "-stores"
 	ImagePullSecretSuffix   = "-image-pull"
@@ -245,7 +245,7 @@ func (k *Kubernetes) LibsPVCName() string {
 
 // CreatedNames lists every namespaced object the tool creates for this
 // instance, by kind and name, in a fixed order: the Deployment and its Service
-// (which shares the name), the ConfigMap, then each Secret and claim the config
+// (which shares the name), the config Secret, then each Secret and claim the config
 // asks it to build -- the credentials Secret when creds says the config
 // references a credential and the operator manages no Secret for them, and the
 // stores Secret always, since its name is reserved for the instance. img is the
@@ -260,7 +260,7 @@ func (k *Kubernetes) CreatedNames(img *Image, creds bool) []nsgate.Object {
 	out := []nsgate.Object{
 		{Kind: "Deployment", Name: name},
 		{Kind: "Service", Name: name},
-		{Kind: "ConfigMap", Name: name + ConfigMapSuffix},
+		{Kind: "Secret", Name: name + ConfigSecretSuffix},
 	}
 	if n, created := k.CredentialsSecretName(); created && creds {
 		out = append(out, nsgate.Object{Kind: "Secret", Name: n})

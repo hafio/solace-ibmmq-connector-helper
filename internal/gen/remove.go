@@ -38,7 +38,7 @@ func (r KubernetesRemoval) Manifest() (string, error) {
 }
 
 // KubernetesRemoveSet derives the kubernetes objects deploy builds from the keys
-// e states. Always, from kubernetes.name: the Deployment and the ConfigMap. Each
+// e states. Always, from kubernetes.name: the Deployment and the config Secret. Each
 // of the others only when the keys that make it are stated:
 //
 //   - the Service, when kubernetes.service.ports lists a port;
@@ -102,7 +102,7 @@ func KubernetesRemoveSet(e *spec.Env) (KubernetesRemoval, error) {
 	if k.Secrets.Credentials.Existing == "" && len(consolidate.EnvCredentialNames(&e.Defaults)) > 0 {
 		add("Secret", name+spec.CredentialsSecretSuffix)
 	}
-	add("ConfigMap", name+spec.ConfigMapSuffix)
+	add("Secret", name+spec.ConfigSecretSuffix)
 	return out, nil
 }
 

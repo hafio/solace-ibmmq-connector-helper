@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -940,12 +941,12 @@ func TestDeployKubernetesSeamHappyPath(t *testing.T) {
 		t.Fatalf("exit=%d", code)
 	}
 	// The read-only probes come first, one per kind the manifest writes
-	// (deployments, configmaps and the credentials secrets), then the namespace
+	// (deployments and secrets: the config Secret and the credentials Secret), then the namespace
 	// read (it exists, so nothing is created), the apply, and the rollout wait.
 	if len(f.calls) != kubeProbes+3 {
 		t.Fatalf("want %d calls to the runner (probes, namespace read, apply, rollout status), got %d: %+v", kubeProbes+3, len(f.calls), f.calls)
 	}
-	for i, resource := range []string{"deployments", "configmaps", "secrets"} {
+	for i, resource := range []string{"deployments", "secrets"} {
 		want := []string{"kubectl", "auth", "can-i", "create", resource, "-n", "solace-connectors"}
 		if !reflect.DeepEqual(f.calls[i].argv, want) {
 			t.Errorf("probe %d argv = %v, want %v", i, f.calls[i].argv, want)
@@ -988,8 +989,8 @@ func TestRemoveKubernetesSeamHappyPath(t *testing.T) {
 	}
 	// The teardown asks delete of exactly the kinds it deletes, in the order the
 	// objects appear (gen.KubernetesRemoveSet): kubeEnv names the instance and its
-	// namespace and nothing else, so the Deployment and the ConfigMap.
-	for i, resource := range []string{"deployments", "configmaps"} {
+	// namespace and nothing else, so the Deployment and the config Secret.
+	for i, resource := range []string{"deployments", "secrets"} {
 		want := []string{"kubectl", "auth", "can-i", "delete", resource, "-n", "solace-connectors"}
 		if !reflect.DeepEqual(f.calls[i].argv, want) {
 			t.Errorf("probe %d argv = %v, want %v", i, f.calls[i].argv, want)
@@ -1007,13 +1008,13 @@ func TestRemoveKubernetesSeamHappyPath(t *testing.T) {
 }
 
 // kubeProbes is how many permission probes a deploy of kubeEnv asks before its
-// first write: deployments, configmaps and secrets (kubeEnv lists no service port
-// and no libs claim, and the credentials of validWF make the tool build the
-// credentials Secret).
-const kubeProbes = 3
+// first write: deployments and secrets (kubeEnv lists no service port and no
+// libs claim; the config Secret is always written, and the credentials of
+// validWF make the tool build the credentials Secret too, which one probe covers).
+const kubeProbes = 2
 
 // removeProbes is how many a remove of kubeEnv asks: delete of each kind it
-// deletes (gen.KubernetesRemoveSet) -- deployments and configmaps, since kubeEnv
+// deletes (gen.KubernetesRemoveSet) -- deployments and secrets, since kubeEnv
 // states nothing past the names. validWF's credentials are in a workflow, which
 // remove does not read.
 const removeProbes = 2
@@ -1655,15 +1656,15 @@ kubernetes:
 		deploy, drop []string
 	}{
 		{"credentials secret, no service, no libs", kubeEnv,
-			in("create", "deployments", "configmaps", "secrets"),
-			in("delete", "deployments", "configmaps")},
+			in("create", "deployments", "secrets"),
+			in("delete", "deployments", "secrets")},
 		{"a service and the libs claim with its volume", withLibs,
-			in("create", "deployments", "services", "configmaps", "secrets", "persistentvolumeclaims", "persistentvolumes"),
-			in("delete", "services", "deployments", "persistentvolumeclaims", "configmaps", "persistentvolumes")},
-		// The credentials Secret is the operator's, so a deploy writes no Secret at
-		// all, and a teardown deletes none.
-		{"no created secret", theirCreds, in("create", "deployments", "configmaps"),
-			in("delete", "deployments", "configmaps")},
+			in("create", "deployments", "services", "secrets", "persistentvolumeclaims", "persistentvolumes"),
+			in("delete", "services", "deployments", "persistentvolumeclaims", "secrets", "persistentvolumes")},
+		// The credentials Secret is the operator's, so the config Secret is the one
+		// Secret a deploy writes and a teardown deletes.
+		{"only the config Secret", theirCreds, in("create", "deployments", "secrets"),
+			in("delete", "deployments", "secrets")},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := useFakeRunner(t)
@@ -1701,7 +1702,7 @@ func TestKubernetesRefusedProbeStopsBeforeAnyWrite(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("exit = %d, want 1\n%s", code, stderr)
 	}
-	if want := `not allowed to create configmaps in namespace "solace-connectors"`; !strings.Contains(stderr, want) {
+	if want := `not allowed to create secrets in namespace "solace-connectors"`; !strings.Contains(stderr, want) {
 		t.Errorf("stderr lacks %q:\n%s", want, stderr)
 	}
 	if len(q.calls) != 2 {
@@ -1981,7 +1982,7 @@ var gateBoth = actionOpts{action: "remove", noPrompt: true, deleteNamespace: tru
 // gateOwned is what a remove of gateKube with a credential stated deletes, and
 // so what the gate counts as the release's own.
 var gateOwned = []nsgate.Object{
-	{Kind: "Deployment", Name: "solmq-connector"}, {Kind: "Secret", Name: "solmq-connector-credentials"}, {Kind: "ConfigMap", Name: "solmq-connector-config"},
+	{Kind: "Deployment", Name: "solmq-connector"}, {Kind: "Secret", Name: "solmq-connector-credentials"}, {Kind: "Secret", Name: "solmq-connector-config"},
 }
 
 // TestRemoveNamespaceDiscountsWhatTheReleaseOwnsByKind is the live half of the
@@ -1993,7 +1994,7 @@ var gateOwned = []nsgate.Object{
 func TestRemoveNamespaceDiscountsWhatTheReleaseOwnsByKind(t *testing.T) {
 	items := []string{
 		nsEntry("Deployment", "solmq-connector"),
-		nsEntry("ConfigMap", "solmq-connector-config"),
+		nsEntry("Secret", "solmq-connector-config"),
 		nsEntry("Secret", "solmq-connector-credentials"),
 		nsOwned("ReplicaSet", "solmq-connector-7d4", "Deployment", "solmq-connector"),
 		nsOwned("Pod", "solmq-connector-7d4-abc", "ReplicaSet", "solmq-connector-7d4"),
@@ -2018,7 +2019,7 @@ func TestRemoveNamespaceDiscountsWhatTheReleaseOwnsByKind(t *testing.T) {
 		removeNamespace(gateClient(t, q), gateBoth, gateKube("prod"), gateOwned[:1])
 	})
 	if !strings.Contains(stderr, "still holds 3 resource(s)") || !strings.Contains(stderr, "secret/solmq-connector-credentials") ||
-		!strings.Contains(stderr, "configmap/solmq-connector-config") {
+		!strings.Contains(stderr, "secret/solmq-connector-config") {
 		t.Errorf("an object the remove did not delete is an occupant, got:\n%s", stderr)
 	}
 }
@@ -2079,7 +2080,7 @@ kubernetes:
 	owned := ownedBy(everything)
 	for _, want := range []nsgate.Object{
 		{Kind: "Deployment", Name: "solmq-connector"}, {Kind: "Service", Name: "solmq-connector"},
-		{Kind: "ConfigMap", Name: "solmq-connector-config"}, {Kind: "Secret", Name: "solmq-connector-credentials"},
+		{Kind: "Secret", Name: "solmq-connector-config"}, {Kind: "Secret", Name: "solmq-connector-credentials"},
 		{Kind: "Secret", Name: "solmq-connector-stores"}, {Kind: "Secret", Name: "solmq-connector-image-pull"},
 		{Kind: "PersistentVolumeClaim", Name: "solmq-connector-libs"},
 	} {
@@ -3553,8 +3554,8 @@ func TestDeployDockerSeamPipesComposeAndRuns(t *testing.T) {
 		t.Errorf("argv = %v, want %v", f.calls[2].argv, want)
 	}
 	in := f.calls[2].stdin
-	if !strings.Contains(in, "\nservices:\n") || !strings.Contains(in, "content: |") {
-		t.Errorf("the compose file must reach compose on stdin, got:\n%s", in)
+	if !strings.Contains(in, "\nservices:\n") || strings.Contains(in, "content: |") || strings.Contains(in, "\nconfigs:\n") {
+		t.Errorf("the compose file must reach compose on stdin, holding no file text, got:\n%s", in)
 	}
 	// The file carries the deploy-digest label, and its value is the digest of the
 	// file and of the child's environment taken before the variable was added.
@@ -3627,8 +3628,80 @@ func TestDeployDockerSeamChildEnvCarriesCredentials(t *testing.T) {
 		"SOLACE_PASS=envpass",
 	}
 	env := f.calls[2].env
-	if len(env) != len(want)+1 || !reflect.DeepEqual(env[:len(want)], want) || !strings.HasPrefix(env[len(want)], "_GEN_DEPLOY_SHA256=") {
-		t.Errorf("child env = %v, want %v and then the deploy digest", env, want)
+	// Then the text of each generated file under its variable, and last the digest.
+	if len(env) != len(want)+3 || !reflect.DeepEqual(env[:len(want)], want) ||
+		!strings.HasPrefix(env[len(want)], "_GEN_APPLICATION_YML=") || !strings.HasPrefix(env[len(want)+1], "_GEN_STATUS_SCRIPT=") ||
+		!strings.HasPrefix(env[len(want)+2], "_GEN_DEPLOY_SHA256=") {
+		t.Errorf("child env keys = %v, want %v, the two files and then the deploy digest", envKeys(env), want)
+	}
+}
+
+// envKeys is the names of the KEY=VALUE entries, for a failure message that must
+// not show a value.
+func envKeys(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		out = append(out, k)
+	}
+	return out
+}
+
+// TestDeployDockerSeamKeepsFileTextOutOfEveryPrintedPlace is the leak check for
+// the generated files, the status account's password above all (application.yml
+// holds it as a literal): its real value reaches the compose child's environment
+// and nowhere else -- not the compose document on stdin, not an argument, not
+// the line `runner.Echo` prints for that very command, not the deploy's own
+// output -- and it is in the deploy digest's input, so a changed file is noticed.
+func TestDeployDockerSeamKeepsFileTextOutOfEveryPrintedPlace(t *testing.T) {
+	f := useFakeRunner(t)
+	dir := t.TempDir()
+	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	write(t, dir, "10.yaml", validWF)
+	var code int
+	out := captureStderr(t, func() {
+		code = dispatch([]string{"deploy", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
+	})
+	if code != 0 || len(f.calls) != 3 {
+		t.Fatalf("exit=%d, calls=%d\n%s", code, len(f.calls), out)
+	}
+	up := f.calls[2]
+	yml, ok := envValue(up.env, dockergen.AppYAMLVar)
+	if !ok {
+		t.Fatalf("the child env lacks %s: %v", dockergen.AppYAMLVar, envKeys(up.env))
+	}
+	m := regexp.MustCompile(`name: ` + spec.StatusUserName + `\n\s+password: (\S+)\n`).FindStringSubmatch(yml)
+	if m == nil {
+		t.Fatalf("application.yml in the child env holds no password for %s", spec.StatusUserName)
+	}
+	password := m[1]
+	var echoed strings.Builder
+	cmd := gdurunner.Cmd{Argv: up.argv, Stdin: []byte(up.stdin), Env: up.env}
+	if err := (gdurunner.Echo{W: &echoed}).Run(context.Background(), cmd, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for place, text := range map[string]string{
+		"the compose document": up.stdin, "the arguments": strings.Join(up.argv, " "), "the echoed command": echoed.String(),
+		"the deploy's output": out,
+	} {
+		if strings.Contains(text, password) {
+			t.Errorf("the status password is in %s", place)
+		}
+	}
+	if !strings.Contains(echoed.String(), dockergen.AppYAMLVar+"=***") {
+		t.Errorf("the echoed command should name %s with its value masked: %s", dockergen.AppYAMLVar, echoed.String())
+	}
+	// The digest covers the files: a different application.yml changes it.
+	digest, _ := envValue(up.env, dockergen.DeployDigestVar)
+	rest := up.env[:len(up.env)-1]
+	changed := append([]string(nil), rest...)
+	for i, kv := range changed {
+		if strings.HasPrefix(kv, dockergen.AppYAMLVar+"=") {
+			changed[i] += "x"
+		}
+	}
+	if containercli.ComposeDigest([]byte(up.stdin), changed) == digest {
+		t.Error("the deploy digest does not change with application.yml")
 	}
 }
 

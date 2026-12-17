@@ -73,7 +73,6 @@ func WriteFile(path, content string, mode os.FileMode) error {
 var kindResources = map[string]string{
 	"deployment":            "deployments",
 	"service":               "services",
-	"configmap":             "configmaps",
 	"secret":                "secrets",
 	"persistentvolumeclaim": "persistentvolumeclaims",
 }
@@ -86,8 +85,10 @@ var kindResources = map[string]string{
 //     probes and the objects written or deleted cannot drift), once, plus
 //     persistentvolumes when pv (the libs volume). The Namespace is not among
 //     them: the namespace flow asks for it only when it is absent.
-//   - start, stop, restart: patch deployments in namespace (scale and rollout
-//     restart both patch the Deployment).
+//   - start, stop: patch deployments/scale in namespace (kubectl scale writes
+//     the scale subresource).
+//   - restart: patch deployments in namespace (a rollout restart patches the
+//     Deployment).
 //   - status, logs, cli: nothing. They read what they are allowed to read and report
 //     what they are refused, so no up-front question stands between an operator and
 //     a view.
@@ -120,7 +121,9 @@ func KubernetesProbes(action, namespace string, written []nsgate.Object, pv bool
 			add("persistentvolumes")
 		}
 		return probes, nil
-	case ActionStart, ActionStop, ActionRestart:
+	case ActionStart, ActionStop:
+		return []rbac.Probe{{Verb: "patch", Resource: "deployments", Subresource: "scale", Namespace: namespace}}, nil
+	case ActionRestart:
 		return []rbac.Probe{{Verb: "patch", Resource: "deployments", Namespace: namespace}}, nil
 	case ActionStatus, ActionLogs, ActionCLI:
 		return nil, nil

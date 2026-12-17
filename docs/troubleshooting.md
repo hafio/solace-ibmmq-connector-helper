@@ -92,13 +92,13 @@ in [configuration.md](configuration.md), the verbs in
 ## Secrets and credentials
 
 - **The `solmq-status` password is a literal in `application.yml`.** Anyone
-  who can read the ConfigMap, the compose file or the podman secret can read
-  it. Never reuse a password you use elsewhere. Unless
+  who can read the config Secret, the environment the compose child runs
+  with or the podman secret can read it. Never reuse a password you use elsewhere. Unless
   `SECURITY_USER_SOLMQ_STATUS_PASSWORD` sets it, docker and podman derive it from
   the credentials and the deployment name, so it survives a redeploy unchanged and
   changes only when a credential does. Kubernetes keeps it random, since its
-  ConfigMap may be readable where the credentials are not, and so does a docker
-  or podman deployment with no secret at all.
+  config Secret may be readable where the credentials' Secret is not, and so
+  does a docker or podman deployment with no secret at all.
 - **`generate --platform kubernetes` embeds every Secret.** The manifest is
   written `0600` with `-o`; treat it as sensitive. Docker and podman write no
   credential to disk.
@@ -182,6 +182,17 @@ in [configuration.md](configuration.md), the verbs in
 - **Docker: a hand-run `docker compose up` with a created store fails.** The
   store secret is filled only by `deploy`; the error names the unset
   `_GEN_TLS_<STORE>_STORE` variable.
+- **Docker: a hand-run `docker compose up` fails without the `_GEN_` file
+  variables.** `application.yml`, the status script, the logback config and the
+  stores script are filled only by `deploy`, which sets `_GEN_APPLICATION_YML`,
+  `_GEN_STATUS_SCRIPT`, `_GEN_LOGBACK` and `_GEN_STORES_INIT` for the compose
+  child. `generate` shows the names and none of the text; `generate config` prints
+  `application.yml`.
+- **Docker: a generated file must fit one environment variable.** The same 131072
+  bytes on Linux and 32767 characters on Windows. `validate`, `generate` and
+  `deploy` refuse a larger `application.yml`, status script or logback config,
+  naming the file. Split the workflows across instances, or deploy with podman or
+  kubernetes.
 - **Docker: a created store must fit one environment variable.** 131072 bytes
   on Linux, 32767 characters on Windows, base64. Trim the certificates or
   deploy that store with podman or kubernetes.
@@ -196,8 +207,16 @@ in [configuration.md](configuration.md), the verbs in
 - **Kubernetes: a key missing from `secrets.credentials.existing` stops the
   pod at mount.** The Secret is mounted one key at a time; `deploy` checks the
   keys before applying and names the one that is missing.
+- **Kubernetes: `deploy` needs `create secrets` and `start` and `stop` need `patch`
+  on `deployments/scale`.** The config Secret is always written, and `kubectl
+  scale` writes the scale subresource; `restart` needs `patch` on `deployments`.
 - **Kubernetes: `deploy` does not restart pods** when only `application.yml`,
   the status script or a store changed. Run `restart`.
+- **Kubernetes: the files in `<name>-config` are limited to about 189 KiB.**
+  They are base64 in a Secret, and client-side `kubectl apply` cannot carry more
+  than 256 KiB. `validate` and `deploy` name the Secret and each file's share:
+  split the workflows across instances, or move long passthrough blocks out of
+  the connections.
 - **Kubernetes: a store in `<name>-stores` is limited to 256 KiB.**
   Client-side `kubectl apply` cannot carry more. Keep a store in a Secret you
   manage (`existing.secret`) instead.

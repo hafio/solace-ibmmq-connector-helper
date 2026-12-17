@@ -183,13 +183,13 @@ context decides where, so review it like a Makefile. `generate` is the dry run.
 
 **Preflight is read-only and asks for the least it needs.** Docker and podman run
 `info`. Kubernetes asks `auth can-i` only for what the command is about to write:
-`create` (deploy) of each kind the manifest holds (deployments, configmaps
-and, when written, services, secrets, persistentvolumeclaims, and cluster-wide
-persistentvolumes), `delete` (remove) of exactly the kinds in the set it
-derives from the env file (so an identity whose Role covers only what was
-deployed passes), `patch deployments`
-for start, stop and restart. `status`, `logs` and `cli` are not probed at all on
-kubernetes: they read what they may and report what they are refused, so a
+`create` (deploy) of each kind the manifest holds (deployments, secrets -- always,
+for the config Secret -- and, when written, services, persistentvolumeclaims, and
+cluster-wide persistentvolumes), `delete` (remove) of exactly the kinds in the set
+it derives from the env file (so an identity whose Role covers only what was
+deployed passes), `patch deployments/scale` for start and stop (what `kubectl scale`
+writes) and `patch deployments` for restart. `status`, `logs` and `cli` are not
+probed at all on kubernetes: they read what they may and report what they are refused, so a
 read-only account is never turned away by a question. Every probe of a command
 runs before its first write, and the first refusal stops it. The namespace is not
 among them: the namespace flow asks `create namespaces` only when it is absent.
@@ -250,8 +250,10 @@ claim after, its PersistentVolume right behind it.
 ## 4. Kubernetes
 
 **`deploy` does not restart pods.** `application.yml` and the status script are
-mounted from the ConfigMap with `subPath`, and kubernetes never refreshes a
-`subPath` mount when its ConfigMap changes. The `restart` verb exists for this:
+mounted from the config Secret `<name>-config` with `subPath` (mode 0400), and
+kubernetes never refreshes a `subPath` mount when its Secret changes, which also
+keeps the status password a pod started with in step with the connector's own
+copy. The `restart` verb exists for this:
 it runs `kubectl rollout restart`. After a deploy, start and restart the tool
 waits for the rollout (300s). The wait is a convenience: a refusal warns and the
 command succeeds, a timeout or failed rollout is exit 1.
@@ -263,8 +265,8 @@ let each object take its own name, and two instances given the same one shared
 it: each deploy overwrote the other's credentials, either `remove` deleted them
 for both, and a shared libs claim made `remove` hang on `pvc-protection`. A
 PersistentVolume is cluster-scoped, so its name also carries the namespace.
-`spec.CreatedNames` lists them by kind and name (Deployment, Service, ConfigMap,
-each Secret, the claim), the list that `validate` holds to 63 characters;
+`spec.CreatedNames` lists them by kind and name (Deployment, Service, each Secret
+-- the config Secret included -- the claim), the list that `validate` holds to 63 characters;
 `gen.KubernetesRemoveSet` is the ones the env file makes, the list `remove`
 deletes and passes to the namespace gate as its own, so another kind of object
 that merely shares a name, or one of ours the file no longer names, still keeps
@@ -318,9 +320,20 @@ pinning you asked for.
 
 ## 5. Docker
 
-**The compose file is handed to compose on stdin.** It inlines
-`application.yml`, which carries the status account's password, so `deploy`
-never writes it. `generate -o` writes it `0600` for a hand run.
+**The compose file is handed to compose on stdin.** It holds the names of the
+generated files and none of their text, since `application.yml` carries the status
+account's password; `deploy` never writes it. `generate -o` writes it `0600` for a
+hand run, which then needs the `_GEN_` file variables set.
+
+**Every generated file is a compose secret read from a `_GEN_` variable.**
+`application.yml`, the status script, the logback config and the stores script are
+set, as text, in the environment of the compose child only (`_GEN_APPLICATION_YML`,
+`_GEN_STATUS_SCRIPT`, `_GEN_LOGBACK`, `_GEN_STORES_INIT`), next to the created
+stores, and taken into the deploy digest, so a changed file is noticed and the
+redeploy question is asked. The prefix is reserved for the tool, so no credential or
+created store can take one. Each must fit one environment variable (131072 bytes on
+Linux, 32767 characters on Windows); `validate`, `generate` and `deploy` refuse one
+that does not, naming the file.
 
 **Secrets use compose's environment provider** and the long `secrets:` syntax.
 The short form always lands at `/run/secrets/<name>`, and the connector reads
@@ -360,12 +373,6 @@ are not in the compose file, so compose's own change detection cannot see them.
 The label carries a digest of every selected store's bytes, so `compose up`
 recreates the container exactly when one changed. A bind mount pins an inode, so
 a store replaced in place needs that recreate, not a restart.
-
-**Every `$` in inlined `configs:` is doubled.** Compose interpolates across the
-whole document and turns `$$` back into `$`. Without doubling, the status
-script's `$PORT` would be blanked and `application.yml`'s `${...}` placeholders
-would be substituted from the CLI's environment, writing plaintext credentials
-into the file.
 
 **The healthcheck is exec form and never restarts.** Exec form gives compose no
 shell string to reinterpret. What to do about an unhealthy instance stays yours.
@@ -646,7 +653,8 @@ fallback for a session on a broker no workflow uses.
 **The `solmq-status` password is a literal.** The status script reads it back
 out of the mounted `application.yml` at run time, so there is nothing for the
 secrets model to mount separately. Anyone who can read the artifact can read it:
-the ConfigMap, the compose file, or the podman secret entry. Unless
+the config Secret, the environment the compose child runs with, or the podman
+secret entry. Unless
 `SECURITY_USER_SOLMQ_STATUS_PASSWORD` sets it, docker and podman derive the
 password rather than draw it: the first 16 bytes of an HMAC-SHA-256, hex-encoded
 (32 lowercase hex characters), keyed by every resolved credential (key and value,
@@ -656,8 +664,8 @@ deploy, so an unchanged redeploy changes nothing. Rotating a credential rotates 
 which changes the artifact anyway. Whoever can read a docker or podman artifact
 (the docker group, or the podman secret's owner) can read the credentials too, so
 the derivation exposes nothing new there. Kubernetes and `generate config` stay
-random (`Resolver.Rand`): on kubernetes the literal sits in a ConfigMap, which RBAC
-may let someone read who cannot read the credentials' Secrets, and a value derived
+random (`Resolver.Rand`): on kubernetes the literal sits in the config Secret, which RBAC
+may let someone read who cannot read the credentials' Secret, and a value derived
 from the credentials would let them check guesses at one offline. The credentials
 do not depend on the status password (it is a literal user, never a secret
 reference), so `gen.statusPasswordFor` builds the model once with a placeholder to

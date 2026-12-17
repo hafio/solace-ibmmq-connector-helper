@@ -15,6 +15,7 @@ import (
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
+	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/podman"
 	"github.com/hafio/go-deploy-utility/runner/runnertest"
@@ -951,6 +952,21 @@ func TestKubernetesProbesReadOnlyActionsAskNothing(t *testing.T) {
 	}
 }
 
+// start and stop scale the Deployment, which writes its scale subresource; restart
+// patches the Deployment itself. Each asks for exactly one permission.
+func TestKubernetesProbesLifecycleVerbs(t *testing.T) {
+	for _, c := range []struct{ action, sub string }{{ActionStart, "scale"}, {ActionStop, "scale"}, {ActionRestart, ""}} {
+		probes, err := KubernetesProbes(c.action, "ns", nil, false)
+		if err != nil {
+			t.Fatalf("%s: %v", c.action, err)
+		}
+		want := []rbac.Probe{{Verb: "patch", Resource: "deployments", Subresource: c.sub, Namespace: "ns"}}
+		if !reflect.DeepEqual(probes, want) {
+			t.Errorf("%s: probes = %+v, want %+v", c.action, probes, want)
+		}
+	}
+}
+
 func TestKubernetesProbesUnknownAction(t *testing.T) {
 	if probes, err := KubernetesProbes("rollback", "", nil, false); err == nil || len(probes) != 0 {
 		t.Fatalf("unknown action must be rejected, got %+v, %v", probes, err)
@@ -966,7 +982,7 @@ func TestKubernetesProbesUnknownAction(t *testing.T) {
 // claim's volume, and never namespaces: the namespace flow asks for that only when
 // the namespace is absent.
 func TestKubernetesProbesDeployAndRemoveSets(t *testing.T) {
-	base := []nsgate.Object{{Kind: "Deployment", Name: "d"}, {Kind: "Service", Name: "d"}, {Kind: "ConfigMap", Name: "d-config"}}
+	base := []nsgate.Object{{Kind: "Deployment", Name: "d"}, {Kind: "Service", Name: "d"}, {Kind: "Secret", Name: "d-config"}}
 	withSecrets := append(append([]nsgate.Object(nil), base...),
 		nsgate.Object{Kind: "Secret", Name: "d-credentials"}, nsgate.Object{Kind: "Secret", Name: "d-stores"})
 	withPVC := append(append([]nsgate.Object(nil), withSecrets...), nsgate.Object{Kind: "PersistentVolumeClaim", Name: "d-libs"})
@@ -976,10 +992,10 @@ func TestKubernetesProbesDeployAndRemoveSets(t *testing.T) {
 		pv      bool
 		want    []string
 	}{
-		{"no secret, no volume", base, false, []string{"deployments", "services", "configmaps"}},
-		{"secrets are asked once", withSecrets, false, []string{"deployments", "services", "configmaps", "secrets"}},
+		{"only the config Secret, no volume", base, false, []string{"deployments", "services", "secrets"}},
+		{"secrets are asked once", withSecrets, false, []string{"deployments", "services", "secrets"}},
 		{"libs claim adds the claim and the volume", withPVC, true,
-			[]string{"deployments", "services", "configmaps", "secrets", "persistentvolumeclaims", "persistentvolumes"}},
+			[]string{"deployments", "services", "secrets", "persistentvolumeclaims", "persistentvolumes"}},
 	} {
 		for _, verb := range []struct{ action, can string }{{ActionDeploy, "create"}, {ActionRemove, "delete"}} {
 			probes, err := KubernetesProbes(verb.action, "ns", c.written, c.pv)

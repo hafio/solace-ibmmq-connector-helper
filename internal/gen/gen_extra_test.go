@@ -1,6 +1,7 @@
 package gen
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -684,9 +685,24 @@ func TestGenerateKubernetesOmitNamespaceAndWritten(t *testing.T) {
 	if len(errs) > 0 || strings.Contains(out, "kind: Namespace") {
 		t.Fatalf("a deploy render carries no Namespace, errs %v, got:\n%s", errs, out)
 	}
-	if want := []nsgate.Object{{Kind: "Deployment", Name: "solmq"}, {Kind: "ConfigMap", Name: "solmq-config"}}; !slices.Equal(written, want) {
+	if want := []nsgate.Object{{Kind: "Deployment", Name: "solmq"}, {Kind: "Secret", Name: "solmq-config"}}; !slices.Equal(written, want) {
 		t.Errorf("written = %v, want %v (no Service: no service.ports; no stores Secret: no store is carried)", written, want)
 	}
+}
+
+// secretKey is the text held under key in a rendered manifest's Secret: the base64
+// value of that key, decoded.
+func secretKey(t *testing.T, manifest, key string) string {
+	t.Helper()
+	m := regexp.MustCompile(`(?m)^  "` + regexp.QuoteMeta(key) + `": "([A-Za-z0-9+/=]*)"$`).FindStringSubmatch(manifest)
+	if m == nil {
+		t.Fatalf("no key %q in a Secret of:\n%s", key, manifest)
+	}
+	raw, err := base64.StdEncoding.DecodeString(m[1])
+	if err != nil {
+		t.Fatalf("key %q is not base64: %v", key, err)
+	}
+	return string(raw)
 }
 
 // fixedStatusRand fills b with a repeating 0xab pattern, giving
@@ -850,12 +866,15 @@ docker:
 			t.Errorf("compose must never carry a secret value inline (%q):\n%s", s.Stable, plan.Compose)
 		}
 		// The ${STABLE} placeholder application.yml carries is Spring's, resolved
-		// from the configtree import of the secrets mount. It reaches the container only
-		// if it is escaped for compose's interpolation pass: left bare, compose
-		// substitutes it from the environment the CLI hands the compose child, and
-		// the plaintext credential is written into the document after all.
-		if !strings.Contains(plan.Compose, "$${"+s.Stable+"}") {
-			t.Errorf("compose placeholder for %q is not escaped against interpolation:\n%s", s.Stable, plan.Compose)
+		// from the configtree import of the secrets mount. application.yml is not
+		// in the compose document at all -- it travels in the child environment --
+		// so compose has no placeholder to substitute with the credential; the
+		// text the plan hands deploy keeps it intact.
+		if strings.Contains(plan.Compose, "${"+s.Stable+"}") || strings.Contains(plan.Compose, "$${"+s.Stable+"}") {
+			t.Errorf("compose holds the placeholder for %q:\n%s", s.Stable, plan.Compose)
+		}
+		if !strings.Contains(plan.Files[0].Text, "${"+s.Stable+"}") {
+			t.Errorf("application.yml for deploy lacks the placeholder for %q:\n%s", s.Stable, plan.Files[0].Text)
 		}
 	}
 }
@@ -1505,8 +1524,9 @@ func TestResolveStatusPasswordNoMaterialIsRandomAndOverrideWins(t *testing.T) {
 	}
 }
 
-// Through the real docker render: the same spec renders the same compose file, with
-// no random draw, and a changed credential changes it.
+// Through the real docker render: the same spec renders the same compose file and
+// application.yml, with no random draw, and a changed credential changes the
+// application.yml (the status password in it).
 func TestStatusPasswordIsStableAcrossRenders(t *testing.T) {
 	env := &File{Name: "env.yaml", Data: []byte("image:\n  name: img\n  tag: v1\ndocker:\n  cli: docker\n  name: solmq\n  network:\n    ports:\n    - 8090\n")}
 	render := func(wfs []File) string {
@@ -1514,11 +1534,11 @@ func TestStatusPasswordIsStableAcrossRenders(t *testing.T) {
 		if len(errs) > 0 {
 			t.Fatalf("errs = %v", errs)
 		}
-		return plan.Compose
+		return plan.Compose + "\n" + plan.Files[0].Text
 	}
 	files := synthWorkflowFiles(1)
 	if a, b := render(files), render(files); a != b {
-		t.Error("the same spec rendered two different compose files")
+		t.Error("the same spec rendered two different compose files or application.yml")
 	}
 	changed := synthWorkflowFiles(1)
 	changed[0].Data = []byte(strings.Replace(string(changed[0].Data), "client-password: p", "client-password: q", 1))
@@ -1528,7 +1548,7 @@ func TestStatusPasswordIsStableAcrossRenders(t *testing.T) {
 }
 
 // TestStatusPasswordStaysRandomOffDockerAndPodman: generate config and kubernetes
-// never derive the password, since on kubernetes it sits in a ConfigMap that may be
+// never derive the password, since on kubernetes it sits in the config Secret that may be
 // readable where the credentials are not; both draw Resolver.Rand even when there
 // are credentials to derive from.
 func TestStatusPasswordStaysRandomOffDockerAndPodman(t *testing.T) {
@@ -1588,7 +1608,7 @@ func TestGenerateKubernetesRefusesAnInjectedQuantity(t *testing.T) {
 }
 
 // TestGenerateKubernetesCarriesStatusScript pins the k8s wiring: the
-// ConfigMap gets a "status: |" key carrying the rendered script, addressed to
+// config Secret gets a "status" key carrying the rendered script, addressed to
 // the reserved account and the port GenerateKubernetes itself resolved (the
 // same fallback chain deploy.ManagementPort implements).
 func TestGenerateKubernetesCarriesStatusScript(t *testing.T) {
@@ -1598,20 +1618,19 @@ func TestGenerateKubernetesCarriesStatusScript(t *testing.T) {
 	if len(errs) > 0 {
 		t.Fatalf("unexpected errors: %v", errs)
 	}
-	if !strings.Contains(out, "  \"status\": |\n") {
-		t.Errorf("ConfigMap missing the status: | key:\n%s", out)
+	script := secretKey(t, out, "status")
+	if !strings.Contains(script, "USER_NAME="+spec.StatusUserName) {
+		t.Errorf("rendered status script missing USER_NAME=%s:\n%s", spec.StatusUserName, script)
 	}
-	if !strings.Contains(out, "USER_NAME="+spec.StatusUserName) {
-		t.Errorf("rendered status script missing USER_NAME=%s:\n%s", spec.StatusUserName, out)
-	}
-	if !strings.Contains(out, "PORT=8090") { // no management.port set: falls back to 8090
-		t.Errorf("rendered status script missing the fallback management port:\n%s", out)
+	if !strings.Contains(script, "PORT=8090") { // no management.port set: falls back to 8090
+		t.Errorf("rendered status script missing the fallback management port:\n%s", script)
 	}
 }
 
 // TestGenerateDockerCarriesStatusScript pins the compose wiring: a second
-// top-level config (<name>-status) inlines the rendered script and the
-// service mounts it at statusscript.ContainerPath.
+// top-level secret (<name>-status) is read from _GEN_STATUS_SCRIPT, the plan
+// carries the rendered script under that variable and never the compose file,
+// and the service mounts it at statusscript.ContainerPath.
 func TestGenerateDockerCarriesStatusScript(t *testing.T) {
 	envData := "image:\n  name: img\n  tag: v1\ndocker:\n  cli: docker\n  name: solmq-connector\n"
 	req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthWorkflowFiles(1)}
@@ -1619,14 +1638,158 @@ func TestGenerateDockerCarriesStatusScript(t *testing.T) {
 	if len(errs) > 0 {
 		t.Fatalf("unexpected errors: %v", errs)
 	}
-	if !strings.Contains(plan.Compose, "\"solmq-connector-status\":\n    content: |\n") {
-		t.Errorf("compose missing the second (status) config entry:\n%s", plan.Compose)
+	if !strings.Contains(plan.Compose, "\"solmq-connector-status\":\n    environment: \"_GEN_STATUS_SCRIPT\"\n") {
+		t.Errorf("compose missing the second (status) secret entry:\n%s", plan.Compose)
 	}
-	if !strings.Contains(plan.Compose, "USER_NAME="+spec.StatusUserName) {
-		t.Errorf("compose missing the rendered status script body:\n%s", plan.Compose)
+	if strings.Contains(plan.Compose, "USER_NAME=") {
+		t.Errorf("compose holds the rendered status script body:\n%s", plan.Compose)
+	}
+	var script string
+	for _, f := range plan.Files {
+		if f.Var == "_GEN_STATUS_SCRIPT" {
+			script = f.Text
+		}
+	}
+	if !strings.Contains(script, "USER_NAME="+spec.StatusUserName) {
+		t.Errorf("the plan lacks the rendered status script body under _GEN_STATUS_SCRIPT: %q", script)
 	}
 	if !strings.Contains(plan.Compose, "target: \""+statusscript.ContainerPath+"\"\n") {
 		t.Errorf("compose missing the status mount target %q:\n%s", statusscript.ContainerPath, plan.Compose)
+	}
+}
+
+// TestGenerateDockerKeepsFileTextOutOfTheCompose pins the other half of the
+// secret wiring: the plan carries the text of every file for deploy's
+// environment, under the variables the compose file reads, and the compose
+// document carries none of it -- the status account's password above all, taken
+// here from application.yml as the plan hands it over.
+func TestGenerateDockerKeepsFileTextOutOfTheCompose(t *testing.T) {
+	envData := "image:\n  name: img\n  tag: v1\ndocker:\n  cli: docker\n  name: solmq-connector\nlogging:\n  syslog:\n    host: syslog.corp\n    port: 514\n"
+	req := Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthWorkflowFiles(1)}
+	plan, errs, _ := GenerateDocker(req, Resolver{Rand: fixedStatusRand})
+	if len(errs) > 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+	var vars []string
+	for _, f := range plan.Files {
+		vars = append(vars, f.Var)
+		if f.Text == "" || !strings.Contains(plan.Compose, "environment: \""+f.Var+"\"\n") {
+			t.Errorf("file %s: empty text, or the compose does not read it from its variable", f.Var)
+		}
+	}
+	if want := []string{"_GEN_APPLICATION_YML", "_GEN_STATUS_SCRIPT", "_GEN_LOGBACK"}; !slices.Equal(vars, want) {
+		t.Errorf("file variables = %v, want %v", vars, want)
+	}
+	m := regexp.MustCompile(`name: ` + spec.StatusUserName + `\n\s+password: (\S+)\n`).FindStringSubmatch(plan.Files[0].Text)
+	if m == nil {
+		t.Fatalf("application.yml holds no password for %s", spec.StatusUserName)
+	}
+	for _, f := range plan.Files {
+		first, _, _ := strings.Cut(f.Text, "\n")
+		if first != "" && strings.Contains(plan.Compose, first) {
+			t.Errorf("the compose holds the first line of %s: %q", f.Var, first)
+		}
+	}
+	if strings.Contains(plan.Compose, m[1]) || strings.Contains(plan.Compose, "client-password") {
+		t.Errorf("the compose holds application.yml or its status password:\n%s", plan.Compose)
+	}
+}
+
+// TestDockerFileSizeAgreesAcrossValidateAndGenerate: one generated file that
+// does not fit one environment variable on Windows (32767 characters) is refused
+// by validate and by generate -- which deploy runs -- with the file named, and a
+// file one character smaller is accepted by both, at the very limit, so the
+// status password's real length (validate builds with it too) cannot make them
+// differ. The same spec on Linux, whose limit is 131072, is accepted.
+func TestDockerFileSizeAgreesAcrossValidateAndGenerate(t *testing.T) {
+	const limit = 32767
+	envData := "image:\n  name: img\n  tag: v1\ndocker:\n  cli: docker\n  name: solmq-connector\n"
+	build := func(n, coarse, fine int) Request {
+		files := synthWorkflowFiles(n)
+		for i := range files {
+			pad := coarse
+			if i == 0 {
+				pad += fine
+			}
+			files[i].Data = []byte(strings.Replace(string(files[i].Data), "queue: IN-", "queue: "+strings.Repeat("X", pad)+"IN-", 1))
+		}
+		return Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: files}
+	}
+	resFor := func(goos string) Resolver { return Resolver{Rand: fixedStatusRand, GOOS: goos} }
+	size := func(req Request) int {
+		plan, errs, _ := GenerateDocker(req, resFor("linux"))
+		if len(errs) > 0 {
+			t.Fatalf("a spec for the size search: %v", errs)
+		}
+		return envEntrySize(plan.Files[0].Var, plan.Files[0].Text, "windows")
+	}
+	n := 1
+	for size(build(n+1, 0, 0)) <= limit {
+		n++
+	}
+	coarse := 0
+	for size(build(n, coarse+1, 0)) <= limit {
+		coarse++
+	}
+	fine := 0
+	for size(build(n, coarse, fine+1)) <= limit {
+		fine++
+	}
+	atLimit, over := build(n, coarse, fine), build(n, coarse, fine+1)
+	if got := size(atLimit); got > limit || size(over) <= limit {
+		t.Fatalf("search failed: at the limit %d, over it %d (limit %d)", got, size(over), limit)
+	}
+	for _, c := range []struct {
+		name string
+		req  Request
+		goos string
+		ok   bool
+	}{
+		{"windows at the limit", atLimit, "windows", true},
+		{"windows over the limit", over, "windows", false},
+		{"linux over the windows limit", over, "linux", true},
+	} {
+		verrs, _ := Validate(c.req, resFor(c.goos))
+		_, gerrs, _ := GenerateDocker(c.req, resFor(c.goos))
+		for what, errs := range map[string][]Issue{"validate": verrs, "generate": gerrs} {
+			if c.ok && len(errs) > 0 {
+				t.Errorf("%s, %s: unexpected errors %v", c.name, what, errs)
+			}
+			if !c.ok && (len(errs) != 1 || !strings.Contains(errs[0].Msg, "the application.yml would be") || !strings.Contains(errs[0].Msg, "_GEN_APPLICATION_YML")) {
+				t.Errorf("%s, %s: want the one error naming the application.yml, got %v", c.name, what, errs)
+			}
+		}
+	}
+}
+
+// TestKubeConfigSecretSizeAgreesAcrossValidateAndGenerate: files that together
+// pass what kubectl apply carries in base64 are refused by validate and by
+// generate (which deploy runs) with the same Secret named, and a spec of one
+// workflow passes both. A failing random source does not stop validate: it
+// sizes with a placeholder password then.
+func TestKubeConfigSecretSizeAgreesAcrossValidateAndGenerate(t *testing.T) {
+	envData := "image:\n  name: img\n  tag: v1\nkubernetes:\n  cli: kubectl\n  name: solmq\n  namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n"
+	req := func(n int) Request {
+		return Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: synthWorkflowFiles(n)}
+	}
+	res := Resolver{Rand: fixedStatusRand}
+	if errs, _ := Validate(req(1), res); len(errs) != 0 {
+		t.Errorf("one workflow: validate errors %v", errs)
+	}
+	verrs, _ := Validate(req(5000), res)
+	_, gerrs, _ := GenerateKubernetes(req(5000), res, KubeOpts{})
+	for what, errs := range map[string][]Issue{"validate": verrs, "generate": gerrs} {
+		if len(errs) != 1 || !strings.Contains(errs[0].Msg, "the Secret solmq-config would hold") || !strings.Contains(errs[0].Msg, "once base64-encoded") {
+			t.Errorf("%s: want the one config Secret size error, got %v", what, errs)
+		}
+	}
+	// A credential that cannot be resolved leaves nothing to derive the password
+	// from, so it is drawn at random, and the draw fails.
+	unresolved := req(1)
+	unresolved.Workflows[0].Data = []byte(strings.Replace(string(unresolved.Workflows[0].Data), "client-password: p", "client-password-env: UNSET_PW", 1))
+	failing := Resolver{Env: func(string) (string, bool) { return "", false }, Rand: func([]byte) error { return errors.New("entropy unavailable") }}
+	if errs, _ := Validate(unresolved, failing); len(errs) != 0 {
+		t.Errorf("a failing random source must not fail validate, got %v", errs)
 	}
 }
 

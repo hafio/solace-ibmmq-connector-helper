@@ -26,7 +26,7 @@ import (
 type Instance struct {
 	AppYAML      string // the rendered application.yml (has a trailing newline)
 	MQTLS        bool   // when true, add JAVA_TOOL_OPTIONS for IBM cipher mappings
-	StatusScript string // the rendered status script, inlined as a second compose config
+	StatusScript string // the rendered status script, held as a second compose secret
 	LeaderMode   string // effective leader-election mode; empty means standalone
 
 	// JavaOptions is the top-level javaOptions: block, nil when absent. It is
@@ -61,6 +61,25 @@ const StoresDigestVar = "_GEN_TLS_STORES_SHA256"
 // operator credential can collide with it.
 const DeployDigestVar = "_GEN_DEPLOY_SHA256"
 
+// The variables compose reads the text of each generated file from: the reserved
+// prefix and the file's name, so no credential or created store can take one.
+const (
+	AppYAMLVar    = spec.GeneratedNamePrefix + "APPLICATION_YML"
+	StatusVar     = spec.GeneratedNamePrefix + "STATUS_SCRIPT"
+	LogbackVar    = spec.GeneratedNamePrefix + "LOGBACK"
+	StoresInitVar = spec.GeneratedNamePrefix + "STORES_INIT"
+)
+
+// File is one generated file the service holds in a compose secret: what it is
+// called in messages, the variable compose reads its text from, and the text.
+// The text is secret material (application.yml holds the status account's
+// password): deploy hands it to the compose child's environment only.
+type File struct {
+	What string
+	Var  string
+	Text string
+}
+
 // TmpDir is the writable directory a read-only root keeps, as a tmpfs: the
 // connector, a Spring Boot application, creates its web server's work
 // directory there at start, and the documented heap-dump path points there.
@@ -79,9 +98,9 @@ type Input struct {
 	ExtraHosts []spec.ExtraHost
 	Docker     *spec.Docker
 	Instance   Instance
-	// Syslog is the top-level logging.syslog block, nil when absent. Compose can
-	// inline file content, so the logback config it implies is a third configs
-	// entry rather than a file on disk.
+	// Syslog is the top-level logging.syslog block, nil when absent. The logback
+	// config it implies is a third file held in a compose secret, not a file on
+	// disk.
 	Syslog  *spec.Syslog
 	Secrets []string // stable secret names; nil/empty when there are no credentials
 	Stores  []Mount  // existing stores' bind mounts (read-only); nil/empty when none
@@ -101,9 +120,10 @@ type Input struct {
 // when a store is selected and the deploy digest label always, the Java and
 // syslog environment, the credentials and created stores as secrets, the
 // application.yml, the status script, the logback config and the stores
-// script as inline configs, the store and libs bind mounts, the healthcheck,
-// and the entrypoint, command and tmpfs extras. The error is the first problem
-// of the docker set, or every problem the renderer found, joined; nothing
+// script as secrets too (Files), the store and libs bind mounts, the
+// healthcheck, and the entrypoint, command and tmpfs extras. The file holds
+// the name of each variable and never the text of a file. The error is the
+// first problem of the docker set, or every problem the renderer found, joined; nothing
 // partial is returned.
 func Render(in Input) (string, error) {
 	set := spec.DockerSet(in.Image, in.Timezone, in.ExtraHosts, in.Docker)
@@ -157,23 +177,47 @@ func secretList(in Input) []workload.Secret {
 	return out
 }
 
-// configList is the service's inline configs: the application.yml and the
-// status script always, the logback config when syslog is configured, and the
-// stores script when the service carries created stores. None of the targets
-// is nested inside a bind mount, so the engine's mount order between configs
-// and volumes cannot shadow one. The module doubles every '$' in the content,
-// so neither the status script's shell nor application.yml's placeholders are
-// interpolated by compose.
-func configList(in Input, name string) []workload.Config {
-	out := []workload.Config{
-		{Name: name + "-app", Target: statusscript.ConfigPath, Content: in.Instance.AppYAML},
-		{Name: name + "-status", Target: statusscript.ContainerPath, Content: in.Instance.StatusScript},
+// genFile is one generated file as the service holds it: the suffix of its
+// compose secret's name, what it is, where it is mounted, its variable and text.
+type genFile struct {
+	suffix, what, envVar, target, text string
+}
+
+// generated lists the files the service holds, in order: the application.yml and
+// the status script always, the logback config when syslog is configured, and
+// the stores script when the service carries created stores.
+func generated(in Input) []genFile {
+	out := []genFile{
+		{"-app", "application.yml", AppYAMLVar, statusscript.ConfigPath, in.Instance.AppYAML},
+		{"-status", "status script", StatusVar, statusscript.ContainerPath, in.Instance.StatusScript},
 	}
 	if in.Syslog != nil {
-		out = append(out, workload.Config{Name: name + "-logback", Target: logback.ContainerPath, Content: logback.XML(in.Syslog.Protocol)})
+		out = append(out, genFile{"-logback", "logback config", LogbackVar, logback.ContainerPath, logback.XML(in.Syslog.Protocol)})
 	}
 	if len(in.Created) > 0 {
-		out = append(out, workload.Config{Name: name + "-stores-init", Target: storescript.ContainerPath, Content: storescript.Render()})
+		out = append(out, genFile{"-stores-init", "stores script", StoresInitVar, storescript.ContainerPath, storescript.Render()})
+	}
+	return out
+}
+
+// Files is the text of every file the service holds in a compose secret, for
+// deploy to set in the environment compose runs with.
+func Files(in Input) []File {
+	var out []File
+	for _, g := range generated(in) {
+		out = append(out, File{What: g.what, Var: g.envVar, Text: g.text})
+	}
+	return out
+}
+
+// configList is the service's files as configs, each a compose secret read from
+// its variable: none of the targets is nested inside a bind mount, so the
+// engine's mount order between configs and volumes cannot shadow one. The text
+// is read from the environment, so the module has no '$' to double.
+func configList(in Input, name string) []workload.Config {
+	var out []workload.Config
+	for _, g := range generated(in) {
+		out = append(out, workload.Config{Name: name + g.suffix, Target: g.target, EnvVar: g.envVar, Content: g.text})
 	}
 	return out
 }

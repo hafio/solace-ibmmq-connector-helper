@@ -13,6 +13,7 @@ import (
 
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/certfixture"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/consolidate"
+	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/dockergen"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
 
@@ -544,14 +545,78 @@ func TestKubernetesSecretProbes(t *testing.T) {
 	}
 }
 
-// The ConfigMap is held to the same kubectl apply cap as the stores Secret,
-// counting all it carries; a set that fits passes.
-func TestKubeConfigMapSizeError(t *testing.T) {
-	if err := kubeConfigMapSizeError("c-config", strings.Repeat("a", 200_000), "s", ""); err != nil {
-		t.Errorf("200000 bytes fit: %v", err)
+// The config Secret is held to the same kubectl apply cap as the stores Secret,
+// counted the same way -- each file in base64 -- over all it carries; a set that
+// fits passes, and one byte more than the cap allows is refused, naming the Secret
+// and each file's share.
+func TestKubeConfigSecretSizeError(t *testing.T) {
+	if err := kubeConfigSecretSizeError("c-config", strings.Repeat("a", 150_000), "s", ""); err != nil {
+		t.Errorf("150000 bytes fit: %v", err)
 	}
-	err := kubeConfigMapSizeError("c-config", strings.Repeat("a", 250_000), strings.Repeat("s", 9_000), "<x/>")
-	if err == nil || !strings.Contains(err.Error(), "the ConfigMap c-config would hold 259004 bytes (application.yml 250000, status script 9000, logback config 4)") || !strings.Contains(err.Error(), "over the 262144 bytes kubectl apply carries") {
-		t.Errorf("want the ConfigMap size error, got %v", err)
+	// 193536 bytes are 258048 in base64, which with the 4096 allowance is exactly the cap.
+	if err := kubeConfigSecretSizeError("c-config", strings.Repeat("a", 193_536), "", ""); err != nil {
+		t.Errorf("the cap itself fits: %v", err)
+	}
+	if err := kubeConfigSecretSizeError("c-config", strings.Repeat("a", 193_536), "s", ""); err == nil {
+		t.Error("one more byte of the status script (4 in base64) must be over the cap")
+	}
+	err := kubeConfigSecretSizeError("c-config", strings.Repeat("a", 250_000), strings.Repeat("s", 9_000), "<x/>")
+	if err == nil || !strings.Contains(err.Error(), "the Secret c-config would hold 345344 bytes once base64-encoded (application.yml 333336, status script 12000, logback config 8)") || !strings.Contains(err.Error(), "over the 262144 bytes kubectl apply carries") {
+		t.Errorf("want the config Secret size error, got %v", err)
+	}
+}
+
+// A generated file travels in one environment variable, NAME=value and its NUL
+// within what one variable holds on the host: at the limit it passes, one byte
+// over it is refused with the file, its size, the limit and what to do named --
+// and never its text. Windows counts UTF-16 characters, not bytes.
+func TestDockerFilesSizeError(t *testing.T) {
+	file := func(text string) []dockergen.File {
+		return []dockergen.File{{What: "application.yml", Var: "_GEN_APPLICATION_YML", Text: text}}
+	}
+	overhead := len("_GEN_APPLICATION_YML=") + 1
+	for _, c := range []struct {
+		host string
+		max  int
+	}{{"linux", 131072}, {"windows", 32767}} {
+		if errs := dockerFilesSizeError(file(strings.Repeat("a", c.max-overhead)), c.host); len(errs) != 0 {
+			t.Errorf("%s: a file at the limit is refused: %v", c.host, errs)
+		}
+		errs := dockerFilesSizeError(file("secret-text"+strings.Repeat("a", c.max-overhead)), c.host)
+		if len(errs) != 1 {
+			t.Fatalf("%s: a file over the limit gives %v, want one error", c.host, errs)
+		}
+		for _, w := range []string{"the application.yml", "_GEN_APPLICATION_YML", fmt.Sprint(c.max), "on " + c.host, "split these workflows across instances", "podman or kubernetes"} {
+			if !strings.Contains(errs[0].Error(), w) {
+				t.Errorf("%s: error lacks %q: %v", c.host, w, errs[0])
+			}
+		}
+		if strings.Contains(errs[0].Error(), "secret-text") {
+			t.Errorf("%s: the error shows the text of the file: %v", c.host, errs[0])
+		}
+	}
+	// 32764 two-byte characters are 65528 bytes but 32764 UTF-16 characters: over
+	// the limit counted in bytes, within it as Windows counts.
+	wide := strings.Repeat("\u00e9", 32767-overhead)
+	if errs := dockerFilesSizeError(file(wide), "windows"); len(errs) != 0 {
+		t.Errorf("windows counts characters, not bytes: %v", errs)
+	}
+	if errs := dockerFilesSizeError(file(wide+"a"), "windows"); len(errs) != 1 {
+		t.Errorf("one character more is over the limit on windows: %v", errs)
+	}
+	// A character outside the BMP is two UTF-16 characters.
+	if errs := dockerFilesSizeError(file(strings.Repeat("a", 32767-overhead-1)+"\U0001F600"), "windows"); len(errs) != 1 {
+		t.Errorf("a surrogate pair is two characters on windows: %v", errs)
+	}
+}
+
+// DockerFileKVs is the text of each file under its variable, in the plan's order.
+func TestDockerFileKVs(t *testing.T) {
+	plan := DockerPlan{Files: []dockergen.File{{Var: "_GEN_A", Text: "one\n"}, {Var: "_GEN_B", Text: "two"}}}
+	if got, want := DockerFileKVs(plan), []KV{{Key: "_GEN_A", Val: "one\n"}, {Key: "_GEN_B", Val: "two"}}; !slices.Equal(got, want) {
+		t.Errorf("DockerFileKVs = %v, want %v", got, want)
+	}
+	if got := DockerFileKVs(DockerPlan{}); len(got) != 0 {
+		t.Errorf("no files, got %v", got)
 	}
 }

@@ -341,14 +341,14 @@ func TestDerivedObjectNames(t *testing.T) {
 
 // TestCreatedNames pins the list the namespace gate uses to recognise its own
 // objects and validate uses to hold each name to a DNS-1123 label: the
-// Deployment, its Service and its ConfigMap always, then exactly the Secrets
+// Deployment, its Service and its config Secret always, then exactly the Secrets
 // and claim the config asks for -- the credentials Secret only when the config
 // references a credential and the operator manages none, the stores Secret
 // always, the image-pull Secret when the image states an account -- each with
 // its kind.
 func TestCreatedNames(t *testing.T) {
 	always := []nsgate.Object{
-		{Kind: "Deployment", Name: "solmq"}, {Kind: "Service", Name: "solmq"}, {Kind: "ConfigMap", Name: "solmq-config"},
+		{Kind: "Deployment", Name: "solmq"}, {Kind: "Service", Name: "solmq"}, {Kind: "Secret", Name: "solmq-config"},
 	}
 	all := parseKube(t, `  libs:
     pvc:

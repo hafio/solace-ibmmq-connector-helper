@@ -30,10 +30,10 @@ func TestLifecycleVerbsActInPlace(t *testing.T) {
 	}{
 		// stop has nothing to wait for: the pods are going away, not rolling.
 		{"stop", "kubernetes", kube, [][]string{
-			{"kubectl", "auth", "can-i", "patch", "deployments", "-n", "solace-connectors"},
+			{"kubectl", "auth", "can-i", "patch", "deployments", "--subresource", "scale", "-n", "solace-connectors"},
 			{"kubectl", "scale", "deployment/solmq-connector", "-n", "solace-connectors", "--replicas=0"}}},
 		{"start", "kubernetes", kube, [][]string{
-			{"kubectl", "auth", "can-i", "patch", "deployments", "-n", "solace-connectors"},
+			{"kubectl", "auth", "can-i", "patch", "deployments", "--subresource", "scale", "-n", "solace-connectors"},
 			{"kubectl", "scale", "deployment/solmq-connector", "-n", "solace-connectors", "--replicas=2"},
 			{"kubectl", "rollout", "status", "deployment/solmq-connector", "-n", "solace-connectors", "--timeout=300s"}}},
 		{"restart", "kubernetes", kube, [][]string{

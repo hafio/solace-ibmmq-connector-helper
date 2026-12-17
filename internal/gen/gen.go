@@ -68,7 +68,8 @@ type Resolver struct {
 	// expiry. Tests pin it; nil means time.Now.
 	Now func() time.Time
 	// GOOS is the operating system the command runs on, which bounds what one
-	// environment variable holds for a docker created store (EnvVarMax).
+	// environment variable holds for a docker created store or generated file
+	// (EnvVarMax).
 	// Tests pin it; empty means runtime.GOOS.
 	GOOS string
 	// Home returns the home directory a leading ~ in a path key expands to
@@ -166,21 +167,30 @@ func Validate(r Request, res Resolver) (errs, warns []Issue) {
 	// (validateStores).
 	//
 	// Only on an otherwise-clean spec: consolidate assumes validated input.
-	// The status password is a placeholder because it is rendered as a literal
-	// and never becomes a mount name, so it cannot affect the result, and the
+	// The status password is the one deploy would use only for its length, which
+	// the size limits below count (sizingPassword): it is rendered as a literal
+	// and never becomes a mount name, so it cannot affect the model, and the
 	// rendered document is discarded.
 	if len(errs) == 0 {
-		b, _, berr := build(wfs, &e.Defaults, statusPasswordPlaceholder)
+		b, _, berr := build(wfs, &e.Defaults, sizingPassword(res, e, wfs))
 		if berr != nil {
 			return append(errs, Issue{File: fileEnv, Msg: berr.Error()}), warns
 		}
 		serrs, swarns := validateStores(e, b.model.Stores, res)
 		errs, warns = append(errs, serrs...), append(warns, swarns...)
+		status := statusscript.Render(e.Defaults.EffectiveManagementPort(), spec.StatusUserName)
 		if k := e.Kubernetes; k != nil {
-			status := statusscript.Render(e.Defaults.EffectiveManagementPort(), spec.StatusUserName)
-			if err := kubeConfigMapSizeError(k.Name+spec.ConfigMapSuffix, b.appYAML, status, syslogXML(&e.Defaults)); err != nil {
+			if err := kubeConfigSecretSizeError(k.Name+spec.ConfigSecretSuffix, b.appYAML, status, syslogXML(&e.Defaults)); err != nil {
 				errs = append(errs, Issue{File: fileEnv, Msg: err.Error()})
 			}
+		}
+		if e.Docker != nil {
+			in := dockergen.Input{
+				Syslog:   e.Defaults.Syslog,
+				Created:  dockerCreated(dockerStores(b.model.Stores, e.Defaults.TLS)),
+				Instance: dockergen.Instance{AppYAML: b.appYAML, StatusScript: status},
+			}
+			errs = append(errs, issuesOf(dockerFilesSizeError(dockergen.Files(in), res.goos()))...)
 		}
 		if len(errs) == 0 {
 			errs = append(errs, renderChecks(r, res, e)...)
@@ -280,7 +290,7 @@ func GenerateKubernetes(r Request, res Resolver, opts KubeOpts) (out string, err
 		return "", errs, warns
 	}
 
-	// Random, never derived: on kubernetes the literal sits in a ConfigMap, which
+	// Random, never derived: on kubernetes the literal sits in the config Secret, which
 	// may be readable where the credentials' Secrets are not (resolveStatusPassword).
 	statusPW, err := resolveStatusPassword(res, "", nil)
 	if err != nil {
@@ -325,7 +335,7 @@ func GenerateKubernetes(r Request, res Resolver, opts KubeOpts) (out string, err
 		Model:        b.model,
 		JavaOptions:  e.JavaOptions,
 	}
-	if err := kubeConfigMapSizeError(k.Name+spec.ConfigMapSuffix, b.appYAML, in.Instance.StatusScript, syslogXML(&e.Defaults)); err != nil {
+	if err := kubeConfigSecretSizeError(k.Name+spec.ConfigSecretSuffix, b.appYAML, in.Instance.StatusScript, syslogXML(&e.Defaults)); err != nil {
 		return "", []Issue{{File: fileEnv, Msg: err.Error()}}, warns
 	}
 	if opts.Written != nil {
@@ -390,6 +400,11 @@ type DockerPlan struct {
 	// Digest is whether the service carries the stores digest label: some
 	// store is selected, created or existing.
 	Digest bool
+	// Files are the generated files the compose file holds as secrets read from
+	// the environment (dockergen.Files), their text included: secret material
+	// that deploy hands to the child environment only (DockerFileKVs) and that
+	// is never printed.
+	Files []dockergen.File
 	// Image is the reference the service runs, which deploy inspects before
 	// overriding its entrypoint for the stores.
 	Image string
@@ -411,9 +426,10 @@ const MountLibs = "libs.dir"
 // messages.
 func StoreField(store string) string { return "tls.stores." + store + ".existing.pkcs12" }
 
-// GenerateDocker parses+validates and renders the docker-compose.yml (with
-// application.yml inlined under compose configs:). Store/libs host paths are
-// resolved to absolute so the compose is portable regardless of cwd.
+// GenerateDocker parses+validates and renders the docker-compose.yml (holding no
+// text of any generated file: each is a compose secret, read from a variable
+// deploy sets, Files). Store/libs host paths are resolved to absolute so the
+// compose is portable regardless of cwd.
 func GenerateDocker(r Request, res Resolver) (plan DockerPlan, errs, warns []Issue) {
 	wfs, e, pissues, ewarns := parse(r, res)
 	d := e.Docker
@@ -470,7 +486,11 @@ func GenerateDocker(r Request, res Resolver) (plan DockerPlan, errs, warns []Iss
 	if err != nil {
 		return DockerPlan{}, renderIssues(err), warns
 	}
-	return DockerPlan{Compose: compose, Secrets: b.model.Secrets, RunAs: runAs, Mounts: hostMounts(sm, lm), Stores: stores, Existing: existing, Digest: digest, Image: e.Image.Ref()}, nil, warns
+	files := dockergen.Files(in)
+	if ferrs := dockerFilesSizeError(files, res.goos()); len(ferrs) > 0 {
+		return DockerPlan{}, issuesOf(ferrs), warns
+	}
+	return DockerPlan{Compose: compose, Secrets: b.model.Secrets, RunAs: runAs, Mounts: hostMounts(sm, lm), Stores: stores, Existing: existing, Digest: digest, Files: files, Image: e.Image.Ref()}, nil, warns
 }
 
 // renderIssues is a renderer's refusal as issues, one per problem and each
@@ -857,7 +877,7 @@ func statusPasswordFor(res Resolver, name string, wfs []spec.Workflow, d *spec.D
 //
 // Only docker and podman pass refs: whoever can read their artifact (the docker
 // group, or the podman secret's owner) can read the credentials themselves. On
-// kubernetes the literal sits in a ConfigMap, which RBAC may let someone read who
+// kubernetes the literal sits in the config Secret, which RBAC may let someone read who
 // cannot read the credentials' Secrets, and a value derived from the credentials
 // would give them an offline check for every guess at one. Kubernetes and
 // `generate config` therefore pass none and stay random.
@@ -1124,15 +1144,36 @@ func kubeStoresSizeError(total int, sizes []string) error {
 	return fmt.Errorf("the stores Secret would hold %d bytes once base64-encoded (%s); with %d bytes for the rest of the object that is over the %d bytes kubectl apply carries in its last-applied-configuration annotation. Trim the stores to the certificates these connections need, or load a large store into a Secret yourself (kubectl create secret generic <name> --from-file=...) and name it on the store with existing: {secret: {name: <name>}}", total, strings.Join(sizes, ", "), kubeApplyAllowance, kubeApplyMax)
 }
 
-// kubeConfigMapSizeError refuses a ConfigMap kubectl apply would reject for
-// size, the same 256 KiB as the stores Secret: what it carries is the rendered
-// application.yml, the status script and, with syslog, the logback config.
-func kubeConfigMapSizeError(name, appYAML, statusScript, logbackXML string) error {
-	total := len(appYAML) + len(statusScript) + len(logbackXML)
+// kubeConfigSecretSizeError refuses a config Secret kubectl apply would reject
+// for size, the same 256 KiB as the stores Secret and counted the same way, in
+// base64: what it carries is the rendered application.yml, the status script
+// and, with syslog, the logback config.
+func kubeConfigSecretSizeError(name, appYAML, statusScript, logbackXML string) error {
+	enc := func(s string) int { return base64.StdEncoding.EncodedLen(len(s)) }
+	total := enc(appYAML) + enc(statusScript) + enc(logbackXML)
 	if total+kubeApplyAllowance <= kubeApplyMax {
 		return nil
 	}
-	return fmt.Errorf("the ConfigMap %s would hold %d bytes (application.yml %d, status script %d, logback config %d); with %d bytes for the rest of the object that is over the %d bytes kubectl apply carries in its last-applied-configuration annotation. Split these workflows across instances, or move long passthrough blocks out of the connections", name, total, len(appYAML), len(statusScript), len(logbackXML), kubeApplyAllowance, kubeApplyMax)
+	return fmt.Errorf("the Secret %s would hold %d bytes once base64-encoded (application.yml %d, status script %d, logback config %d); with %d bytes for the rest of the object that is over the %d bytes kubectl apply carries in its last-applied-configuration annotation. Split these workflows across instances, or move long passthrough blocks out of the connections", name, total, enc(appYAML), enc(statusScript), enc(logbackXML), kubeApplyAllowance, kubeApplyMax)
+}
+
+// sizingPassword is the status password validate builds with: the one deploy
+// would use, so the application.yml it holds to a size limit is the length deploy
+// writes, or the placeholder, which only its length differs from, when the
+// password cannot be had here (validate.Run reports why). The rendered document
+// is discarded, so the value never leaves the check.
+func sizingPassword(res Resolver, e *spec.Env, wfs []spec.Workflow) string {
+	name := ""
+	switch {
+	case e.Docker != nil:
+		name = e.Docker.Name
+	case e.Kubernetes != nil:
+		name = e.Kubernetes.Name
+	}
+	if pw, err := statusPasswordFor(res, name, wfs, &e.Defaults); err == nil {
+		return pw
+	}
+	return statusPasswordPlaceholder
 }
 
 // syslogXML is the logback config a spec with logging.syslog ships, "" without.

@@ -1,7 +1,7 @@
 // Package deploy builds the Kubernetes manifests for a consolidated connector
 // through the shared module's renderer (kubernetes.Manifest): the Namespace,
-// the ConfigMap (embedding application.yml), the optional Secrets and libs
-// PersistentVolume and claim, the Deployment and the optional Service, from one
+// the config Secret (application.yml and the files that travel with it), the
+// optional Secrets and libs PersistentVolume and claim, the Deployment and the optional Service, from one
 // workload.Spec of the module's kubernetes keys (spec.KubernetesSet) and the
 // tool's own parts. It is pure: secret values and TLS store bytes are resolved
 // by the caller (CLI from env/file) and passed in, so this package stays pure,
@@ -203,7 +203,7 @@ func leaderMode(d *spec.Defaults) string {
 }
 
 // Render produces the full multi-doc manifest set, written by the module
-// (kubernetes.Manifest.Render), in the order Namespace, ConfigMap, Secrets,
+// (kubernetes.Manifest.Render), in the order Namespace, config Secret, Secrets,
 // libs PV/PVC, Deployment, Service. Every document carries the module's
 // ownership labels and its lib annotation, and the tool's version when
 // Input.Version is set. The error is the first problem of the kubernetes set,
@@ -249,8 +249,8 @@ func manifest(in Input) (kubernetes.Manifest, error) {
 		docs = append(docs, kubernetes.Namespace{Meta: kubernetes.Meta{Name: ns}})
 	}
 	configs := configList(in)
-	cmName := name + spec.ConfigMapSuffix
-	docs = append(docs, kubernetes.ConfigMap{Meta: at(cmName), Configs: configs})
+	cfgName := name + spec.ConfigSecretSuffix
+	docs = append(docs, kubernetes.ConfigSecret{Meta: at(cfgName), Configs: configs})
 	credRef, emitCred := credentialsSecret(in)
 	if emitCred {
 		data := make(map[string][]byte, len(in.CredKVs))
@@ -288,7 +288,7 @@ func manifest(in Input) (kubernetes.Manifest, error) {
 				NFSPath: c.NFS.Path},
 			kubernetes.PersistentVolumeClaim{Meta: at(claim), Storage: c.Storage, VolumeName: pv})
 	}
-	t, err := podTemplate(in, s, pod, owner, credRef, cmName, configs)
+	t, err := podTemplate(in, s, pod, owner, credRef, cfgName, configs)
 	if err != nil {
 		return kubernetes.Manifest{}, err
 	}
@@ -316,10 +316,11 @@ func manifest(in Input) (kubernetes.Manifest, error) {
 // liveness probe. Identity is stated, never inherited: the pod carries
 // securityContext.runAsUser and fsGroup (pod), the container
 // containerSecurity.runAsUser and runAsGroup, and the image declares no USER.
-// fsGroup is what lets the container's uid read the credentials and stores
-// (mounted 0400 and root-owned; given an fsGroup the kubelet hands each file to
-// that group as 0440) and lets the init container write the libs volume.
-func podTemplate(in Input, s workload.Spec, pod workload.RunAs, owner workload.Identity, credRef, cmName string,
+// fsGroup is what lets the container's uid read the config files, credentials
+// and stores (mounted 0400 and root-owned; given an fsGroup the kubelet hands
+// each file to that group as 0440) and lets the init container write the libs
+// volume.
+func podTemplate(in Input, s workload.Spec, pod workload.RunAs, owner workload.Identity, credRef, cfgName string,
 	configs []workload.Config) (kubernetes.Template, error) {
 	k := in.Kube
 	mgmt := ManagementPort(in)
@@ -329,13 +330,13 @@ func podTemplate(in Input, s workload.Spec, pod workload.RunAs, owner workload.I
 	s.Identity = owner
 	// active_standby gets no role label: which pod is currently active is only
 	// knowable at runtime from the actuator, which is exactly what the status
-	// script (in the ConfigMap) execs to answer.
+	// script (in the config Secret) execs to answer.
 	s.Labels = spec.LeaderLabels(leaderMode(in.Defaults))
 	s.Env = spec.ContainerEnv(k.Name, mqTLS, in.Instance.JavaOptions, in.Syslog)
 	s.Ports = []workload.Port{{Host: port, Container: port, Name: "management"}}
 	s.Secrets = secretList(in, credRef)
 	s.Configs = configs
-	// The script is mounted from the ConfigMap and never executable, so it is
+	// The script is mounted from the config Secret and never executable, so it is
 	// passed to a shell rather than run directly.
 	s.Health = &workload.Health{
 		Test:     []string{statusscript.HealthShell, statusscript.ContainerPath, statusscript.HealthArg},
@@ -382,7 +383,7 @@ func podTemplate(in Input, s workload.Spec, pod workload.RunAs, owner workload.I
 	return kubernetes.Template{
 		Spec:                         s,
 		Init:                         inits,
-		ConfigMap:                    cmName,
+		ConfigSecret:                 cfgName,
 		ConfigVolume:                 volumeConfig,
 		Placement:                    place,
 		Liveness:                     live,
@@ -391,7 +392,7 @@ func podTemplate(in Input, s workload.Spec, pod workload.RunAs, owner workload.I
 	}, nil
 }
 
-// configList is the ConfigMap's configs, each mounted by subPath: the
+// configList is the config Secret's configs, each mounted by subPath: the
 // application.yml, the shared logback-spring.xml when syslog is configured,
 // and the status script under the key status (always present, so the operator
 // can exec it inside the container regardless of leader-election mode).
@@ -637,8 +638,6 @@ func nameOnly(kind string, m kubernetes.Meta) (kubernetes.Doc, error) {
 		return kubernetes.Deployment{Meta: m}, nil
 	case "Service":
 		return kubernetes.Service{Meta: m}, nil
-	case "ConfigMap":
-		return kubernetes.ConfigMap{Meta: m}, nil
 	case "Secret":
 		return kubernetes.Secret{Meta: m}, nil
 	case "PersistentVolumeClaim":

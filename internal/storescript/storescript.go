@@ -26,8 +26,8 @@ const Filename = ".stores-init"
 // status script, outside every directory a volume mounts over.
 const ContainerPath = statusscript.ContainerDir + "/" + Filename
 
-// Shell is what compose's entrypoint runs the script with. A compose configs
-// entry lands the script read-only without the execute bit, so it is passed
+// Shell is what compose's entrypoint runs the script with. A compose secret
+// lands the script read-only without the execute bit, so it is passed
 // to a shell rather than run.
 const Shell = "/bin/sh"
 

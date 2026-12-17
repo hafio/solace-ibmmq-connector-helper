@@ -808,10 +808,12 @@ func actDocker(o actionOpts, r gdurunner.Runner) int {
 			return o.a.fail(action+" "+tgtDocker, err)
 		}
 	}
-	env := envPairs(append(kvs, storeKVs...))
+	// The generated files travel the same way, each text under the variable
+	// the compose file reads it from, and are held to the digest with the rest.
+	env := envPairs(slices.Concat(kvs, storeKVs, gen.DockerFileKVs(plan)))
 	// One digest covers the file and every value the compose child receives
-	// (credentials, created stores, the stores digest), computed before the
-	// digest variable itself is added. Compose fills the deploy-digest label from
+	// (credentials, generated files, created stores, the stores digest), computed
+	// before the digest variable itself is added. Compose fills the deploy-digest label from
 	// it, so a changed file or a rotated credential recreates the container and an
 	// unchanged deploy changes nothing; compose decides, and the digest only
 	// predicts whether it is about to recreate a running container, so as to ask

@@ -21,9 +21,8 @@ logging:
   level: INFO
 `
 
-// statusScript1 exercises a blank line too, so the status config's content
-// block is checked against the same blank-line-preservation behavior as
-// application.yml's.
+// statusScript1 exercises a blank line and a '$' in its text, which the status
+// script's text keeps as written.
 const statusScript1 = `#!/bin/sh
 STATUS_URL="http://localhost:8080/actuator/health"
 
@@ -144,7 +143,6 @@ services:
       target: "/app/external/var/secrets/SOLACE_CLIENT_PASSWORD"
     - source: "TRUSTSTORE_PASSWORD"
       target: "/app/external/var/secrets/TRUSTSTORE_PASSWORD"
-    configs:
     - source: "solmq-connector-app"
       target: "/app/external/spring/config/application.yml"
     - source: "solmq-connector-status"
@@ -174,21 +172,6 @@ services:
 networks:
   default:
     driver: bridge
-configs:
-  "solmq-connector-app":
-    content: |
-      spring:
-        application:
-          name: solmq
-
-      logging:
-        level: INFO
-  "solmq-connector-status":
-    content: |
-      #!/bin/sh
-      STATUS_URL="http://localhost:8080/actuator/health"
-
-      curl -fsS "$$STATUS_URL"
 secrets:
   "SOLACE_CLIENT_USERNAME":
     environment: "SOLACE_CLIENT_USERNAME"
@@ -196,6 +179,10 @@ secrets:
     environment: "SOLACE_CLIENT_PASSWORD"
   "TRUSTSTORE_PASSWORD":
     environment: "TRUSTSTORE_PASSWORD"
+  "solmq-connector-app":
+    environment: "_GEN_APPLICATION_YML"
+  "solmq-connector-status":
+    environment: "_GEN_STATUS_SCRIPT"
 `
 
 	if got := render(t, in); got != want {
@@ -245,7 +232,7 @@ services:
     - "/tmp"
     networks:
     - default
-    configs:
+    secrets:
     - source: "solmq-app"
       target: "/app/external/spring/config/application.yml"
     - source: "solmq-status"
@@ -272,13 +259,11 @@ services:
 networks:
   default:
     driver: bridge
-configs:
+secrets:
   "solmq-app":
-    content: |
-      key: value
+    environment: "_GEN_APPLICATION_YML"
   "solmq-status":
-    content: |
-      echo ok
+    environment: "_GEN_STATUS_SCRIPT"
 `
 
 	if got := render(t, in); got != want {
@@ -287,9 +272,9 @@ configs:
 }
 
 // TestSecretsBranches covers the two secrets shapes directly: at least one
-// secret (both the per-service secrets list and the top-level
-// environment-provider block are emitted) and no secrets (neither block, nor
-// any env_file line, is ever emitted).
+// credential (both the per-service secrets list and the top-level
+// environment-provider block carry it, before the generated files) and none (the
+// blocks hold the generated files alone, and no env_file line is ever emitted).
 func TestSecretsBranches(t *testing.T) {
 	in := dockerInput("s")
 	in.Secrets = []string{"MQ_USER"}
@@ -297,16 +282,19 @@ func TestSecretsBranches(t *testing.T) {
 	// Long syntax with an absolute target: the short `- MQ_USER` form would put
 	// the file in compose's own /run/secrets, which is the directory
 	// spec.SecretsMountPath exists to stay off.
-	if !strings.Contains(withSecret, "    secrets:\n    - source: \"MQ_USER\"\n      target: \""+spec.SecretsMountPath+"/MQ_USER\"\n") {
-		t.Errorf("per-service secrets list missing or not absolute-targeted:\n%s", withSecret)
+	if !strings.Contains(withSecret, "    secrets:\n    - source: \"MQ_USER\"\n      target: \""+spec.SecretsMountPath+"/MQ_USER\"\n    - source: \"s-app\"\n") {
+		t.Errorf("per-service secrets list missing, not absolute-targeted or not before the files:\n%s", withSecret)
 	}
-	if !strings.Contains(withSecret, "secrets:\n  \"MQ_USER\":\n    environment: \"MQ_USER\"\n") {
+	if !strings.Contains(withSecret, "secrets:\n  \"MQ_USER\":\n    environment: \"MQ_USER\"\n  \"s-app\":\n") {
 		t.Errorf("top-level environment-provider secrets block missing:\n%s", withSecret)
 	}
 
 	noSecrets := render(t, dockerInput("s"))
-	if strings.Contains(noSecrets, "secrets:") {
-		t.Errorf("secrets block should be absent when Secrets is empty:\n%s", noSecrets)
+	if strings.Contains(noSecrets, "MQ_USER") {
+		t.Errorf("no credential should be named when Secrets is empty:\n%s", noSecrets)
+	}
+	if !strings.Contains(noSecrets, "secrets:\n  \"s-app\":\n    environment: \""+AppYAMLVar+"\"\n  \"s-status\":\n    environment: \""+StatusVar+"\"\n") {
+		t.Errorf("the generated files alone fill the top-level secrets block:\n%s", noSecrets)
 	}
 	if strings.Contains(noSecrets, "env_file") {
 		t.Error("env_file should never be emitted")
@@ -340,24 +328,20 @@ func TestEnvironmentBranches(t *testing.T) {
 	}
 }
 
-// TestContentIndentationAndBlankLines checks that inlined application.yml lines
-// are indented 6 spaces under content: and that blank lines stay truly empty.
-func TestContentIndentationAndBlankLines(t *testing.T) {
+// TestComposeHoldsNoFileText checks that no line of a generated file reaches the
+// compose document -- application.yml carries the status account's password --
+// and that neither a content: key nor a configs: block is written.
+func TestComposeHoldsNoFileText(t *testing.T) {
+	const password = "hunter2-status-password"
 	in := dockerInput("s")
-	in.Instance.AppYAML = "root:\n  child: v\n\ntail: end\n"
+	in.Instance.AppYAML = "root:\n  password: " + password + "\n\ntail: end\n"
+	in.Instance.StatusScript = "#!/bin/sh\necho " + password + "\n"
+	in.Syslog = &spec.Syslog{Host: "syslog.corp", Port: 514, Protocol: spec.SyslogUDP}
+	in.Created = []CreatedStore{{Name: "ca", Secret: "_GEN_TLS_CA_STORE"}}
 	out := render(t, in)
-	// A nested line keeps its own indentation on top of the 6-space block indent.
-	if !strings.Contains(out, "    content: |\n      root:\n        child: v\n") {
-		t.Errorf("nested content not indented as expected:\n%s", out)
-	}
-	// The blank line is preserved with no spaces.
-	if !strings.Contains(out, "        child: v\n\n      tail: end\n") {
-		t.Errorf("blank line not preserved as empty:\n%s", out)
-	}
-	// No content line carries trailing spaces.
-	for _, ln := range strings.Split(out, "\n") {
-		if ln != strings.TrimRight(ln, " ") {
-			t.Errorf("line has trailing spaces: %q", ln)
+	for _, no := range []string{password, "tail: end", "root:", "echo ", "SyslogAppender", "base64 -d", "content:", "configs:"} {
+		if strings.Contains(out, no) {
+			t.Errorf("the compose document holds %q:\n%s", no, out)
 		}
 	}
 }
@@ -374,17 +358,6 @@ func TestStoresOnlyAndLibsOnly(t *testing.T) {
 	in.Libs = &Mount{Source: "/h/libs", Target: "/c/libs"}
 	if out := render(t, in); !strings.Contains(out, "    volumes:\n    - \"/h/libs:/c/libs:ro\"\n    healthcheck:\n") {
 		t.Errorf("libs-only volumes missing:\n%s", out)
-	}
-}
-
-// TestSplitLinesNoTrailingNewline covers an application.yml that does not end
-// in a newline: the module writes it as a strip-chomped block (|-), so the
-// container receives the text exactly as given, with no newline added.
-func TestSplitLinesNoTrailingNewline(t *testing.T) {
-	in := dockerInput("s")
-	in.Instance.AppYAML = "only: line"
-	if out := render(t, in); !strings.Contains(out, "  \"s-app\":\n    content: |-\n      only: line\n") {
-		t.Errorf("no-trailing-newline content not rendered as expected:\n%s", out)
 	}
 }
 
@@ -452,21 +425,21 @@ func TestJavaOptionsEnvironment(t *testing.T) {
 		t.Errorf("JAVA_TOOL_OPTIONS must be absent with no TLS and no tool options:\n%s", jdkOnly)
 	}
 
-	if empty := renderJava(false, &spec.JavaOptions{Tool: " ", JDK: "\n"}); strings.Contains(empty, "environment:") {
+	if empty := renderJava(false, &spec.JavaOptions{Tool: " ", JDK: "\n"}); strings.Contains(empty, "environment:\n") {
 		t.Errorf("a javaOptions block with nothing in it must not open an environment block:\n%s", empty)
 	}
 }
 
-// TestStatusScriptConfigSourceAndTarget covers the second configs entry: the
+// TestStatusScriptSecretSourceAndTarget covers the status script's secret: the
 // service references <name>-status and mounts it at
-// /app/external/.status-script.
-func TestStatusScriptConfigSourceAndTarget(t *testing.T) {
+// /app/external/.status-script, and the top-level entry reads it from its variable.
+func TestStatusScriptSecretSourceAndTarget(t *testing.T) {
 	out := render(t, dockerInput("solmq"))
 	if !strings.Contains(out, "    - source: \"solmq-status\"\n      target: \"/app/external/.status-script\"\n") {
-		t.Errorf("status config source/target pair missing:\n%s", out)
+		t.Errorf("status secret source/target pair missing:\n%s", out)
 	}
-	if !strings.Contains(out, "  \"solmq-status\":\n    content: |\n") {
-		t.Errorf("top-level solmq-status config entry missing:\n%s", out)
+	if !strings.Contains(out, "  \"solmq-status\":\n    environment: \"_GEN_STATUS_SCRIPT\"\n") {
+		t.Errorf("top-level solmq-status secret entry missing:\n%s", out)
 	}
 }
 
@@ -497,82 +470,86 @@ func TestHealthcheckRunsTheStatusScript(t *testing.T) {
 	if strings.Contains(out, "CMD-SHELL") {
 		t.Errorf("healthcheck should use the exec form, not CMD-SHELL:\n%s", out)
 	}
-	// The check execs a path the configs block is what mounts, so the two can
+	// The check execs a path the secrets list is what mounts, so the two can
 	// never be emitted apart.
 	if !strings.Contains(out, "target: \""+statusscript.ContainerPath+"\"\n") {
 		t.Errorf("healthcheck references %s but nothing mounts it:\n%s", statusscript.ContainerPath, out)
 	}
 }
 
-// TestStatusScriptContentIsEscaped checks the status script body is inlined
-// under the status config's content: block, indented 6 spaces, with its blank
-// line preserved as truly empty and its shell '$' doubled -- the same rules the
-// module applies to application.yml.
-func TestStatusScriptContentIsEscaped(t *testing.T) {
+// TestFilesCarryTheTextVerbatim checks Files hands deploy each file's text as it
+// is: nothing is escaped for compose, which reads a secret's text from the
+// environment and interpolates none of it. The status script's '$' and
+// application.yml's placeholders arrive as written.
+func TestFilesCarryTheTextVerbatim(t *testing.T) {
 	in := dockerInput("s")
+	in.Instance.AppYAML = "k: $LITERAL\nu: ${LOCAL_USER}\n"
 	in.Instance.StatusScript = statusScript1
-	want := "  \"s-status\":\n    content: |\n      #!/bin/sh\n      STATUS_URL=\"http://localhost:8080/actuator/health\"\n\n" +
-		"      curl -fsS \"$$STATUS_URL\"\n"
-	if out := render(t, in); !strings.Contains(out, want) {
-		t.Errorf("status script content not inlined as expected:\n%s", out)
+	files := Files(in)
+	if len(files) != 2 || files[0].Text != in.Instance.AppYAML || files[1].Text != statusScript1 {
+		t.Errorf("Files = %+v, want the two texts verbatim", files)
 	}
 }
 
-// TestContentEscapesDollarsForCompose covers every '$' shape the two payloads
-// actually carry. Docker Compose interpolates the whole document including
-// configs content, so each must reach the file doubled: a bare $VAR and a
-// ${VAR} would otherwise be substituted away, a ${VAR:-default} likewise, and a
-// $( makes compose reject the document ("invalid interpolation format") because
-// command substitution is not interpolation syntax at all. A '$' that is
-// already doubled in the payload is data like any other and becomes four.
-func TestContentEscapesDollarsForCompose(t *testing.T) {
+// TestFilesAreHeldUnderTheReservedVariables covers the variable of each file:
+// the application.yml and the status script always, the logback config with
+// syslog, the stores script with a created store, in that order, each named
+// from the reserved prefix, distinct from every credential's and created
+// store's variable, and the one the compose document's top-level secret reads
+// the text from.
+func TestFilesAreHeldUnderTheReservedVariables(t *testing.T) {
 	in := dockerInput("s")
-	in.Instance.AppYAML = "k: $LITERAL\n"
-	in.Instance.StatusScript = "P=$PORT\nQ=${VAR}\nR=${SPRING_CONFIG_LOCATION:-}\nS=$(printf %s x)\nT=$$\n"
+	in.Syslog = &spec.Syslog{Host: "h", Port: 514, Protocol: spec.SyslogTCP}
+	in.Created = []CreatedStore{{Name: "ca", Secret: "_GEN_TLS_CA_STORE"}}
+	files := Files(in)
+	wantVars := []string{"_GEN_APPLICATION_YML", "_GEN_STATUS_SCRIPT", "_GEN_LOGBACK", "_GEN_STORES_INIT"}
+	wantWhat := []string{"application.yml", "status script", "logback config", "stores script"}
+	if len(files) != len(wantVars) {
+		t.Fatalf("Files = %+v, want four", files)
+	}
 	out := render(t, in)
-	for _, want := range []string{
-		"      k: $$LITERAL\n",
-		"      P=$$PORT\n",
-		"      Q=$${VAR}\n",
-		"      R=$${SPRING_CONFIG_LOCATION:-}\n",
-		"      S=$$(printf %s x)\n",
-		"      T=$$$$\n",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("missing escaped line %q in:\n%s", want, out)
+	for i, f := range files {
+		if f.Var != wantVars[i] || f.What != wantWhat[i] || !strings.HasPrefix(f.Var, spec.GeneratedNamePrefix) {
+			t.Errorf("file %d = %s %q, want %s %q", i, f.Var, f.What, wantVars[i], wantWhat[i])
+		}
+		if f.Text == "" || !strings.Contains(out, "    environment: \""+f.Var+"\"\n") {
+			t.Errorf("file %s: text empty or its secret does not read the variable:\n%s", f.Var, out)
+		}
+		if f.Var == "_GEN_TLS_CA_STORE" || f.Var == StoresDigestVar || f.Var == DeployDigestVar {
+			t.Errorf("file %s takes the variable of a created store or a digest", f.What)
 		}
 	}
-	// No lone '$' may survive anywhere in the document: compose reads one as the
-	// start of an interpolation, so a single survivor is the whole bug back
-	// again. Dropping every "$$" pair leaves exactly the unescaped ones behind.
-	// The deploy-digest label is the one deliberate interpolation of a service
-	// without stores, so it is dropped once.
-	bare := strings.ReplaceAll(out, "$$", "")
-	bare = strings.Replace(bare, "${"+DeployDigestVar+":-}", "", 1)
+	if got := Files(dockerInput("s")); len(got) != 2 {
+		t.Errorf("without syslog or a created store Files = %+v, want the two always present", got)
+	}
+	// Nothing of a file reaches the document, so no '$' of the scripts is escaped
+	// there and the only interpolation left is the deploy digest label's.
+	bare := strings.ReplaceAll(out, "${"+DeployDigestVar+":-}", "")
+	bare = strings.ReplaceAll(bare, "${"+StoresDigestVar+":-}", "")
 	if strings.Contains(bare, "$") {
-		t.Errorf("unescaped '$' survives in:\n%s", out)
+		t.Errorf("a '$' survives in:\n%s", out)
 	}
 }
 
-// TestAppYAMLSecretPlaceholdersAreNotInterpolated pins the security half of the
-// escape. The ${...} placeholders in application.yml are Spring's, resolved
-// from the configtree import of the secrets mount. The CLI hands the compose child
-// those same names as environment entries so the secrets: environment provider
-// can mount them, which means an unescaped placeholder is not merely blanked --
-// compose substitutes the real credential and the plaintext lands in the
-// document. The placeholder must survive to the container intact.
+// TestAppYAMLSecretPlaceholdersAreNotInterpolated pins the security half of
+// holding application.yml in a secret. The ${...} placeholders in it are
+// Spring's, resolved from the configtree import of the secrets mount. The CLI
+// hands the compose child those same names as environment entries so the
+// secrets: environment provider can mount them, which would make an interpolated
+// placeholder a plaintext credential in the document. The document holds none of
+// application.yml, so none can be, and the text in Files keeps them intact.
 func TestAppYAMLSecretPlaceholdersAreNotInterpolated(t *testing.T) {
 	in := dockerInput("s")
 	in.Instance.AppYAML = "client-username: ${LOCAL_SOLACE_CLIENT_USERNAME}\nclient-password: ${LOCAL_SOLACE_CLIENT_PASSWORD}\n"
 	in.Secrets = []string{"LOCAL_SOLACE_CLIENT_USERNAME", "LOCAL_SOLACE_CLIENT_PASSWORD"}
 	out := render(t, in)
-	if !strings.Contains(out, "      client-username: $${LOCAL_SOLACE_CLIENT_USERNAME}\n") {
-		t.Errorf("username placeholder not escaped:\n%s", out)
+	if strings.Contains(out, "client-username") || strings.Contains(out, "client-password") || strings.Contains(out, "${LOCAL_") {
+		t.Errorf("no line of application.yml may reach the document:\n%s", out)
 	}
-	if !strings.Contains(out, "      client-password: $${LOCAL_SOLACE_CLIENT_PASSWORD}\n") {
-		t.Errorf("password placeholder not escaped:\n%s", out)
+	if got := Files(in)[0].Text; got != in.Instance.AppYAML {
+		t.Errorf("the placeholders must survive to the container intact, got %q", got)
 	}
-	// The secrets blocks reference the same names and must stay unescaped:
+	// The secrets blocks reference the same names and stay as they are:
 	// those are compose's own, not Spring's.
 	if !strings.Contains(out, "  \"LOCAL_SOLACE_CLIENT_USERNAME\":\n    environment: \"LOCAL_SOLACE_CLIENT_USERNAME\"\n") {
 		t.Errorf("secrets provider entry should not be escaped:\n%s", out)
@@ -583,18 +560,16 @@ func TestAppYAMLSecretPlaceholdersAreNotInterpolated(t *testing.T) {
 // before it, logging.syslog was a kubernetes-only key and a compose deployment
 // got nothing at all.
 //
-// Compose can inline file content, so the logback config is a third configs
-// entry rather than a file on disk -- the same mechanism application.yml and the
-// status script already use.
+// The logback config is a third file held in a compose secret, read from its
+// variable -- the same mechanism application.yml and the status script use.
 func TestRenderSyslogAddsConfigAndEnv(t *testing.T) {
 	in := minimalDockerInput()
 	in.Syslog = &spec.Syslog{Host: "syslog.corp", Port: 514, Protocol: spec.SyslogUDP}
 	out := render(t, in)
 
 	for _, want := range []string{
-		"  \"solmq-connector-logback\":\n    content: |",
+		"  \"solmq-connector-logback\":\n    environment: \"_GEN_LOGBACK\"\n",
 		"- source: \"solmq-connector-logback\"\n      target: \"" + logback.ContainerPath + "\"\n",
-		"ch.qos.logback.classic.net.SyslogAppender",
 		`"LOGGING_SYSLOG_APPNAME": "solmq-connector"`,
 		`"LOGGING_SYSLOG_HOST": "syslog.corp"`,
 		`"LOGGING_SYSLOG_PORT": "514"`,
@@ -606,15 +581,15 @@ func TestRenderSyslogAddsConfigAndEnv(t *testing.T) {
 }
 
 // TestRenderSyslogTCPUsesTheLogstashAppender pins that the protocol reaches the
-// inlined config: the two appenders have different classpath requirements, so
+// logback config: the two appenders have different classpath requirements, so
 // rendering the wrong one fails at runtime rather than at generate time.
 func TestRenderSyslogTCPUsesTheLogstashAppender(t *testing.T) {
 	in := minimalDockerInput()
 	in.Syslog = &spec.Syslog{Host: "syslog.corp", Port: 6514, Protocol: spec.SyslogTCP}
 	out := render(t, in)
 
-	if !strings.Contains(out, "LogstashTcpSocketAppender") {
-		t.Errorf("tcp should inline the logstash appender, got:\n%s", out)
+	if got := Files(in)[2].Text; !strings.Contains(got, "LogstashTcpSocketAppender") {
+		t.Errorf("tcp should carry the logstash appender in the logback config, got:\n%s", got)
 	}
 	if !strings.Contains(out, `"LOGGING_SYSLOG_PORT": "6514"`) {
 		t.Errorf("the port must reach the environment, got:\n%s", out)
@@ -625,7 +600,7 @@ func TestRenderSyslogTCPUsesTheLogstashAppender(t *testing.T) {
 // entry, no env vars, and no empty environment: key left behind.
 func TestRenderWithoutSyslogEmitsNeither(t *testing.T) {
 	out := render(t, minimalDockerInput())
-	for _, no := range []string{"logback", "LOGGING_SYSLOG", "environment:"} {
+	for _, no := range []string{"logback", "LOGGING_SYSLOG", "environment:\n"} {
 		if strings.Contains(out, no) {
 			t.Errorf("compose should not mention %q without a syslog block, got:\n%s", no, out)
 		}
@@ -634,7 +609,7 @@ func TestRenderWithoutSyslogEmitsNeither(t *testing.T) {
 
 // A service carrying created stores starts through the storescript -- handed
 // the image's own command, since entrypoint: drops its CMD -- with the encoded
-// stores mounted beside the credentials, the script as a configs entry, the
+// stores mounted beside the credentials, the script as a secret, the
 // in-memory store directory owned by the runAs identity as a second tmpfs
 // after /tmp, and a stores label compose fills from deploy's environment so a
 // changed store recreates the container. Every created store is a top-level
@@ -666,8 +641,7 @@ func TestRenderCreatedStores(t *testing.T) {
 			"    - source: \"_GEN_TLS_SOLACE_CA_STORE\"\n      target: \"/app/external/var/stores/solace-ca\"\n",
 		"    - source: \"solmq-stores-init\"\n      target: \"/app/external/.stores-init\"\n",
 		"    volumes:\n    - \"/h/mq-ca.p12:/app/external/classpath/truststores/mq-ca:ro\"\n",
-		"  \"solmq-stores-init\":\n    content: |\n      #!/bin/sh\n",
-		"        base64 -d \"$$f\" > \"/app/external/classpath/truststores/$$name.tmp\"\n",
+		"  \"solmq-stores-init\":\n    environment: \"_GEN_STORES_INIT\"\n",
 		"secrets:\n  \"SOL_PASSWORD\":\n    environment: \"SOL_PASSWORD\"\n" +
 			"  \"_GEN_TLS_SOLACE_CA_STORE\":\n    environment: \"_GEN_TLS_SOLACE_CA_STORE\"\n",
 	} {

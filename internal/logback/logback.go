@@ -2,7 +2,7 @@
 // in-container path it is mounted at.
 //
 // It is its own package because all three renderers need it: kubernetes puts
-// the content in a ConfigMap key, docker inlines it as a compose config, and
+// the content in a key of the config Secret, docker holds it in a compose secret, and
 // podman mounts it from its secret store. Having dockergen or podmangen reach into
 // internal/deploy for it would be a cross-module import between sibling
 // renderers, so the payload and its path live here instead -- the same shape

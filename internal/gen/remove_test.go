@@ -35,6 +35,7 @@ const (
 	rmConnection   = "connections:\n  sol:\n    solace:\n      host: tcp://b:55555\n      client-username: u\n      client-password-env: SOL_PW\n"
 	rmTheirCreds   = "  secrets:\n    credentials:\n      existing: their-creds\n"
 	rmDerivedCreds = "  secrets:\n    credentials:\n      existing: c-credentials\n"
+	rmDerivedCfg   = "  secrets:\n    credentials:\n      existing: c-config\n"
 	rmTheirPull    = "  secrets:\n    imagePull:\n      existing: regcred\n"
 )
 
@@ -43,7 +44,7 @@ const (
 const rmStoresOnDerived = "tls:\n  stores:\n    ts:\n      existing:\n        pkcs12: ./t.p12\n    ca:\n      existing:\n        secret:\n          name: c-stores\n"
 
 // TestKubernetesRemoveSet pins what remove deletes from the keys the file
-// states: the Deployment and the ConfigMap from kubernetes.name alone, each
+// states: the Deployment and the config Secret from kubernetes.name alone, each
 // optional object only when the keys that make it are stated -- exactly that
 // object -- in delete order, and never a Secret an existing: key names.
 func TestKubernetesRemoveSet(t *testing.T) {
@@ -55,7 +56,7 @@ func TestKubernetesRemoveSet(t *testing.T) {
 		pull    = obj("Secret", "c-image-pull")
 		stores  = obj("Secret", "c-stores")
 		creds   = obj("Secret", "c-credentials")
-		cm      = obj("ConfigMap", "c-config")
+		cm      = obj("Secret", "c-config")
 		libsPV  = spec.LibsPVName("ns", "c-libs")
 		nameAll = []nsgate.Object{dep, cm}
 	)
@@ -78,6 +79,7 @@ func TestKubernetesRemoveSet(t *testing.T) {
 		{"a connection credential", rmConnection + rmKube, []nsgate.Object{dep, creds, cm}, ""},
 		{"a credential beside credentials.existing", rmConnection + rmKube + rmTheirCreds, nameAll, ""},
 		{"credentials.existing on the derived name", rmConnection + rmKube + rmDerivedCreds, nameAll, ""},
+		{"an operator Secret on the config Secret's derived name", rmKube + rmDerivedCfg, []nsgate.Object{dep}, ""},
 		{"everything", rmAccount + rmHeldStore + rmConnection + rmKube + rmService + rmLibsNFS,
 			[]nsgate.Object{svc, dep, claim, pull, stores, creds, cm}, libsPV},
 	} {
@@ -122,7 +124,7 @@ func TestKubernetesRemovalManifest(t *testing.T) {
 	want := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: \"c\"\n  namespace: \"ns\"\n---\n" +
 		"apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: \"c-libs\"\n  namespace: \"ns\"\n---\n" +
 		"apiVersion: v1\nkind: PersistentVolume\nmetadata:\n  name: \"" + spec.LibsPVName("ns", "c-libs") + "\"\n---\n" +
-		"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: \"c-config\"\n  namespace: \"ns\"\n"
+		"apiVersion: v1\nkind: Secret\nmetadata:\n  name: \"c-config\"\n  namespace: \"ns\"\n"
 	got, err := set.Manifest()
 	if err != nil || got != want {
 		t.Errorf("Manifest =\n%s\nerr %v, want:\n%s", got, err, want)

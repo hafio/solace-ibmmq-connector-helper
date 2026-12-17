@@ -1,6 +1,8 @@
 package deploy
 
 import (
+	"encoding/base64"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -131,11 +133,26 @@ func readOnlyMount(volume, dir string) string {
 	return "        - name: \"" + volume + "\"\n          mountPath: \"" + dir + "\"\n          readOnly: true\n"
 }
 
+// configKey is the text held under key in the rendered config Secret: its
+// base64 value, decoded.
+func configKey(t *testing.T, out, key string) string {
+	t.Helper()
+	m := regexp.MustCompile(`(?m)^  "` + regexp.QuoteMeta(key) + `": "([A-Za-z0-9+/=]*)"$`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("no key %q in a Secret of:\n%s", key, out)
+	}
+	raw, err := base64.StdEncoding.DecodeString(m[1])
+	if err != nil {
+		t.Fatalf("key %q is not base64: %v", key, err)
+	}
+	return string(raw)
+}
+
 func TestRenderFull(t *testing.T) {
 	out := mustRender(t, fullFixtureInput())
 	for _, w := range []string{
-		"kind: ConfigMap", `name: "solmq-config"`, `"application.yml": |`, "    spring:",
-		`"status": |`, "    #!/bin/sh", "    echo status",
+		"kind: Secret", `name: "solmq-config"`, `"application.yml": "c3ByaW5nOgogIHg6IDEKCiAgeTogMgo="`,
+		`"status": "IyEvYmluL3NoCmVjaG8gc3RhdHVzCg=="`,
 		"kind: Secret", `name: "solmq-credentials"`, `"A": "c2VjInJldA=="`,
 		`name: "solmq-stores"`, `"mq-ca": "QUJD"`,
 		"kind: Deployment", "automountServiceAccountToken: false", `name: "JAVA_TOOL_OPTIONS"`, "useIBMCipherMappings=false",
@@ -150,8 +167,8 @@ func TestRenderFull(t *testing.T) {
 			t.Errorf("missing %q\n---\n%s", w, out)
 		}
 	}
-	if !strings.Contains(out, "\n\n") {
-		t.Error("blank line in app yaml not preserved in block scalar")
+	if got := configKey(t, out, "application.yml"); !strings.Contains(got, "\n\n") {
+		t.Errorf("blank line in app yaml not preserved in its key of the config Secret:\n%q", got)
 	}
 }
 
@@ -185,7 +202,7 @@ metadata:
     "deploy.solace.com/version": "1.2.3"
 ---
 apiVersion: v1
-kind: ConfigMap
+kind: Secret
 metadata:
   name: "solmq-config"
   namespace: "ns"
@@ -198,15 +215,10 @@ metadata:
   annotations:
     "deploy.solace.com/lib": "go-deploy-devel"
     "deploy.solace.com/version": "1.2.3"
+type: Opaque
 data:
-  "application.yml": |
-    spring:
-      x: 1
-
-      y: 2
-  "status": |
-    #!/bin/sh
-    echo status
+  "application.yml": "c3ByaW5nOgogIHg6IDEKCiAgeTogMgo="
+  "status": "IyEvYmluL3NoCmVjaG8gc3RhdHVzCg=="
 ---
 apiVersion: v1
 kind: Secret
@@ -338,8 +350,9 @@ spec:
             memory: "1Gi"
       volumes:
       - name: "config"
-        configMap:
-          name: "solmq-config"
+        secret:
+          secretName: "solmq-config"
+          defaultMode: 0400
       - name: "secrets"
         projected:
           defaultMode: 0400
@@ -564,11 +577,11 @@ func TestRenderAffinityConvertsTheBlock(t *testing.T) {
 	}
 }
 
-// TestRenderConfigMapStatusScript checks the ConfigMap always carries the
-// status script under its own key, alongside application.yml.
-func TestRenderConfigMapStatusScript(t *testing.T) {
+// TestRenderConfigSecretStatusScript checks the config Secret always carries
+// the status script under its own key, alongside application.yml.
+func TestRenderConfigSecretStatusScript(t *testing.T) {
 	out := mustRender(t, plainInput(baseKube()))
-	for _, want := range []string{`"status": |`, "    #!/bin/sh", "    echo status"} {
+	for _, want := range []string{`"status": "IyEvYmluL3NoCmVjaG8gc3RhdHVzCg=="`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q\n---\n%s", want, out)
 		}
@@ -604,12 +617,15 @@ func TestRenderNoSecretsNoServiceNoTLS(t *testing.T) {
 	k.Service.Ports = nil
 	out := mustRender(t, plainInput(k))
 	for _, no := range []string{
-		"JAVA_TOOL_OPTIONS", `- name: "secrets"`, `mountPath: "` + SecretsMountPath, "kind: Secret", "kind: Service", `- name: "stores"`,
+		"JAVA_TOOL_OPTIONS", `- name: "secrets"`, `mountPath: "` + SecretsMountPath, "kind: Service", `- name: "stores"`,
 		"logback-spring.xml", "LOGGING_SYSLOG_HOST", `- name: "libs"`, "initContainers:",
 	} {
 		if strings.Contains(out, no) {
 			t.Errorf("unexpected %q:\n%s", no, out)
 		}
+	}
+	if n := strings.Count(out, "kind: Secret"); n != 1 || !strings.Contains(out, `name: "solmq-config"`) {
+		t.Errorf("the config Secret is the only Secret, got %d:\n%s", n, out)
 	}
 }
 
@@ -648,7 +664,6 @@ func TestRenderSyslogUDP(t *testing.T) {
 	in.Syslog = &spec.Syslog{Host: "sys.host", Port: 514, Protocol: spec.SyslogUDP}
 	out := mustRender(t, in)
 	for _, want := range []string{
-		`"logback-spring.xml": |`, "ch.qos.logback.classic.net.SyslogAppender",
 		`- name: "LOGGING_SYSLOG_APPNAME"`, `value: "solmq"`,
 		`- name: "LOGGING_SYSLOG_HOST"`, `value: "sys.host"`,
 		`- name: "LOGGING_SYSLOG_PORT"`, `value: "514"`,
@@ -661,19 +676,23 @@ func TestRenderSyslogUDP(t *testing.T) {
 	if strings.Contains(out, "LogstashTcpSocketAppender") {
 		t.Error("udp must not use the TCP appender")
 	}
+	if got := configKey(t, out, "logback-spring.xml"); !strings.Contains(got, "ch.qos.logback.classic.net.SyslogAppender") {
+		t.Errorf("the logback config is a key of the config Secret, got:\n%s", got)
+	}
 }
 
 func TestRenderSyslogTCP(t *testing.T) {
 	in := plainInput(baseKube())
 	in.Syslog = &spec.Syslog{Host: "sys.host", Port: 6514, Protocol: spec.SyslogTCP}
 	out := mustRender(t, in)
+	xml := configKey(t, out, "logback-spring.xml")
 	for _, want := range []string{"LogstashTcpSocketAppender", "<destination>${SYSLOG_HOST}:${SYSLOG_PORT}</destination>"} {
-		if !strings.Contains(out, want) {
+		if !strings.Contains(xml, want) {
 			t.Errorf("missing %q", want)
 		}
 	}
 	for _, no := range []string{"ch.qos.logback.classic.net.SyslogAppender", "AsyncAppender"} {
-		if strings.Contains(out, no) {
+		if strings.Contains(xml, no) {
 			t.Errorf("unexpected %q in tcp variant", no)
 		}
 	}
@@ -860,7 +879,7 @@ func TestReadOnlyRootMountsAWritableTmp(t *testing.T) {
 }
 
 // TestRenderMountsSecretsThenConfigsThenVolumes pins the module's mount order:
-// the Secret volumes, each at the directory of its files, then the ConfigMap
+// the Secret volumes, each at the directory of its files, then the config Secret
 // files by subPath, then the volumes the tool mounts (libs, then tmp). None of
 // these paths lies inside another, so no mount shadows a file of another.
 func TestRenderMountsSecretsThenConfigsThenVolumes(t *testing.T) {
@@ -893,14 +912,14 @@ func TestRenderMountsSecretsThenConfigsThenVolumes(t *testing.T) {
 
 func TestRenderNamespaceAlwaysFirst(t *testing.T) {
 	out := mustRender(t, plainInput(baseKube()))
-	// The Namespace doc is always emitted first, before the ConfigMap, and names
+	// The Namespace doc is always emitted first, before the config Secret, and names
 	// the deployment namespace.
 	nsDoc := "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: \"ns\"\n  labels:\n"
 	if !strings.HasPrefix(out, nsDoc) {
 		t.Errorf("expected Namespace as the first doc, got:\n%s", out)
 	}
-	if strings.Index(out, "kind: Namespace") > strings.Index(out, "kind: ConfigMap") {
-		t.Error("Namespace must precede the ConfigMap")
+	if strings.Index(out, "kind: Namespace") > strings.Index(out, "kind: Secret") {
+		t.Error("Namespace must precede the config Secret")
 	}
 }
 
@@ -914,8 +933,8 @@ func TestRenderExistingSecrets(t *testing.T) {
 		Stores:  []consolidate.StoreUse{{Name: "mq-ca", Secret: &spec.StoreSecret{Name: "my-tls"}}},
 	}
 	out := mustRender(t, input(k, one("x: 1\n", m)))
-	if strings.Contains(out, "kind: Secret") {
-		t.Error("existing secrets must not emit Secret docs")
+	if n := strings.Count(out, "kind: Secret"); n != 1 {
+		t.Errorf("existing secrets must not emit Secret docs, only the config Secret (%d Secrets)", n)
 	}
 	for _, want := range []string{
 		projectedSource("my-creds", projectedItem("SOL_PASSWORD", "SOL_PASSWORD")),
@@ -1017,7 +1036,7 @@ func TestProbesSplitLivenessFromReadiness(t *testing.T) {
 	if end := strings.Index(readyBlock, "resources:"); end != -1 {
 		readyBlock = readyBlock[:end]
 	}
-	// Built from the shared constants, and passed to a shell: the ConfigMap
+	// Built from the shared constants, and passed to a shell: the config Secret
 	// mounts the script through a subPath, which never carries the execute
 	// bit, so exec'ing the path directly would fail with a permission error
 	// that reads as an unhealthy connector.
@@ -1248,13 +1267,13 @@ func TestRefsDropsTheNamespaceDocument(t *testing.T) {
 	}
 	objects := []nsgate.Object{
 		{Kind: "Service", Name: "solmq"}, {Kind: "Deployment", Name: "solmq"},
-		{Kind: "Secret", Name: "solmq-credentials"}, {Kind: "ConfigMap", Name: "solmq-config"},
+		{Kind: "Secret", Name: "solmq-credentials"}, {Kind: "Secret", Name: "solmq-config"},
 	}
 	want := strings.Join([]string{
 		doc("v1", "Service", "solmq"),
 		doc("apps/v1", "Deployment", "solmq"),
 		doc("v1", "Secret", "solmq-credentials"),
-		doc("v1", "ConfigMap", "solmq-config"),
+		doc("v1", "Secret", "solmq-config"),
 	}, "---\n")
 	if got := mustRefs(t, objects, ""); got != want {
 		t.Errorf("Refs =\n%s\nwant:\n%s", got, want)
@@ -1307,7 +1326,7 @@ func TestRenderRefusesANamespaceThatIsNotALabel(t *testing.T) {
 }
 
 // TestOmitNamespaceDropsOnlyTheNamespace: a deploy settles the namespace on its own
-// (create it only when absent), so its manifest starts at the ConfigMap with no
+// (create it only when absent), so its manifest starts at the config Secret with no
 // leading separator and carries everything else; `generate` leaves the flag off and
 // keeps the Namespace first.
 func TestOmitNamespaceDropsOnlyTheNamespace(t *testing.T) {
@@ -1318,8 +1337,8 @@ func TestOmitNamespaceDropsOnlyTheNamespace(t *testing.T) {
 	if strings.Contains(out, "kind: Namespace") || strings.HasPrefix(out, "---") {
 		t.Fatalf("an omitted Namespace leaves no document and no leading separator, got:\n%s", out)
 	}
-	if !strings.HasPrefix(out, "apiVersion: v1\nkind: ConfigMap\n") {
-		t.Errorf("the ConfigMap should come first, got:\n%s", out)
+	if !strings.HasPrefix(out, "apiVersion: v1\nkind: Secret\n") {
+		t.Errorf("the config Secret should come first, got:\n%s", out)
 	}
 	if _, want, _ := strings.Cut(withNS, "---\n"); out != want {
 		t.Errorf("only the Namespace document may differ:\n%s\nwant:\n%s", out, want)
@@ -1345,7 +1364,7 @@ func TestWrittenIsWhatTheRenderEmits(t *testing.T) {
 	in := Input{Kube: k, Image: pullAccount(), Defaults: &spec.Defaults{},
 		Instance: one("x: 1\n", &consolidate.Model{Secrets: []consolidate.SecretRef{credentialRef}})}
 
-	if got, want := kinds(Written(in)), "Deployment/solmq Service/solmq ConfigMap/solmq-config Secret/solmq-credentials PersistentVolumeClaim/solmq-libs"; got != want {
+	if got, want := kinds(Written(in)), "Deployment/solmq Service/solmq Secret/solmq-config Secret/solmq-credentials PersistentVolumeClaim/solmq-libs"; got != want {
 		t.Errorf("a deploy with no store and no pull secret written = %s, want %s", got, want)
 	}
 	in.Stores = []StoreFile{{Name: "mq-ca", Data: []byte("ABC")}}
@@ -1354,7 +1373,7 @@ func TestWrittenIsWhatTheRenderEmits(t *testing.T) {
 		t.Errorf("a pull secret only referenced is not written, got %s", got)
 	}
 	in.ImagePull.Build = true
-	if got, want := kinds(Written(in)), "Deployment/solmq Service/solmq ConfigMap/solmq-config Secret/solmq-credentials Secret/solmq-stores Secret/solmq-image-pull PersistentVolumeClaim/solmq-libs"; got != want {
+	if got, want := kinds(Written(in)), "Deployment/solmq Service/solmq Secret/solmq-config Secret/solmq-credentials Secret/solmq-stores Secret/solmq-image-pull PersistentVolumeClaim/solmq-libs"; got != want {
 		t.Errorf("a deploy carrying a store and a pull secret written = %s, want %s", got, want)
 	}
 	in.Kube.Service.Ports = nil
@@ -1365,7 +1384,7 @@ func TestWrittenIsWhatTheRenderEmits(t *testing.T) {
 	// an image block with no account no pull Secret; the store still carried
 	// keeps the stores Secret.
 	in.Instance.Model, in.Image, in.ImagePull = &consolidate.Model{}, nil, nil
-	if got, want := kinds(Written(in)), "Deployment/solmq ConfigMap/solmq-config Secret/solmq-stores PersistentVolumeClaim/solmq-libs"; got != want {
+	if got, want := kinds(Written(in)), "Deployment/solmq Secret/solmq-config Secret/solmq-stores PersistentVolumeClaim/solmq-libs"; got != want {
 		t.Errorf("a deploy with no credential and no registry account written = %s, want %s", got, want)
 	}
 }
@@ -1376,11 +1395,11 @@ func TestWrittenIsWhatTheRenderEmits(t *testing.T) {
 // cluster-wide permission deleting it needs.
 func TestRefsPutsTheVolumeAfterItsClaim(t *testing.T) {
 	objects := []nsgate.Object{
-		{Kind: "Deployment", Name: "solmq"}, {Kind: "PersistentVolumeClaim", Name: "solmq-libs"}, {Kind: "ConfigMap", Name: "solmq-config"},
+		{Kind: "Deployment", Name: "solmq"}, {Kind: "PersistentVolumeClaim", Name: "solmq-libs"}, {Kind: "Secret", Name: "solmq-config"},
 	}
 	pv := spec.LibsPVName("ns", "solmq-libs")
 	del := mustRefs(t, objects, pv)
-	want := "  name: \"solmq-libs\"\n  namespace: \"ns\"\n---\napiVersion: v1\nkind: PersistentVolume\nmetadata:\n  name: \"" + pv + "\"\n---\napiVersion: v1\nkind: ConfigMap\n"
+	want := "  name: \"solmq-libs\"\n  namespace: \"ns\"\n---\napiVersion: v1\nkind: PersistentVolume\nmetadata:\n  name: \"" + pv + "\"\n---\napiVersion: v1\nkind: Secret\n"
 	if !strings.Contains(del, want) {
 		t.Errorf("the PersistentVolume follows its claim, with no namespace:\n%s", del)
 	}
@@ -1400,7 +1419,7 @@ func TestRefsNamesSecretsOnly(t *testing.T) {
 	objects := []nsgate.Object{
 		{Kind: "Deployment", Name: "solmq"}, {Kind: "PersistentVolumeClaim", Name: "solmq-libs"},
 		{Kind: "Secret", Name: "solmq-image-pull"}, {Kind: "Secret", Name: "solmq-stores"}, {Kind: "Secret", Name: "solmq-credentials"},
-		{Kind: "ConfigMap", Name: "solmq-config"},
+		{Kind: "Secret", Name: "solmq-config"},
 	}
 	del := mustRefs(t, objects, spec.LibsPVName("ns", "solmq-libs"))
 	for _, ln := range strings.Split(strings.TrimSuffix(del, "\n"), "\n") {
@@ -1412,7 +1431,7 @@ func TestRefsNamesSecretsOnly(t *testing.T) {
 			t.Errorf("a remove manifest carries names only, found %q in:\n%s", ln, del)
 		}
 	}
-	for _, own := range []string{"solmq-image-pull", "solmq-stores", "solmq-credentials"} {
+	for _, own := range []string{"solmq-image-pull", "solmq-stores", "solmq-credentials", "solmq-config"} {
 		if !strings.Contains(del, "kind: Secret\nmetadata:\n  name: \""+own+"\"\n  namespace: \"ns\"\n") {
 			t.Errorf("remove manifest missing the name-only Secret %s:\n%s", own, del)
 		}
@@ -1472,7 +1491,7 @@ func TestCredentialsSecretFollowsTheConfig(t *testing.T) {
 	k := baseKube()
 	k.Secrets.Credentials.Existing = "my-creds"
 	out = render(k, nil, refs)
-	if !strings.Contains(out, projectedSource("my-creds", items)) || strings.Contains(out, "kind: Secret") {
+	if !strings.Contains(out, projectedSource("my-creds", items)) || strings.Count(out, "kind: Secret") != 1 {
 		t.Errorf("an operator's Secret is mounted per referenced key and never rendered:\n%s", out)
 	}
 	out = render(k, nil, &consolidate.Model{})
