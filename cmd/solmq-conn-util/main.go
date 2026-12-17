@@ -619,12 +619,8 @@ func runAction(action string, args []string, a app) int {
 	if perr != nil {
 		return a.failUsage(action, perr)
 	}
-	// A flag that would do nothing is refused, as solace-util refuses it: a
-	// kubernetes deploy asks nothing, so there is no question for it to answer.
-	if action == runner.ActionDeploy && platformName == validate.PlatformKubernetes && *noPrompt {
-		return a.failUsage(action+" "+platformName, fmt.Errorf("%s has no effect on a kubernetes deploy, which asks nothing (kubectl apply and the rollout decide); leave it off", noPromptFlagName))
-	}
-	// Likewise a flag that would do nothing: only kubernetes has a namespace to delete.
+	// A flag that would do nothing is refused, --no-prompt apart: only kubernetes has a
+	// namespace to delete.
 	if *delNS && platformName != validate.PlatformKubernetes {
 		return a.failUsage(action+" "+platformName, fmt.Errorf("%s has no effect on a %s remove, which has no namespace to delete; leave it off", deleteNamespaceFlagName, platformName))
 	}
@@ -1447,6 +1443,22 @@ func hostChecks(req gen.Request, e *spec.Env, res gen.Resolver, r gdurunner.Runn
 				rep.envErrs = append(rep.envErrs, issue(perr.Error()))
 				break
 			}
+			// podman is asked by the sub-id check and by the live checks, so the engine
+			// is checked once before the first of them, and only when one is to be asked.
+			// A podman that does not answer is one warning -- validate may run on a
+			// machine that is not the deploy host -- and every question to it is skipped.
+			subIDs := sc.UserMode && h.scope.Linux && subIDsAsksPodman(plan.RunAs)
+			if subIDs || liveChecksAskPodman(e.Podman, e.ExtraHosts) {
+				ec, eerr := newPodmanEngine(r, e.Podman, sc, nil)
+				if eerr != nil {
+					rep.envErrs = append(rep.envErrs, issue(eerr.Error()))
+					break
+				}
+				if _, ierr := ec.Info(bg()); ierr != nil {
+					rep.warns = append(rep.warns, issue(fmt.Sprintf("podman was not checked on this host: %v", ierr)))
+					pc = nil
+				}
+			}
 			if sc.UserMode && h.scope.Linux {
 				sd, derr := newSystemd(r, sc, nil)
 				if derr != nil {
@@ -1457,12 +1469,14 @@ func hostChecks(req gen.Request, e *spec.Env, res gen.Resolver, r gdurunner.Runn
 					}
 				}
 			}
-			lerrs, lwarns := podmanLiveChecks(pc, e.Podman, e.ExtraHosts, sc, true)
-			for _, err := range lerrs {
-				rep.errs = append(rep.errs, issue(err.Error()))
-			}
-			for _, w := range lwarns {
-				rep.warns = append(rep.warns, issue(w))
+			if pc != nil {
+				lerrs, lwarns := podmanLiveChecks(pc, e.Podman, e.ExtraHosts, sc, true)
+				for _, err := range lerrs {
+					rep.errs = append(rep.errs, issue(err.Error()))
+				}
+				for _, w := range lwarns {
+					rep.warns = append(rep.warns, issue(w))
+				}
 			}
 		default:
 			rep.skipped = true
@@ -1767,10 +1781,10 @@ func outFlag(fs *flag.FlagSet) *string {
 // On remove it answers the teardown confirmation; it no longer deletes a namespace
 // (that takes --delete-namespace as well). On deploy it approves restarting
 // or recreating a docker or podman service that is running and whose artifact or
-// secrets changed (confirmRedeploy). Kubernetes asks nothing, so runAction refuses
-// the flag there (exit 2) rather than accept one that does nothing.
+// secrets changed (confirmRedeploy). Kubernetes asks nothing on deploy, so the flag
+// is accepted there and ignored, as it is on every platform a command takes it on.
 func noPromptFlag(fs *flag.FlagSet) *bool {
-	return fs.Bool("no-prompt", false, "approve without asking (remove: the teardown; deploy: restarting a changed service)")
+	return fs.Bool("no-prompt", false, "approve without asking (remove: the teardown; deploy: restarting a changed service; ignored where nothing is asked)")
 }
 
 // deleteNamespaceFlag registers remove's --delete-namespace: with --no-prompt it

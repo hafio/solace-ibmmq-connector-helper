@@ -65,11 +65,8 @@ func checkLinger(sd *systemd.Client, sc runner.QuadletScope) error {
 // than the files read, since a range can also come from an NSS source such as
 // SSSD. runAs: default and id 0 need no range. Deploy and validate share it.
 func checkSubIDs(pc *podman.Client, p *spec.Podman, ra spec.RunAsID, h hostFacts) error {
-	if ra.Image {
+	if !subIDsAsksPodman(ra) {
 		return nil
-	}
-	if ra.UID == 0 && ra.GID == 0 {
-		return nil // id 0 is the invoking user or group itself
 	}
 	asWritten := spec.NormalizeRunAs(p.RunAs)
 	maps, _, err := pc.IDMap(bg())
@@ -81,6 +78,12 @@ func checkSubIDs(pc *podman.Client, p *spec.Podman, ra spec.RunAsID, h hostFacts
 		return subIDRefusal(fmt.Errorf("podman.runAs %s: %w", asWritten, ierr), ra, h)
 	}
 	return nil
+}
+
+// subIDsAsksPodman is whether checkSubIDs has a question for podman: not for the image's
+// own user, nor for id 0, which is the invoking user or group itself.
+func subIDsAsksPodman(ra spec.RunAsID) bool {
+	return !ra.Image && (ra.UID != 0 || ra.GID != 0)
 }
 
 // subIDRefusal is cause followed by the fix: the usermod line for a range no
@@ -106,11 +109,15 @@ func subIDRefusal(cause error, ra spec.RunAsID, h hostFacts) error {
 
 // rootlessHostErrors are validate's host errors for a rootless podman unit on
 // Linux: linger off or unreadable, and a run-as outside the subordinate ranges.
-// Both are reported, not just the first.
+// Both are reported, not just the first. A nil pc is a podman that did not answer
+// (hostChecks says so once): only linger, which asks logind, is checked then.
 func rootlessHostErrors(sd *systemd.Client, pc *podman.Client, p *spec.Podman, ra spec.RunAsID, sc runner.QuadletScope, h hostFacts) []error {
 	var errs []error
 	if err := checkLinger(sd, sc); err != nil {
 		errs = append(errs, err)
+	}
+	if pc == nil {
+		return errs
 	}
 	if err := checkSubIDs(pc, p, ra, h); err != nil {
 		errs = append(errs, err)

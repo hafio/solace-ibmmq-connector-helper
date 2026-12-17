@@ -25,7 +25,7 @@ func sample() Report {
 			{
 				Name: "pod-a", Namespace: "prod",
 				Container: &Container{
-					State: StateRunning, Ready: "yes", Health: NotApplicable,
+					State: StateRunning, Ready: "yes", Health: NotApplicable, Restarts: intp(0),
 					Age: "3d7h", Image: "solace/x:2.14.1", Digest: "sha256:9f2a1c",
 					Node: "node-a", StartedAt: "2026-08-18T04:12:07Z",
 					CPU:    &Resource{Used: "120m", Limit: "1", Percent: "12%"},
@@ -48,7 +48,7 @@ func sample() Report {
 				Name: "pod-b", Namespace: "prod",
 				Container: &Container{
 					State: StateRestarting, Reason: "CrashLoopBackOff", Ready: "no", Health: NotApplicable,
-					Restarts: 7, ExitCode: &code, Age: "3d7h",
+					Restarts: intp(7), ExitCode: &code, Age: "3d7h",
 					Image: "solace/x:2.13.0", ImageExpected: "solace/x:2.14.1",
 				},
 				Error: "could not run the status script: command terminated with exit code 126",
@@ -235,6 +235,48 @@ func TestBuildContainerViewAllNamespacesLeadsWithNamespace(t *testing.T) {
 	}
 }
 
+// intp is a known restart count.
+func intp(n int) *int { return &n }
+
+// TestRestartsNotKnownReadsUnknownEverywhere pins G4: a count systemd did not report is
+// `unknown` in the table, a detail row says why, the JSON leaves the field out, and a known
+// 0 still prints as 0.
+func TestRestartsNotKnownReadsUnknownEverywhere(t *testing.T) {
+	r := Report{
+		Platform: "podman",
+		Instances: []Instance{
+			{Name: "solmq-a", Container: &Container{State: StateRunning, Health: "healthy", Ready: NotApplicable, Age: "1h", Image: "solace/x:1"}},
+			{Name: "solmq-b", Container: &Container{State: StateRunning, Health: "healthy", Ready: NotApplicable, Age: "1h", Image: "solace/x:1",
+				Restarts: intp(0), RestartSource: "systemd"}},
+		},
+	}
+	got := render(t, r, ViewContainer, LevelDetails)
+	for _, must := range []string{
+		"[ok] solmq-a|running|healthy|unknown|1h|solace/x:1\n",
+		"[ok] solmq-b|running|healthy|0|1h|solace/x:1\n",
+		"    [none] restarts = (unknown: systemd did not report NRestarts)\n",
+		"    [none] restarts = 0 (from systemd)\n",
+	} {
+		if !strings.Contains(got, must) {
+			t.Errorf("view is missing %q, got:\n%s", must, got)
+		}
+	}
+	doc, err := JSON(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(doc, `"restarts"`); n != 1 || !strings.Contains(doc, `"restarts": 0`) {
+		t.Errorf("only the known count belongs in the document, as 0, got:\n%s", doc)
+	}
+	var round Report
+	if err := json.Unmarshal([]byte(doc), &round); err != nil {
+		t.Fatal(err)
+	}
+	if round.Instances[0].Container.Restarts != nil || round.Instances[1].Container.Restarts == nil {
+		t.Errorf("the unknown count must stay unknown and the known 0 known across the document")
+	}
+}
+
 // TestContainerLevelFollowsTheTable pins choice 1a, condition by condition: what needs a
 // person is fail, what is on its way is warn, and a healthy instance is ok.
 func TestContainerLevelFollowsTheTable(t *testing.T) {
@@ -247,12 +289,14 @@ func TestContainerLevelFollowsTheTable(t *testing.T) {
 	}{
 		{"kubernetes running and ready", true, Container{State: StateRunning, Ready: "yes"}, output.LevelOK},
 		{"kubernetes running, not ready yet", true, Container{State: StateRunning, Ready: "no"}, output.LevelWarn},
-		{"kubernetes restarted while serving", true, Container{State: StateRunning, Ready: "yes", Restarts: 2}, output.LevelWarn},
+		{"kubernetes restarted while serving", true, Container{State: StateRunning, Ready: "yes", Restarts: intp(2)}, output.LevelWarn},
 		{"docker healthy", false, Container{State: StateRunning, Health: "healthy"}, output.LevelOK},
 		{"docker with no healthcheck", false, Container{State: StateRunning, Health: NotApplicable}, output.LevelOK},
 		{"docker starting", false, Container{State: StateRunning, Health: "starting"}, output.LevelWarn},
 		{"docker unhealthy", false, Container{State: StateRunning, Health: "unhealthy"}, output.LevelFail},
-		{"docker restarted while serving", false, Container{State: StateRunning, Health: "healthy", Restarts: 1}, output.LevelWarn},
+		{"docker restarted while serving", false, Container{State: StateRunning, Health: "healthy", Restarts: intp(1)}, output.LevelWarn},
+		{"podman restarts known to be 0", false, Container{State: StateRunning, Health: "healthy", Restarts: intp(0)}, output.LevelOK},
+		{"podman restarts not known is never a warning", false, Container{State: StateRunning, Health: "healthy"}, output.LevelOK},
 		{"exited", false, Container{State: StateExited, ExitCode: &code}, output.LevelFail},
 		{"a crash loop is restarting", true, Container{State: StateRestarting, Reason: "CrashLoopBackOff"}, output.LevelFail},
 		{"docker restarting", false, Container{State: StateRestarting}, output.LevelFail},
@@ -617,7 +661,7 @@ func TestJSONIsTheSameModelTheRowsAreBuiltFrom(t *testing.T) {
 	// Field names are a compatibility contract: assert the spellings a consumer
 	// would key off, so a rename has to bump SchemaVersion deliberately.
 	for _, key := range []string{
-		`"schemaVersion": 1`,
+		`"schemaVersion": 2`,
 		`"platform": "kubernetes"`,
 		`"namespace": "prod"`,
 		`"workload"`,

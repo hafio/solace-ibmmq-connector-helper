@@ -42,6 +42,7 @@ import (
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/output"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/systemd"
 	gduwatch "github.com/hafio/go-deploy-utility/watch"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/runner"
@@ -689,37 +690,58 @@ func (c *statusCollector) collectEngine(rep *statusreport.Report) error {
 // systemd keeps, which is the only truthful count under quadlet: a restart
 // there recreates the container, so its own counter is always 0.
 //
-// Best-effort by nature -- a container that is not quadlet-managed, a host
-// without systemd, or a podman machine on another OS all simply leave the
-// container's own number in place.
+// When systemd gives no answer -- the quadlet scope cannot be resolved, the
+// systemd client cannot be built or NRestarts fails -- the container's 0 would
+// read as "never restarted", so the count of each of the deployment's own
+// instances is left unknown. A container --all lists that env.yaml does not name
+// is not the deployment's: it keeps the engine's count.
 func (c *statusCollector) applyPodmanRestarts(rep *statusreport.Report) {
 	if c.platform != validate.PlatformPodman {
 		return
 	}
 	// podman.rootful is the one setting read from env.yaml, and status can run
 	// with none (see loadStatusEnv), so an absent section is the rootless default.
-	// Any refusal or session failure leaves the container's own count in place.
+	var sd *systemd.Client
 	sc, err := runner.ResolveQuadletScope(c.host.scope, c.podmanRootful())
-	if err != nil {
-		return
-	}
-	sd, serr := newSystemd(c.r, sc, nil)
-	if serr != nil {
-		return
+	if err == nil {
+		var serr error
+		if sd, serr = newSystemd(c.r, sc, nil); serr != nil {
+			sd = nil
+		}
 	}
 	for i := range rep.Instances {
 		inst := &rep.Instances[i]
 		if inst.Container == nil {
 			continue
 		}
+		own := c.ownsInstance(inst.Name)
+		if sd == nil {
+			if own {
+				inst.Container.Restarts = nil
+			}
+			continue
+		}
 		c.prog.step("read restart count %s %d/%d", inst.Name, i+1, len(rep.Instances))
 		n, _, nerr := sd.NRestarts(bg(), gen.PodmanServiceName(inst.Name))
 		if nerr != nil {
+			if own {
+				inst.Container.Restarts = nil
+			}
 			continue
 		}
-		inst.Container.Restarts = n
+		inst.Container.Restarts = &n
 		inst.Container.RestartSource = "systemd"
 	}
+}
+
+// ownsInstance is whether a podman container belongs to the deployment: every
+// container the operator addressed by default or by --container, and under --all
+// only the one env.yaml names.
+func (c *statusCollector) ownsInstance(name string) bool {
+	if !c.opts.all {
+		return true
+	}
+	return c.env != nil && c.env.Podman != nil && c.env.Podman.Name == name
 }
 
 // podmanRootful is env.yaml's podman.rootful, false (the rootless default) when

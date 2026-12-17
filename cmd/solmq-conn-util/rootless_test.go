@@ -30,6 +30,7 @@ type probeRunner struct {
 	gidMap    string
 	noMaps    bool // answer the maps with nothing at all
 	mapErr    error
+	infoErr   error // fails the engine check, the plain `podman info`
 }
 
 func (p *probeRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ io.Writer) error {
@@ -54,6 +55,8 @@ func (p *probeRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ io.Write
 		return p.lingerErr
 	case c.Argv[0] == "loginctl" && c.Argv[1] == "enable-linger":
 		return p.enableErr
+	case p.infoErr != nil && c.Argv[len(c.Argv)-1] == "info":
+		return p.infoErr
 	case slices.Contains(c.Argv, "ExecStart"):
 		scriptOut(stdout, unitExecStart)
 		return nil

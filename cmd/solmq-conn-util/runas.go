@@ -181,12 +181,12 @@ func podmanHostChecks(plan gen.PodmanPlan, sc runner.QuadletScope) []string {
 // remote engine, so the host this tool can probe need not be the host the
 // container lands on.
 func podmanLiveChecks(pc *podman.Client, p *spec.Podman, hosts []spec.ExtraHost, sc runner.QuadletScope, validating bool) (errs []error, warns []string) {
-	if res := p.Resources; res.Memory != "" || res.CPU != "" || res.CPUSet != "" {
+	if hasHostResources(p) {
 		info, err := runner.PodmanHost(bg(), pc)
 		if err != nil {
 			warns = append(warns, fmt.Sprintf("podman.resources was not checked against this host: %v", err))
 		} else {
-			errs = append(errs, podmanResourceProblems(res, info, sc.UserMode)...)
+			errs = append(errs, podmanResourceProblems(p.Resources, info, sc.UserMode)...)
 		}
 	}
 	if len(hosts) > 0 {
@@ -194,6 +194,18 @@ func podmanLiveChecks(pc *podman.Client, p *spec.Podman, hosts []spec.ExtraHost,
 		errs, warns = append(errs, e...), append(warns, w...)
 	}
 	return errs, warns
+}
+
+// hasHostResources is whether podman.resources states a key podmanLiveChecks checks
+// against what podman reports of this host.
+func hasHostResources(p *spec.Podman) bool {
+	res := p.Resources
+	return res.Memory != "" || res.CPU != "" || res.CPUSet != ""
+}
+
+// liveChecksAskPodman is whether podmanLiveChecks has a question for podman.
+func liveChecksAskPodman(p *spec.Podman, hosts []spec.ExtraHost) bool {
+	return hasHostResources(p) || len(hosts) > 0
 }
 
 // podmanFloorCheck holds this host's podman to the module's floor for

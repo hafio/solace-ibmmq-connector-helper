@@ -238,9 +238,9 @@ func TestDeployDockerFailedRunningProbeIsAnError(t *testing.T) {
 // ---- kubernetes -------------------------------------------------------------------
 
 // kubernetes asks nothing -- kubectl apply and the rollout decide -- so a deploy
-// never writes a prompt, and --no-prompt there is a flag that would do nothing: a
-// usage error (exit 2) saying so, with nothing run.
-func TestDeployKubernetesNeverPromptsAndRefusesNoPrompt(t *testing.T) {
+// never writes a prompt, and --no-prompt there is accepted and ignored: the deploy
+// runs the same commands as it does without the flag.
+func TestDeployKubernetesNeverPromptsAndAcceptsNoPrompt(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
 	write(t, dir, "10.yaml", validWF)
@@ -257,15 +257,15 @@ func TestDeployKubernetesNeverPromptsAndRefusesNoPrompt(t *testing.T) {
 	}
 
 	f2 := useFakeRunner(t)
-	var code int
-	stderr := captureStderr(t, func() {
-		code = dispatch([]string{"deploy", "--platform", "kubernetes", noPromptFlagName, "-e", envPath}, a.withRunner(f2))
-	})
-	if code != 2 || len(f2.calls) != 0 {
-		t.Fatalf("deploy %s: exit=%d with %d calls, want 2 and nothing run", noPromptFlagName, code, len(f2.calls))
+	out.Reset()
+	if code := dispatch([]string{"deploy", "--platform", "kubernetes", noPromptFlagName, "-e", envPath}, a.withRunner(f2)); code != 0 {
+		t.Fatalf("deploy %s: exit=%d, want 0 (the flag is ignored)", noPromptFlagName, code)
 	}
-	if !strings.Contains(stderr, noPromptFlagName) || !strings.Contains(stderr, "kubernetes deploy, which asks nothing") {
-		t.Errorf("the refusal should name the flag and say kubernetes asks nothing, got:\n%s", stderr)
+	if out.Len() != 0 {
+		t.Errorf("a kubernetes deploy must never prompt, got %q", out.String())
+	}
+	if len(f2.calls) == 0 || len(f2.calls) != len(f.calls) {
+		t.Errorf("deploy %s ran %d commands, want the %d it runs without the flag", noPromptFlagName, len(f2.calls), len(f.calls))
 	}
 }
 

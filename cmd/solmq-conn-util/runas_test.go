@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -317,6 +318,7 @@ type liveRunner struct {
 	hostErr    error
 	version    string
 	versionErr error
+	infoErr    error // fails the engine check, the plain `podman info`
 }
 
 func (l *liveRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ io.Writer) error {
@@ -328,6 +330,8 @@ func (l *liveRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ io.Writer
 	case slices.Contains(c.Argv, "version"):
 		scriptOut(stdout, l.version)
 		return l.versionErr
+	case slices.Contains(c.Argv, "info") && l.infoErr != nil:
+		return l.infoErr
 	}
 	scriptOut(stdout, "out")
 	return nil
@@ -598,6 +602,73 @@ func TestValidateReportsPodmanHostProblems(t *testing.T) {
 	stderr = captureStdout(t, func() { code = dispatch([]string{"validate", "-e", envPath}, a.withRunner(ok)) })
 	if code != 0 {
 		t.Errorf("a capable host: exit = %d, want 0:\n%s", code, stderr)
+	}
+}
+
+// TestValidatePodmanNotAnsweringIsOneWarning pins that validate checks the engine once,
+// before the first question to podman: a podman that does not answer is one warning with
+// the client's error and hint (exit 0, since validate may run off the deploy host), and
+// neither the host question nor the version question is then asked.
+func TestValidatePodmanNotAnsweringIsOneWarning(t *testing.T) {
+	a := testApp(nil)
+	podmanQuadletHome(t, &a)
+	envPath := podmanLiveEnv(t, "extraHosts:\n  - ip: host-gateway\n    hostnames:\n      - host.docker.internal\n",
+		"  resources:\n    memory: 1g\n")
+	l := &liveRunner{infoErr: errors.New("exit status 125")}
+	var code int
+	out := captureStdout(t, func() { code = dispatch([]string{"validate", "-e", envPath}, a.withRunner(l)) })
+	if code != 0 {
+		t.Errorf("exit = %d, want 0 (a warning, never an error):\n%s", code, out)
+	}
+	if n := strings.Count(out, "podman was not checked on this host"); n != 1 {
+		t.Errorf("want one warning, got %d:\n%s", n, out)
+	}
+	for _, want := range []string{"[warn] podman host : podman was not checked on this host: ", "exit status 125"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the warning should carry %q:\n%s", want, out)
+		}
+	}
+	if len(l.calls) != 1 || !slices.Equal(l.calls[0][len(l.calls[0])-1:], []string{"info"}) {
+		t.Errorf("only the engine check may run, got %v", l.calls)
+	}
+}
+
+// TestValidatePodmanNotAnsweringSkipsTheSubIDQuestion is the same for a rootless unit on
+// Linux with a numeric runAs: the id maps are not asked (so no error about them), the
+// linger check, which asks logind, still runs and still fails the host when it should, and
+// a spec with no question for podman makes no engine call at all.
+func TestValidatePodmanNotAnsweringSkipsTheSubIDQuestion(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		runAs    string
+		r        *probeRunner
+		wantCode int
+		wantWarn bool
+	}{
+		{"podman down, linger on", "1000:0", &probeRunner{infoErr: errors.New("exit status 125")}, 0, true},
+		{"podman down, linger off still fails", "1000:0", &probeRunner{infoErr: errors.New("exit status 125"), linger: "no"}, 1, true},
+		{"nothing to ask podman", "default", &probeRunner{infoErr: errors.New("exit status 125")}, 0, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a := testApp(nil)
+			useHost(&a, linuxHost(t.TempDir(), nil))
+			code, out := runPodmanVerb(t, "validate", podmanEnv()+"  runAs: \""+c.runAs+"\"\n", a.withRunner(c.r))
+			if code != c.wantCode {
+				t.Errorf("exit = %d, want %d:\n%s", code, c.wantCode, out)
+			}
+			if got := strings.Count(out, "podman was not checked on this host"); (got == 1) != c.wantWarn || got > 1 {
+				t.Errorf("warnings = %d, want one: %v\n%s", got, c.wantWarn, out)
+			}
+			if c.r.idProbes() != 0 || strings.Contains(out, "cannot check podman.runAs") {
+				t.Errorf("the id maps must not be asked of a podman that did not answer:\n%s", out)
+			}
+			if !c.r.ran("loginctl", "show-user") {
+				t.Error("the linger check asks logind, not podman, and still runs")
+			}
+			if !c.wantWarn && c.r.ran("podman", "info") {
+				t.Errorf("no engine call without a question for podman, got %v", c.r.calls)
+			}
+		})
 	}
 }
 

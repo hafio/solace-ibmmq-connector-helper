@@ -182,7 +182,8 @@ func connectorIndex(names []string) int {
 
 func instanceFromPod(p kubePod, now time.Time) Instance {
 	inst := Instance{Name: p.Metadata.Name, Namespace: p.Metadata.Namespace}
-	c := &Container{State: StateUnknown, Health: NotApplicable, Node: p.Spec.NodeName}
+	zero := 0 // a pod with no container status yet has restarted nothing: a known 0
+	c := &Container{State: StateUnknown, Health: NotApplicable, Node: p.Spec.NodeName, Restarts: &zero}
 
 	specNames := make([]string, len(p.Spec.Containers))
 	for i, sc := range p.Spec.Containers {
@@ -224,7 +225,8 @@ func instanceFromPod(p kubePod, now time.Time) Instance {
 
 	if ci >= 0 {
 		cs := p.Status.ContainerStatuses[ci]
-		c.Restarts = cs.RestartCount
+		n := cs.RestartCount
+		c.Restarts = &n
 		c.Image = cs.Image
 		c.Digest = digestFrom(cs.ImageID)
 		switch {
@@ -545,8 +547,9 @@ func instanceFromInspect(ec inspect.Container, now time.Time) Instance {
 	inst := Instance{Name: inspect.Printable(ec.Name)}
 	inst.Group = inspect.Printable(ec.Labels[ComposeProjectLabel])
 
+	restarts := ec.RestartCount
 	c := &Container{
-		Restarts:  ec.RestartCount,
+		Restarts:  &restarts,
 		Image:     inspect.Printable(ec.Image),
 		StartedAt: ec.State.StartedAt,
 		Ready:     NotApplicable,

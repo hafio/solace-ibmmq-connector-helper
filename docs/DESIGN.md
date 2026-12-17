@@ -209,7 +209,7 @@ or secrets changed asks first, through the same prompter `remove` uses
 asks again. `--no-prompt` approves without asking, and with no terminal and no
 flag the deploy fails with exit 1 naming it. An unchanged deploy asks nothing.
 Kubernetes asks nothing: `kubectl apply` and the rollout decide, so `--no-prompt`
-is refused there (exit 2) as a flag that would do nothing, as `solace-util` does.
+is accepted there and ignored, as on every platform a command takes it on.
 
 **The namespace is never in the manifest `remove` deletes, and the deploy creates
 it only when it is absent.** Deleting a Namespace cascades. A namespace holding
@@ -453,10 +453,12 @@ systemd would ignore it and never restart the connector.
 
 **Restart counts come from systemd.** Under quadlet a restart recreates the
 container, so podman's own `RestartCount` reads 0 forever. `status` asks
-`systemctl show -p NRestarts` and falls back to the container's counter where
-systemd cannot answer (`systemd.ParseNRestarts` refuses an empty or negative
-answer, and `status` also keeps the container's counter when the scope is
-refused).
+`systemctl show -p NRestarts`. Where systemd cannot answer (`systemd.ParseNRestarts`
+refuses an empty or negative answer, the scope is refused or the client cannot be
+built) the count of the deployment's own instances is unknown, not the container's 0,
+which would read as "never restarted": `unknown` in the table, a detail row saying
+systemd did not report NRestarts, no `restarts` field in the JSON, and never `[warn]`.
+A container `--all` lists that `env.yaml` does not name keeps the engine's count.
 
 **`deploy` compares, asks, writes, then restarts only what changed.** Podman
 copies a mount secret into the container when it creates it, so only a new
@@ -770,8 +772,9 @@ in place. A collection that fails goes back to the loop, which draws the header
 and then warns on stderr, naming the retry.
 
 **JSON is the same model the tables render from**, so they cannot disagree.
-Fields are a compatibility contract: additions keep `schemaVersion`, renames
-bump it, and empty fields are omitted so presence is a meaningful test.
+Fields are a compatibility contract: additions keep `schemaVersion`, renames and
+removals bump it (2: `restarts` is left out when the count is not known), and empty
+fields are omitted so presence is a meaningful test.
 
 **Workflows are filtered and numerically ordered.** The connector reports every
 slot and marks the unconfigured ones `N/A`; one real workflow would otherwise

@@ -119,8 +119,8 @@ func TestParsePodsReadsBothHalvesOfARealPair(t *testing.T) {
 	if c.Ready != "yes" {
 		t.Errorf("ready = %q, want yes (the pod declares a readiness probe)", c.Ready)
 	}
-	if c.Restarts != 0 || c.ExitCode != nil {
-		t.Errorf("a pod that has never restarted carries no exit code: restarts=%d exit=%v", c.Restarts, c.ExitCode)
+	if c.Restarts == nil || *c.Restarts != 0 || c.ExitCode != nil {
+		t.Errorf("a pod that has never restarted carries a known 0 and no exit code: restarts=%v exit=%v", c.Restarts, c.ExitCode)
 	}
 	// The container's own running-since stamp wins over the pod's startTime.
 	if c.StartedAt != "2026-08-18T04:12:07Z" {
@@ -148,8 +148,8 @@ func TestParsePodsReadsBothHalvesOfARealPair(t *testing.T) {
 	if down.Reason != "CrashLoopBackOff" {
 		t.Errorf("reason = %q", down.Reason)
 	}
-	if down.Restarts != 7 {
-		t.Errorf("restarts = %d, want 7", down.Restarts)
+	if down.Restarts == nil || *down.Restarts != 7 {
+		t.Errorf("restarts = %v, want 7", down.Restarts)
 	}
 	// The previous termination is the useful one on a looping pod: it carries
 	// the code that killed it.
@@ -300,8 +300,8 @@ func TestParsePodsPicksTheConnectorContainer(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := insts[0].Container
-	if c.Restarts != 1 {
-		t.Errorf("restarts = %d, want the connector's 1 rather than the sidecar's 99", c.Restarts)
+	if c.Restarts == nil || *c.Restarts != 1 {
+		t.Errorf("restarts = %v, want the connector's 1 rather than the sidecar's 99", c.Restarts)
 	}
 	if c.Memory == nil || c.Memory.Limit != "2Gi" {
 		t.Errorf("limits should come from the connector container, got %v", c.Memory)
@@ -322,8 +322,8 @@ func TestParsePodsSeveralContainersNoneNamedConnector(t *testing.T) {
 	if c.State != StateRunning {
 		t.Errorf("the pod phase still gives a state, got %q", c.State)
 	}
-	if c.Restarts != 0 || c.Ready != "" {
-		t.Errorf("no container-level fact should be claimed: restarts=%d ready=%q", c.Restarts, c.Ready)
+	if c.Restarts == nil || *c.Restarts != 0 || c.Ready != "" {
+		t.Errorf("no container-level fact should be claimed: restarts=%v ready=%q", c.Restarts, c.Ready)
 	}
 }
 

@@ -26,8 +26,10 @@ import (
 // SchemaVersion is the --output json document's schema version. It is a
 // contract with whatever parses that document: a field may be added at the
 // same version (a parser ignoring unknown fields keeps working), but renaming
-// or removing one, or changing a value's meaning, requires a bump.
-const SchemaVersion = 1
+// or removing one, or changing a value's meaning, requires a bump. Version 2: a
+// container's restarts field is left out when the count is not known (podman,
+// when systemd did not report NRestarts), where version 1 always carried a number.
+const SchemaVersion = 2
 
 // ImageMatch is the image name --all looks for: the last path element of an image
 // reference, tag and digest removed, compared exactly (containercli.ImageName).
@@ -149,7 +151,10 @@ type Container struct {
 	// health in Application.Health: this one is the engine's opinion.
 	Health string `json:"health,omitempty"`
 
-	Restarts int `json:"restarts"`
+	// Restarts is nil when the count is not known -- under podman quadlet, when
+	// systemd did not report NRestarts -- and the field is then left out of the
+	// document. A known 0 is a pointer to 0 and prints as 0.
+	Restarts *int `json:"restarts,omitempty"`
 	// RestartSource names where Restarts came from when it is not the
 	// container's own counter -- "systemd" under podman quadlet, where the unit
 	// is recreated rather than restarted so the container's counter reads 0.

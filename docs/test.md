@@ -140,6 +140,9 @@ failure (`TestEveryFailureLineNamesItsCommand`), the exit code contract
 (`TestValidatePrintsOneRowPerCheckAndTheSummary`) and the status levels with their exit code
 (`TestStatusContainerFailRowsExitOne`). The total measured 96.4%, above the 96.3% floor.
 
+The follow-up to step 4 (a restart count systemd did not report is unknown, one engine check before
+`validate` asks podman anything, `--no-prompt` accepted on a kubernetes deploy) measured 96.4% too.
+
 ## Contents
 
 - [internal/scan](#internalscan)
@@ -191,7 +194,7 @@ failure (`TestEveryFailureLineNamesItsCommand`), the exit code contract
 - Tests are cross-referenced by file and test name only -- no line numbers (they rot as
   tests move).
 
-_Snapshot: 1122 test functions, 1574 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
+_Snapshot: 1127 test functions, 1579 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
 
 ## internal/scan
 
@@ -1510,7 +1513,8 @@ Tests: [statusreport_test.go](../internal/statusreport/statusreport_test.go), [p
 | TestBuildFailedInstanceKeepsItsSection | - | an instance whose script could not run still gets a section with the failure as a `fail` row, and the container table that explains it comes first |
 | TestBuildNotesAreWarnRowsWithoutTheStatusLeadIn | - | a note the CLI made and a note the script made are both `warn` rows with the `status:` lead-in dropped, and run-level notes come after the facts they qualify |
 | TestBuildEmptyReport | - | a report with no instances builds nothing |
-| TestContainerLevelFollowsTheTable | 19 conditions | choice 1a of step 4 condition by condition: running and ready or healthy is `ok`; starting, not ready, restarted while serving, paused and waiting on `ContainerCreating` or with no reason are `warn`; exited, restarting, unhealthy, unknown and waiting on any error reason (`CrashLoopBackOff`, `ImagePullBackOff`, `CreateContainerConfigError`) are `fail` |
+| TestContainerLevelFollowsTheTable | 21 conditions | choice 1a of step 4 condition by condition: running and ready or healthy is `ok`; starting, not ready, restarted while serving (a restart count that is not known never is), paused and waiting on `ContainerCreating` or with no reason are `warn`; exited, restarting, unhealthy, unknown and waiting on any error reason (`CrashLoopBackOff`, `ImagePullBackOff`, `CreateContainerConfigError`) are `fail` |
+| TestRestartsNotKnownReadsUnknownEverywhere | - | a podman restart count systemd did not report reads `unknown` in the RESTARTS cell and `(unknown: systemd did not report NRestarts)` in the detail row, and is left out of the JSON; a known 0 prints as 0 in the table, the detail row and the JSON, and both survive a round trip |
 | TestWorkloadLevelIsFailWhenNoReplicaIsReady | all ready / short of replicas / none ready / scaled to zero | the deployment row is `ok`, `warn` or `fail` by ready against desired |
 | TestHealthAndPartLevels | UP / up / DOWN / RECONNECTING / OUT_OF_SERVICE | health `UP` is `ok`, `DOWN` is `fail` and any other word `warn`; a binder or health component is `ok` when UP and `warn` otherwise, since the instance's own health row carries the failure |
 | TestWorkflowLevelFailsOnlyARunningWorkflowThatIsNotConnected | running and connected / running, not connected / stopped / stopped with a binder down | only a running workflow with a degraded dependency is `fail`; a stopped one is `warn` |
@@ -1565,6 +1569,8 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite | memory controller missing | rootless deploy with podman.resources.memory and no memory controller exits non-zero naming the controller, after only the preflight and the info probe, with no unit written |
 | TestDeployPodmanBelowTheExtraHostsFloorWarnsAndGoesOn | - | deploy with extraHosts on podman 4.6.2 warns that podman 4.6 is older than 5.3, reports no extraHosts error, and goes on past the version probe |
 | TestValidateReportsPodmanHostProblems | - | validate reports the missing controllers, the cpuset past the host and the extraHosts floor error in one run as env.yaml errors and exits 1; a capable host exits 0 |
+| TestValidatePodmanNotAnsweringIsOneWarning | - | a podman whose engine check fails is one `[warn]` on the podman host row carrying the client's error (exit 0), neither the host question nor the version question is asked, and the only call is the engine check |
+| TestValidatePodmanNotAnsweringSkipsTheSubIDQuestion | podman down, linger on / podman down, linger off still fails / nothing to ask podman | a rootless runAs on Linux with podman not answering is the one warning and no id map question (and no `cannot check podman.runAs` error); the linger check still runs and still fails the host; a spec with no question for podman makes no engine call |
 | TestValidatePodmanHostProbesAreOptional | - | validate on a podman spec with no resources and no extraHosts runs nothing |
 | TestDispatchHandlersMatchModel | verbs / generate targets / deploy platforms / completion shells | the dispatch handler sets and cliVerbs agree in *both* directions, so a command added to one cannot drift from the other |
 | TestPlatformMapsCoverThreeNames | - | platformNames, platformGenerators, actTargets and removeTargets agree in both directions -- a modeled platform with no handler, or a handler with no modeled entry, fails |
@@ -1694,7 +1700,9 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestStatusContainerDetailsWithoutMetricsServerDegradesToANote | - | a cluster with no metrics API costs the resource lines and nothing else: a note naming what to install, the table still printed, exit 0 |
 | TestStatusDockerContainerViewIsOneInspect | - | one inspect answers every docker target and carries the compose project too; docker reports HEALTH where kubernetes reports READY |
 | TestStatusPodmanRestartCountComesFromSystemd | - | the quadlet truth: the count in the table comes from `systemctl show ... NRestarts`, not from podman's own counter, and the inspect fixture's current-shape Health block reaches the HEALTH column |
-| TestStatusPodmanRestartCountFallsBackWhenSystemdCannotAnswer | - | a container systemd knows nothing about keeps the container's own counter, nothing fails, and an inspect carrying no healthcheck still reads n/a |
+| TestStatusPodmanRestartCountIsUnknownWhenSystemdCannotAnswer | - | a container systemd knows nothing about has an unknown count, never podman's own 0 or 3: `unknown` in the table and no `restarts` field in the JSON (schemaVersion 2), nothing fails and no `[warn]`, and an inspect carrying no healthcheck still reads n/a |
+| TestStatusPodmanRestartCountIsUnknownWhenTheScopeIsRefused | - | podman.rootful on a host that is not root refuses the quadlet scope: the instance's count is unknown, systemd is never asked, and an instance with no container facts stays as it is |
+| TestStatusAllKeepsTheEnginesCountForAContainerTheEnvFileDoesNotName | - | with `--all`, when systemd answers nothing the instance env.yaml names goes unknown, a container it does not name keeps the engine's count, and an instance with no container facts is left as it is |
 | TestStatusAllSearchesByImage | kubernetes searches every namespace / docker lists then inspects the matches | `--all` finds instances by image reference: `--all-namespaces` plus a client-side filter on kubernetes (with a NAMESPACE column), `ps --all` then an inspect of only the matches on docker |
 | TestDeployPodmanRefusesAProgramOtherThanTheUnitsBeforeAnySecret | another program / a program that does not resolve / the program cannot be read | exit 1 after the unit is written and its ExecStart program read: podman.cli is not the unit's program (both real files named, the fix given), the unit's program cannot be resolved, or its read fails; the error says no secret was created and nothing was started, and the recorded calls hold no secret command and no start or restart |
 | TestStatusAllAndNamedReadsFailActionably | the docker find cannot list / nothing on docker matches any key | exit 1 with "listing containers:" when the listing fails, and an error naming the label, the name part and the image when no container matches |
@@ -1921,7 +1929,7 @@ names-only teardown cases),
 | TestRemoveNoPromptSkipsThePromptEntirely | - | `--no-prompt` writes no question at all (asserted on the injected prompter's output), and covers both questions: the empty namespace is removed without asking |
 | TestRemoveNonTTYFailsFastNamingTheFlag | - | a non-TTY refusal exits 1 naming `--no-prompt` rather than blocking on a read that will never return, the same shape the platform menu and the status install confirmation use; nothing runs |
 | TestRemovePromptNamesWhatItWillDestroy | kubernetes / docker / podman | the question carries the identifier that tells one target from another -- deployment name and namespace on kubernetes, the container on docker, the container and its .service unit on podman |
-| TestDeployKubernetesNeverPromptsAndRefusesNoPrompt | - | a kubernetes deploy never writes a prompt, and `--no-prompt` there is a usage error (exit 2) saying kubernetes deploy asks nothing, with no command run, as solace-util refuses it |
+| TestDeployKubernetesNeverPromptsAndAcceptsNoPrompt | - | a kubernetes deploy never writes a prompt, and `--no-prompt` there is accepted and ignored: exit 0 and the same commands as without the flag |
 | TestDeployDockerUnchangedRunningAsksNothingAndRunsUp | - | a running container whose deploy digest label equals this deploy's asks nothing, even with no terminal, and compose is told a plain `up -d` (no `--force-recreate`) with the digest in the child env: calls info, ps, container inspect, compose |
 | TestDeployDockerNotRunningAsksNothing | absent / another container / a sibling | a container that is not running (the name matched exactly, so `solmq-conn-2` is not `solmq-conn`) is never inspected or asked about |
 | TestDeployDockerChangedAsksBeforeCompose | a different digest / no label / the inspect fails / the inspect is not json | each counts as changed: the deploy asks, naming the container and that compose will recreate it, and "y" lets compose run |

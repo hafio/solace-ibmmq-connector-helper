@@ -280,7 +280,8 @@ in [configuration.md](configuration.md), the verbs in
 - **Podman restart counts come from systemd.** A quadlet restart recreates the
   container, so podman's own counter reads 0. When systemd cannot answer (the
   podman scope is refused, or `systemctl show` returns nothing or a negative
-  number), `status` keeps podman's own count rather than failing.
+  number), the count is `unknown` (never `[warn]`; `restarts` is left out of the JSON)
+  rather than podman's 0, which would read as never restarted; `status` does not fail.
 - **`HEALTH` reads `n/a`.** The container declares no healthcheck: created
   before this tool emitted one, deployed without the script, or run by hand.
 - **A line you expect under `-d` is missing.** The installed script may be out

@@ -274,8 +274,8 @@ deploy: solmq-connector.service is running and the secrets solmq-connector-appli
 Anything but `y`/`yes` exits 0 having changed nothing, so the next deploy asks
 again. `--no-prompt` approves without asking, and with no terminal and no flag the
 deploy fails with exit 1 naming it, so a CI job passes `--no-prompt`. Kubernetes
-asks nothing, so `--no-prompt` there is refused (exit 2) as a flag that does
-nothing. A docker listing that cannot be read is an error, exit 1.
+asks nothing, so `--no-prompt` there is accepted and ignored. A docker listing that
+cannot be read is an error, exit 1.
 
 The comparison includes the status account's password, which docker and podman
 derive from the credentials and the container name, so it is stable until a
@@ -431,7 +431,7 @@ line counting the tagged rows, and the exit code follows it.
 | `STATE` | `running`, `exited`, `waiting`, `restarting`, `paused` or `unknown`, with the engine's reason (`CrashLoopBackOff`, `OOMKilled`) or exit code |
 | `READY` (kubernetes) | the readiness probe, which runs the status script's `--health` mode, so `yes` means the connector reported `UP`. `n/a` when the pod has no probe |
 | `HEALTH` (docker/podman) | the engine's healthcheck verdict: `healthy`, `unhealthy`, `starting`. `n/a` when the container declares none |
-| `RESTARTS` | restart count. On podman it comes from systemd, since a quadlet restart recreates the container |
+| `RESTARTS` | restart count. On podman it comes from systemd, since a quadlet restart recreates the container; `unknown` when systemd did not report it |
 | `AGE`, `IMAGE` | how long it has run, and the image reference it is running |
 
 On kubernetes the Deployment's replica counts and the Service follow the table.
@@ -522,7 +522,7 @@ the `application` and `all` views only; with `container` they are a usage error.
 | `-d`, `--details` | add the enrichment lines below. Costs one sampling call (`kubectl top`, `docker stats`), and four more actuator calls and a `java -version` inside each instance; kubernetes needs a metrics API |
 | `--all` | report every instance found by any of three keys together: the label `app.kubernetes.io/managed-by=solmq-conn-util` stamped at deploy, a part of the default instance name (`connector`), or the image's own name `solace-pubsub-connector-ibmmq` (last path element, no tag or digest): every namespace on kubernetes (a `NAMESPACE` column appears when they span several), every container on docker/podman, stopped ones included. If listing every namespace is refused it warns and looks in the env file's namespace. Needs no `env.yaml` but still a `--platform`. Not with `--pod`/`--container` |
 | `-w`, `--watch` | re-render every 5s until Ctrl-C (exit 0); the 5s is the pause after each refresh, so a slow collection never shortens it. The previous report stays on screen while the next one is collected. On a terminal the screen is redrawn under an `Every 5s: ...` header; when stdout is not a terminal each refresh is appended under a `=== <time> ===` line, with no escape bytes. Every refresh is a whole report with its own summary, and the watch ends with 0 whatever the rows said. A refresh that fails is reported on stderr as a `[warn]` row naming the retry, and the next one still runs. The install prompt is asked at most once. Not with `--verbose` |
-| `--output json` | one document on stdout, notes on stderr. Fields are a compatibility contract under `schemaVersion`; empty fields are omitted. The rows and the summary are not printed, but the exit code still follows the `[fail]` rows the table would have shown. Not with `--watch` |
+| `--output json` | one document on stdout, notes on stderr. Fields are a compatibility contract under `schemaVersion` (2: a podman instance's `restarts` is left out when systemd did not report it); empty fields are omitted. The rows and the summary are not printed, but the exit code still follows the `[fail]` rows the table would have shown. Not with `--watch` |
 | `-v`, `--verbose` | one `::` step line per engine call on stderr, with its elapsed time in the text, instead of the spinner. Printed whether or not stderr is a terminal. With `--watch` it is a usage error (exit 2): the redraw owns the screen, so it would have no effect |
 | `--pod`, `--container` | limit to these instances, by name or by index into the listed (alphabetical) order; repeatable |
 | `--namespace` | kubernetes namespace (default: the deployment's) |
@@ -542,7 +542,7 @@ the `application` and `all` views only; with `container` they are a usage error.
 
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "platform": "kubernetes",
   "namespace": "prod",
   "workload": { "deployment": "solmq-connector", "ready": 1, "desired": 2, "upToDate": 2, "available": 1 },

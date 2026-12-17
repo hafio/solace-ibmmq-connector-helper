@@ -135,7 +135,7 @@ func containerLevel(kube bool, c *Container) output.Level {
 		switch {
 		case !kube && c.Health == "unhealthy":
 			return output.LevelFail
-		case !kube && c.Health == "starting", kube && c.Ready == "no", c.Restarts > 0:
+		case !kube && c.Health == "starting", kube && c.Ready == "no", c.Restarts != nil && *c.Restarts > 0:
 			return output.LevelWarn
 		}
 		return output.LevelOK
@@ -260,7 +260,7 @@ func containerSection(r Report, level Level) []Node {
 		} else {
 			cells = append(cells, c.Health)
 		}
-		cells = append(cells, strconv.Itoa(c.Restarts), c.Age)
+		cells = append(cells, restartsCell(c), c.Age)
 		if level == LevelDetails && kube {
 			cells = append(cells, c.Node)
 		}
@@ -341,6 +341,18 @@ func workloadRows(w *Workload) []Node {
 	return out
 }
 
+// restartsUnknown is what a restart count that was not reported reads as: the table cell
+// says unknown, the detail row all of this.
+const restartsUnknown = "(unknown: systemd did not report NRestarts)"
+
+// restartsCell is the RESTARTS cell: the count, or unknown when none was reported.
+func restartsCell(c *Container) string {
+	if c.Restarts == nil {
+		return "unknown"
+	}
+	return strconv.Itoa(*c.Restarts)
+}
+
 // containerDetail is the per-instance group the details level adds under the table: the
 // facts that do not fit a column, each dropped when it was not collected. An instance with
 // nothing extra to say has no group at all.
@@ -352,8 +364,11 @@ func containerDetail(inst Instance) *Node {
 	var b kvBuilder
 	b.add("digest", c.Digest)
 	b.add("started", c.StartedAt)
-	if c.RestartSource != "" {
-		b.add("restarts", strconv.Itoa(c.Restarts)+" (from "+c.RestartSource+")")
+	switch {
+	case c.Restarts == nil:
+		b.add("restarts", restartsUnknown)
+	case c.RestartSource != "":
+		b.add("restarts", strconv.Itoa(*c.Restarts)+" (from "+c.RestartSource+")")
 	}
 	b.add("cpu", resourceLine(c.CPU))
 	b.add("memory", resourceLine(c.Memory))

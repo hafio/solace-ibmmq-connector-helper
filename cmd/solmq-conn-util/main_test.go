@@ -5312,32 +5312,93 @@ func TestStatusPodmanRestartCountComesFromSystemd(t *testing.T) {
 	}
 }
 
-// TestStatusPodmanRestartCountFallsBackWhenSystemdCannotAnswer covers a
-// container systemd knows nothing about (not quadlet-managed, or no systemd on
-// the host): the container's own counter stays, and nothing fails.
-func TestStatusPodmanRestartCountFallsBackWhenSystemdCannotAnswer(t *testing.T) {
+// TestStatusPodmanRestartCountIsUnknownWhenSystemdCannotAnswer covers a unit systemd
+// does not report on (not quadlet-managed, or no systemd on the host): the container's
+// own 0 would read as "never restarted", so the count is unknown -- `unknown` in the
+// table, a detail row saying systemd did not report it, no `restarts` field in the JSON
+// -- and nothing fails.
+func TestStatusPodmanRestartCountIsUnknownWhenSystemdCannotAnswer(t *testing.T) {
 	podmanInspect := `[{"Name":"solmq-connector","State":{"Status":"running","StartedAt":"2026-08-18T04:12:07Z"},
 	  "RestartCount":3,"Config":{"Image":"solace/x:2.14.1"},"HostConfig":{}}]`
-	q := &queueRunner{resp: []queuedResp{
-		{"", nil},
-		{podmanInspect, nil},
-		{"", fmt.Errorf("systemctl: not found")},
-	}}
-	var code int
-	stdout := captureStdout(t, func() {
-		code = dispatch([]string{"status", "container", "--platform", "podman", "--container", "solmq-connector"}, testApp(q))
-	})
+	run := func(extra ...string) (int, string) {
+		q := &queueRunner{resp: []queuedResp{
+			{"", nil},
+			{podmanInspect, nil},
+			{"", fmt.Errorf("systemctl: not found")},
+			{"", nil},
+		}}
+		var code int
+		stdout := captureStdout(t, func() {
+			code = dispatch(append([]string{"status", "container", "--platform", "podman", "--container", "solmq-connector"}, extra...), testApp(q))
+		})
+		return code, stdout
+	}
+	code, stdout := run()
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if !strings.Contains(stdout, "3") {
-		t.Errorf("the container's own count should remain, got:\n%s", stdout)
+	if !strings.Contains(stdout, "unknown") || strings.Contains(stdout, "[warn]") {
+		t.Errorf("the count should read unknown and never [warn], got:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "|3|") || strings.Contains(stdout, " 3 ") {
+		t.Errorf("podman's own count must not stand in for systemd's, got:\n%s", stdout)
 	}
 	// This fixture declares no healthcheck, which is what a container created
 	// before the quadlet carried HealthCmd looks like: the column has to fall
 	// back rather than show an empty cell.
 	if !strings.Contains(stdout, statusreport.NotApplicable) {
 		t.Errorf("a container with no healthcheck should read %q, got:\n%s", statusreport.NotApplicable, stdout)
+	}
+	code, doc := run("--output", "json")
+	if code != 0 || strings.Contains(doc, `"restarts"`) || !strings.Contains(doc, `"schemaVersion": 2`) {
+		t.Errorf("the JSON leaves restarts out (schemaVersion 2): exit=%d\n%s", code, doc)
+	}
+}
+
+// TestStatusAllKeepsTheEnginesCountForAContainerTheEnvFileDoesNotName: --all lists
+// containers that are not the deployment's, and systemd saying nothing about one of those
+// is no reason to call its count unknown.
+func TestStatusAllKeepsTheEnginesCountForAContainerTheEnvFileDoesNotName(t *testing.T) {
+	c := &statusCollector{platform: validate.PlatformPodman, opts: statusOpts{all: true},
+		env: &spec.Env{Podman: &spec.Podman{Name: "mine"}}, host: ordinaryHost()}
+	three, one := 3, 1
+	rep := &statusreport.Report{Instances: []statusreport.Instance{
+		{Name: "mine", Container: &statusreport.Container{Restarts: &one}},
+		{Name: "other", Container: &statusreport.Container{Restarts: &three}},
+		{Name: "noengine"},
+	}}
+	c.r = &queueRunner{resp: []queuedResp{{"", fmt.Errorf("systemctl: not found")}, {"", fmt.Errorf("systemctl: not found")}}}
+	c.applyPodmanRestarts(rep)
+	if rep.Instances[0].Container.Restarts != nil {
+		t.Errorf("the deployment's own instance is unknown, got %d", *rep.Instances[0].Container.Restarts)
+	}
+	if got := rep.Instances[1].Container.Restarts; got == nil || *got != 3 {
+		t.Errorf("another container --all lists keeps the engine's count, got %v", got)
+	}
+}
+
+// TestStatusPodmanRestartCountIsUnknownWhenTheScopeIsRefused: podman.rootful on a
+// host that is not root refuses the quadlet scope, so systemd is never asked and the
+// deployment's own instance has no count; an instance with no container facts is left as
+// it is.
+func TestStatusPodmanRestartCountIsUnknownWhenTheScopeIsRefused(t *testing.T) {
+	q := &queueRunner{}
+	c := &statusCollector{platform: validate.PlatformPodman, r: q, host: ordinaryHost(),
+		env: &spec.Env{Podman: &spec.Podman{Name: "mine", Rootful: true}}}
+	two := 2
+	rep := &statusreport.Report{Instances: []statusreport.Instance{
+		{Name: "mine", Container: &statusreport.Container{Restarts: &two}},
+		{Name: "noengine"},
+	}}
+	c.applyPodmanRestarts(rep)
+	if rep.Instances[0].Container.Restarts != nil || rep.Instances[0].Container.RestartSource != "" {
+		t.Errorf("a refused scope leaves the count unknown, got %v", rep.Instances[0].Container.Restarts)
+	}
+	if rep.Instances[1].Container != nil {
+		t.Error("an instance with no container facts stays as it is")
+	}
+	if len(q.calls) != 0 {
+		t.Errorf("systemd must not be asked without a scope, got %v", q.calls)
 	}
 }
 
