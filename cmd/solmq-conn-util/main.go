@@ -22,13 +22,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hafio/go-deploy-utility/abbrev"
 	"github.com/hafio/go-deploy-utility/confirm"
@@ -39,6 +40,7 @@ import (
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/notice"
+	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/podman"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 	"github.com/hafio/go-deploy-utility/systemd"
@@ -183,6 +185,10 @@ type app struct {
 	// unpinnable.
 	progressFrameRate time.Duration
 	now               func() time.Time
+	// stdout and stderr are the writers the printing sinks (print.go) write to. Functions, read
+	// at call time, so a test that swaps os.Stdout or os.Stderr is still heard.
+	stdout func() io.Writer
+	stderr func() io.Writer
 }
 
 // liveApp is the production app: the real runner, the machine's own host facts,
@@ -198,6 +204,8 @@ func liveApp() app {
 
 		progressFrameRate: 120 * time.Millisecond,
 		now:               time.Now,
+		stdout:            func() io.Writer { return os.Stdout },
+		stderr:            func() io.Writer { return os.Stderr },
 	}
 }
 
@@ -219,7 +227,7 @@ func bg() context.Context { return context.Background() }
 // other fails that test rather than drifting silently (see task 2's
 // examples-default-dir drift for what this class of bug looks like).
 var verbHandlers = map[string]func(args []string, a app) int{
-	"generate":      func(args []string, a app) int { return runGenerate(args, a.prompter) },
+	"generate":      func(args []string, a app) int { return runGenerate(args, a) },
 	"deploy":        func(args []string, a app) int { return runAction(runner.ActionDeploy, args, a) },
 	"remove":        func(args []string, a app) int { return runAction(runner.ActionRemove, args, a) },
 	"start":         func(args []string, a app) int { return runLifecycle(runner.ActionStart, args, a) },
@@ -228,12 +236,12 @@ var verbHandlers = map[string]func(args []string, a app) int{
 	"status":        func(args []string, a app) int { return runStatus(args, a) },
 	"logs":          func(args []string, a app) int { return runLogs(args, a) },
 	"cli":           func(args []string, a app) int { return runShell(args, a) },
-	"version":       func(args []string, a app) int { return actVersion() },
+	"version":       func(args []string, a app) int { return actVersion(args, a) },
 	"validate":      func(args []string, a app) int { return runValidate(args, a) },
-	"examples":      func(args []string, a app) int { return runExamples(args) },
-	"download":      func(args []string, a app) int { return runDownload(args, a.download) },
-	"auto-complete": func(args []string, a app) int { return runAutoComplete(args) },
-	"help":          func(args []string, a app) int { return runHelp(args) },
+	"examples":      func(args []string, a app) int { return runExamples(args, a) },
+	"download":      func(args []string, a app) int { return runDownload(args, a) },
+	"auto-complete": func(args []string, a app) int { return runAutoComplete(args, a) },
+	"help":          func(args []string, a app) int { return runHelp(args, a) },
 }
 
 // commandAbbrev is cliVerbs (Name and Aliases in commands.go) as the shared
@@ -267,18 +275,18 @@ func resolveVerb(name string) string {
 // resolved name.
 func dispatch(args []string, a app) int {
 	if len(args) == 0 {
-		usage(os.Stderr)
+		usage(a.errw())
 		return exitcode.Usage
 	}
 	if args[0] == "-h" || args[0] == "--help" {
-		usage(os.Stdout)
+		usage(a.outw())
 		return exitcode.OK
 	}
 	verb := resolveVerb(args[0])
 	h, ok := verbHandlers[verb]
 	if !ok {
-		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", args[0])
-		usage(os.Stderr)
+		a.progress().Fail("unknown command %q", args[0])
+		usage(a.errw())
 		return exitcode.Usage
 	}
 	// `<command> -h` straight after the verb prints that command's own page --
@@ -286,7 +294,7 @@ func dispatch(args []string, a app) int {
 	// (version, help). A -h later among the arguments reaches the same page
 	// through the flag parser; see flagExit.
 	if len(args) > 1 && (args[1] == "-h" || args[1] == "--help") {
-		fmt.Fprint(os.Stdout, verbUsage(verb))
+		fmt.Fprint(a.outw(), verbUsage(verb))
 		return exitcode.OK
 	}
 	return h(args[1:], a)
@@ -301,18 +309,21 @@ func dispatch(args []string, a app) int {
 // verbHandlers entry, and consulting the map it lives in would be an
 // initialization cycle. TestDispatchHandlersMatchModel keeps the two sets
 // equal, so the answer is the same either way.
-func runHelp(args []string) int {
+func runHelp(args []string, a app) int {
 	if len(args) == 0 {
-		usage(os.Stdout)
+		usage(a.outw())
 		return exitcode.OK
+	}
+	if len(args) > 1 {
+		return a.usageMsg("help", "help takes one command name, got %d words; run 'solmq-conn-util help' for the list", len(args))
 	}
 	page := verbUsage(resolveVerb(args[0]))
 	if page == "" {
-		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", args[0])
-		usage(os.Stderr)
+		a.progress().Fail("unknown command %q", args[0])
+		usage(a.errw())
 		return exitcode.Usage
 	}
-	fmt.Fprint(os.Stdout, page)
+	fmt.Fprint(a.outw(), page)
 	return exitcode.OK
 }
 
@@ -324,20 +335,24 @@ func runHelp(args []string) int {
 func verbFlagSet(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.Usage = func() {}
+	// The flag package's own message goes nowhere: flagExit prints the parse error as a
+	// [fail] row, so it carries a tag and is printed once.
+	fs.SetOutput(io.Discard)
 	return fs
 }
 
 // flagExit routes a flag-parse failure. -h/--help is a request, not a mistake:
 // the verb's own page goes to stdout and the exit is 0. Anything else is a
-// usage error -- the flag package has already said what was wrong on stderr,
-// so one hint naming the help page follows it, rather than a page nobody asked
-// for scrolling the error away.
-func flagExit(verb string, err error) int {
+// usage error -- a [fail] row says what was wrong, and one hint naming the help
+// page follows it, rather than a page nobody asked for scrolling the error away.
+func (a *app) flagExit(verb string, err error) int {
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprint(os.Stdout, verbUsage(verb))
+		fmt.Fprint(a.outw(), verbUsage(verb))
 		return exitcode.OK
 	}
-	fmt.Fprintf(os.Stderr, "run 'solmq-conn-util help %s' for its arguments and flags\n", verb)
+	a.failUsage(verb, err)
+	s := a.progress()
+	s.Info("run 'solmq-conn-util help %s' for its arguments and flags", verb)
 	return exitcode.Usage
 }
 
@@ -405,7 +420,7 @@ func wantList(names []string) string {
 // cliVerbs -- kubernetes/docker/podman are no longer positional, see
 // platformGenerators) to its renderer, so runGenerate's accepted set can
 // never drift from the model -- see TestDispatchHandlersMatchModel.
-var genTargets = map[string]func(envPath, out string) int{
+var genTargets = map[string]func(a app, envPath, out string) int{
 	tgtConfig: genConfig,
 }
 
@@ -413,7 +428,7 @@ var genTargets = map[string]func(envPath, out string) int{
 // falls back to when no positional target is given: the resolved platform's
 // artifacts instead of application.yml. Gated against platformNames by
 // TestPlatformMapsCoverThreeNames.
-var platformGenerators = map[string]func(envPath, out string) int{
+var platformGenerators = map[string]func(a app, envPath, out string) int{
 	tgtKubernetes: genKubernetes,
 	tgtDocker:     genDocker,
 	tgtPodman:     genPodman,
@@ -425,91 +440,97 @@ var platformGenerators = map[string]func(envPath, out string) int{
 // that platform's artifacts. A positional naming an old-grammar platform
 // (generate kubernetes, ...) is rejected with a hint at --platform instead of
 // being resolved, per platformResolutionDetail in commands.go.
-func runGenerate(args []string, p *confirm.Prompter) int {
+func runGenerate(args []string, a app) int {
 	fs := verbFlagSet("generate")
 	env := envFlag(fs)
 	out := outFlag(fs)
 	platform := platformFlag(fs)
 	pos, err := collectFlagsAndDirs(fs, args)
 	if err != nil {
-		return flagExit("generate", err)
+		return a.flagExit("generate", err)
 	}
 	if len(pos) > 0 {
 		// Through resolveTarget, so the modeled short spelling (`cfg`) reaches the
 		// same branch as the canonical word, the way status resolves its own target.
 		switch {
 		case resolveTarget("generate", pos[0]) == tgtConfig:
-			return genConfig(*env, *out)
+			if len(pos) > 1 {
+				return a.usageMsg("generate", "unexpected argument %q after %s", pos[1], pos[0])
+			}
+			return genConfig(a, *env, *out)
 		case contains(platformNames, pos[0]):
-			fmt.Fprintf(os.Stderr, "generate: %q is no longer a positional target; pass --platform %s instead\n", pos[0], pos[0])
-			fmt.Fprint(os.Stderr, verbUsage("generate"))
-			return exitcode.Usage
+			return a.usagePage("generate", "%q is no longer a positional target; pass --platform %s instead", pos[0], pos[0])
 		default:
-			fmt.Fprintf(os.Stderr, "generate: unknown target %q (want %s)\n", pos[0], wantList(append(targetNames("generate"), platformNames...)))
-			return exitcode.Usage
+			return a.usageMsg("generate", "unknown target %q (want %s)", pos[0], wantList(append(targetNames("generate"), platformNames...)))
 		}
+	}
+	if *out != "" {
+		a.progress().Step("env file: %s", *env)
 	}
 	e, lerr := loadEnvFile(*env)
 	if lerr != nil {
-		return usageExit(lerr)
+		return a.failUsage("generate", lerr)
 	}
-	platformName, perr := resolvePlatform(*platform, presentPlatforms(e), true, p)
+	platformName, perr := a.resolvePlatform(*platform, presentPlatforms(e), true, *out != "")
 	if perr != nil {
-		return usageExit(perr)
+		return a.failUsage("generate", perr)
 	}
-	return platformGenerators[platformName](*env, *out)
+	return platformGenerators[platformName](a, *env, *out)
 }
 
-func genConfig(envPath, out string) int {
+func genConfig(a app, envPath, out string) int {
+	if out != "" {
+		a.progress().Step("env file: %s", envPath)
+	}
 	req, _, envDir, err := loadEnv(envPath)
 	if err != nil {
-		return usageExit(err)
+		return a.failUsage("generate config", err)
 	}
 	doc, errs, warns := gen.Config(req, resolver(envDir))
-	printWarnings(warns)
+	a.printWarnings(warns)
 	if len(errs) > 0 {
-		return failFast(errs) // config: stop at the first error
+		return a.failUsage("generate config", issueErr(errs)) // config: stop at the first error
 	}
-	return emit(out, doc)
+	return a.emit("generate config", out, doc)
 }
 
-func genKubernetes(envPath, out string) int {
+func genKubernetes(a app, envPath, out string) int {
 	req, _, envDir, err := loadEnv(envPath)
 	if err != nil {
-		return usageExit(err)
+		return a.failUsage("generate kubernetes", err)
 	}
 	manifest, errs, warns := gen.GenerateKubernetes(req, resolver(envDir), gen.KubeOpts{Version: version})
-	printWarnings(warns)
+	a.printWarnings(warns)
 	if len(errs) > 0 {
-		return failFast(errs)
+		return a.failUsage("generate kubernetes", issueErr(errs))
 	}
-	return emit(out, manifest)
+	return a.emit("generate kubernetes", out, manifest)
 }
 
-func genDocker(envPath, out string) int {
+func genDocker(a app, envPath, out string) int {
 	req, _, envDir, err := loadEnv(envPath)
 	if err != nil {
-		return usageExit(err)
+		return a.failUsage("generate docker", err)
 	}
 	plan, errs, warns := gen.GenerateDocker(req, resolver(envDir))
-	printWarnings(warns)
+	a.printWarnings(warns)
 	if len(errs) > 0 {
-		return failFast(errs)
+		return a.failUsage("generate docker", issueErr(errs))
 	}
-	return emit(out, plan.Compose)
+	return a.emit("generate docker", out, plan.Compose)
 }
 
-func genPodman(envPath, out string) int {
+func genPodman(a app, envPath, out string) int {
 	req, _, envDir, err := loadEnv(envPath)
 	if err != nil {
-		return usageExit(err)
+		return a.failUsage("generate podman", err)
 	}
 	plan, errs, warns := gen.GeneratePodman(req, resolver(envDir))
-	printWarnings(warns)
+	a.printWarnings(warns)
 	if len(errs) > 0 {
-		return failFast(errs)
+		return a.failUsage("generate podman", issueErr(errs))
 	}
-	return emit(out, plan.Unit.Content)
+	return a.emit("generate podman", out, plan.Unit.Content)
 }
 
 // ---- deploy / remove ---------------------------------------------------------
@@ -539,6 +560,9 @@ type actionOpts struct {
 	// question read the prompter.
 	host     hostFacts
 	prompter *confirm.Prompter
+	// a is the run's app, for the writers the printing sinks use (print.go). The zero value
+	// prints to the process's own stderr and stdout.
+	a app
 }
 
 // actTargets maps each of platformNames to its deploy implementation, and
@@ -578,42 +602,40 @@ func runAction(action string, args []string, a app) int {
 	}
 	pos, err := collectFlagsAndDirs(fs, args)
 	if err != nil {
-		return flagExit(action, err)
+		return a.flagExit(action, err)
 	}
 	if len(pos) > 0 {
 		if contains(platformNames, pos[0]) {
-			fmt.Fprintf(os.Stderr, "%s: %q is no longer a positional platform; pass --platform %s instead\n", action, pos[0], pos[0])
-			fmt.Fprint(os.Stderr, verbUsage(action))
-			return exitcode.Usage
+			return a.usagePage(action, "%q is no longer a positional platform; pass --platform %s instead", pos[0], pos[0])
 		}
-		fmt.Fprintf(os.Stderr, "%s: unexpected argument %q (the platform is now selected with --platform)\n", action, pos[0])
-		return exitcode.Usage
+		return a.usageMsg(action, "unexpected argument %q (the platform is now selected with --platform)", pos[0])
 	}
+	a.progress().Step("env file: %s", *env)
 	e, lerr := loadEnvFile(*env)
 	if lerr != nil {
-		return usageExit(lerr)
+		return a.failUsage(action, lerr)
 	}
-	platformName, perr := resolvePlatform(*platform, presentPlatforms(e), true, a.prompter)
+	platformName, perr := a.resolvePlatform(*platform, presentPlatforms(e), true, true)
 	if perr != nil {
-		return usageExit(perr)
+		return a.failUsage(action, perr)
 	}
 	// A flag that would do nothing is refused, as solace-util refuses it: a
 	// kubernetes deploy asks nothing, so there is no question for it to answer.
 	if action == runner.ActionDeploy && platformName == validate.PlatformKubernetes && *noPrompt {
-		return usageExit(fmt.Errorf("%s has no effect on a kubernetes deploy, which asks nothing (kubectl apply and the rollout decide); leave it off", noPromptFlagName))
+		return a.failUsage(action+" "+platformName, fmt.Errorf("%s has no effect on a kubernetes deploy, which asks nothing (kubectl apply and the rollout decide); leave it off", noPromptFlagName))
 	}
 	// Likewise a flag that would do nothing: only kubernetes has a namespace to delete.
 	if *delNS && platformName != validate.PlatformKubernetes {
-		return usageExit(fmt.Errorf("%s has no effect on a %s remove, which has no namespace to delete; leave it off", deleteNamespaceFlagName, platformName))
+		return a.failUsage(action+" "+platformName, fmt.Errorf("%s has no effect on a %s remove, which has no namespace to delete; leave it off", deleteNamespaceFlagName, platformName))
 	}
 	// Which program each client runs, when it is not the standard one: said once, before
 	// the first client runs.
-	noteClients(platformName, e)
+	a.noteClients(platformName, e)
 	// What remove reads from the file is held before the question, so a file
 	// it would refuse is refused without asking (checkRemoveNames).
 	if action == runner.ActionRemove {
 		if err := checkRemoveNames(platformName, e); err != nil {
-			return usageExitEach(err)
+			return a.failUsage(action+" "+platformName, err)
 		}
 	}
 	// The one destructive verb asks before it acts, and asks here -- ahead of
@@ -622,13 +644,12 @@ func runAction(action string, args []string, a app) int {
 	if action == runner.ActionRemove && !*noPrompt {
 		ok, cerr := confirmRemove(a.prompter, platformName, removeTarget(platformName, e))
 		if cerr != nil {
-			return errExit(cerr)
+			return a.fail(action+" "+platformName, cerr)
 		}
 		if !ok {
 			// Declining is an answer, not a failure -- the same reasoning
 			// watchStatus records for a deliberate Ctrl-C.
-			fmt.Fprintln(os.Stderr, "remove: cancelled")
-			return exitcode.OK
+			return a.declined()
 		}
 	}
 	opts := actionOpts{
@@ -638,6 +659,7 @@ func runAction(action string, args []string, a app) int {
 		deleteNamespace: *delNS,
 		host:            a.host,
 		prompter:        a.prompter,
+		a:               a,
 	}
 	if action == runner.ActionRemove {
 		return removeTargets[platformName](opts, e, a.r)
@@ -648,10 +670,11 @@ func runAction(action string, args []string, a app) int {
 // preflight runs the read-only probes before any generate-write or mutating exec: the
 // engine's info on docker and podman (cc), and on kubernetes each of probes
 // (runner.KubernetesProbes) through kc, the writes the command is about to make, the first
-// refusal stopping it. On failure it reports what out holds (nil is none) and the error,
-// which already says what to do, and the caller must stop without writing or executing
-// anything further. kc is nil off kubernetes and cc is nil on it.
-func preflight(action, platform string, kc *kube.Client, cc *containercli.Client, probes []rbac.Probe, out *capture) (code int, ok bool) {
+// refusal stopping it. On failure it prints the closing line with the error, which already
+// says what to do, and the caller must stop without writing or executing anything further.
+// What the clients wrote already showed as it happened. kc is nil off kubernetes and cc is nil
+// on it.
+func (a *app) preflight(action, platform string, kc *kube.Client, cc *containercli.Client, probes []rbac.Probe) (code int, ok bool) {
 	var err error
 	if platform == validate.PlatformKubernetes {
 		for _, p := range probes {
@@ -664,11 +687,7 @@ func preflight(action, platform string, kc *kube.Client, cc *containercli.Client
 		_, err = cc.Info(bg())
 	}
 	if err != nil {
-		text := ""
-		if out != nil {
-			text = out.String()
-		}
-		return report(action, platform, text, err), false
+		return a.finish(action+" "+platform, err), false
 	}
 	return exitcode.OK, true
 }
@@ -677,21 +696,21 @@ func preflight(action, platform string, kc *kube.Client, cc *containercli.Client
 // check on docker and podman, nothing on kubernetes, which asks for no permission
 // ahead of a read (runner.KubernetesProbes). It reports whether a probe ran, so a
 // caller announces its step only when there is a call behind it.
-func preflightRead(action, platform string, kc *kube.Client, cc *containercli.Client, out *capture) (code int, ok bool) {
+func (a *app) preflightRead(action, platform string, kc *kube.Client, cc *containercli.Client) (code int, ok bool) {
 	if platform == validate.PlatformKubernetes {
 		return exitcode.OK, true
 	}
-	return preflight(action, platform, kc, cc, nil, out)
+	return a.preflight(action, platform, kc, cc, nil)
 }
 
 func actKubernetes(o actionOpts, r gdurunner.Runner) int {
 	action, envPath := o.action, o.envPath
 	req, e, envDir, err := loadEnv(envPath)
 	if err != nil {
-		return usageExit(err)
+		return o.a.failUsage(action+" "+tgtKubernetes, err)
 	}
 	if e.Kubernetes == nil {
-		return usageExit(fmt.Errorf("env.yaml has no kubernetes: section to %s", action))
+		return o.a.failUsage(action+" "+tgtKubernetes, fmt.Errorf("env.yaml has no kubernetes: section to %s", action))
 	}
 	// A deploy renders without the Namespace document (OmitNamespace):
 	// ensureNamespace creates it, and only when it is absent.
@@ -699,67 +718,67 @@ func actKubernetes(o actionOpts, r gdurunner.Runner) int {
 	var written []nsgate.Object
 	res := resolver(envDir)
 	manifest, errs, warns := gen.GenerateKubernetes(req, res, gen.KubeOpts{OmitNamespace: true, Written: &written, Probes: &probes, Version: version})
-	printWarnings(warns)
+	o.a.printWarnings(warns)
 	if len(errs) > 0 {
-		return failFast(errs)
+		return o.a.failUsage(action+" "+tgtKubernetes, issueErr(errs))
 	}
 	k := e.Kubernetes
 	ns := k.Namespace
-	out := &capture{}
+	out := o.a.capture()
 	kc, cerr := newKube(r, k, out)
 	if cerr != nil {
-		return errExit(cerr)
+		return o.a.fail(action+" "+tgtKubernetes, cerr)
 	}
 	// Every probe of the command runs before its first write, the first refusal
 	// stopping it: the kinds the manifest writes, and persistentvolumes (cluster
 	// scoped) for the libs claim's volume.
 	kprobes, kerr := runner.KubernetesProbes(action, ns, written, k.LibsPVCName() != "")
 	if kerr != nil {
-		return errExit(kerr)
+		return o.a.fail(action+" "+tgtKubernetes, kerr)
 	}
-	if code, ok := preflight(action, validate.PlatformKubernetes, kc, nil, kprobes, out); !ok {
+	if code, ok := o.a.preflight(action, validate.PlatformKubernetes, kc, nil, kprobes); !ok {
 		return code
 	}
 	if len(probes) > 0 {
 		perrs, pwarns := probeOperatorSecrets(kc.With(nil, nil), k, probes)
 		for _, w := range pwarns {
-			fmt.Fprintln(os.Stderr, "warning:", w)
+			o.a.progress().Warn("%s", w)
 		}
 		if len(perrs) > 0 {
-			return failAll(perrs)
+			return o.a.fail(action+" "+tgtKubernetes, errors.Join(perrs...))
 		}
 	}
-	if code, ok := ensureNamespace(kc, ns, out); !ok {
+	if code, ok := o.a.ensureNamespace(kc, ns); !ok {
 		return code
 	}
 	_, rerr := kc.Apply(bg(), []byte(manifest))
-	warnIfPVUnchanged(out.String())
+	o.a.warnIfPVUnchanged(out.String())
 	if rerr == nil {
-		rerr = waitForRollout(kc, k, out)
+		rerr = o.a.waitForRollout(kc, k)
 	}
-	return report(action, tgtKubernetes, out.Take(), rerr)
+	return o.a.finish(action+" "+tgtKubernetes, rerr)
 }
 
 func actDocker(o actionOpts, r gdurunner.Runner) int {
 	action, envPath := o.action, o.envPath
 	req, e, envDir, err := loadEnv(envPath)
 	if err != nil {
-		return usageExit(err)
+		return o.a.failUsage(action+" "+tgtDocker, err)
 	}
 	if e.Docker == nil {
-		return usageExit(fmt.Errorf("env.yaml has no docker: section to %s", action))
+		return o.a.failUsage(action+" "+tgtDocker, fmt.Errorf("env.yaml has no docker: section to %s", action))
 	}
 	res := resolver(envDir)
 	plan, errs, warns := gen.GenerateDocker(req, res)
-	printWarnings(warns)
+	o.a.printWarnings(warns)
 	if len(errs) > 0 {
-		return failFast(errs)
+		return o.a.failUsage(action+" "+tgtDocker, issueErr(errs))
 	}
 	// Resolve before writing anything: an unset credential should fail with a
 	// named variable, not leave a compose file behind for a run that never began.
 	kvs, cerr := gen.ResolveCredentials(plan.Secrets, res)
 	if cerr != nil {
-		return usageExit(cerr)
+		return o.a.failUsage(action+" "+tgtDocker, cerr)
 	}
 	// docker bind-mounts the TLS stores and the libs jars, which the connector
 	// reads as its run-as identity with the host's own ids. The paths are the
@@ -768,29 +787,29 @@ func actDocker(o actionOpts, r gdurunner.Runner) int {
 	// with its remedy.
 	herrs, hwarns := dockerHostChecks(plan)
 	if len(herrs) > 0 {
-		return failAll(herrs)
+		return o.a.fail(action+" "+tgtDocker, errors.Join(herrs...))
 	}
 	for _, w := range hwarns {
-		fmt.Fprintln(os.Stderr, "warning:", w)
+		o.a.progress().Warn("%s", w)
 	}
 	// The created stores travel in the same environment, built and encoded by
 	// deploy, beside the digest of every selected store.
 	storeKVs, swarns, serr := gen.ResolveDockerStores(plan, res, gen.EnvVarMax(runtime.GOOS), runtime.GOOS)
-	printWarnings(swarns)
+	o.a.printWarnings(swarns)
 	if serr != nil {
-		return usageExit(serr)
+		return o.a.failUsage(action+" "+tgtDocker, serr)
 	}
-	out := &capture{}
+	out := o.a.capture()
 	dc, derr := newDocker(r, e.Docker, out)
 	if derr != nil {
-		return errExit(derr)
+		return o.a.fail(action+" "+tgtDocker, derr)
 	}
-	if code, ok := preflight(action, validate.PlatformDocker, nil, dc, nil, out); !ok {
+	if code, ok := o.a.preflight(action, validate.PlatformDocker, nil, dc, nil); !ok {
 		return code
 	}
 	if len(plan.Stores) > 0 {
 		if err := checkImageCommand(dc, plan.Image); err != nil {
-			return errExit(err)
+			return o.a.fail(action+" "+tgtDocker, err)
 		}
 	}
 	env := envPairs(append(kvs, storeKVs...))
@@ -811,7 +830,7 @@ func actDocker(o actionOpts, r gdurunner.Runner) int {
 	// `generate --platform docker -o` writes one (0600) for a hand-run compose.
 	_, rerr := dc.ComposeUp(bg(), containercli.ComposeOptions{
 		File: []byte(plan.Compose), Project: e.Docker.ProjectName, Dir: envDir, Env: env})
-	return report(action, tgtDocker, out.Take(), rerr)
+	return o.a.finish(action+" "+tgtDocker, rerr)
 }
 
 // confirmDockerRedeploy asks before a deploy that compose is about to answer by
@@ -829,7 +848,7 @@ func confirmDockerRedeploy(dc *containercli.Client, o actionOpts, d *spec.Docker
 	q := dc.With(nil, nil)
 	rows, _, err := q.List(bg(), containercli.ListOptions{RunningOnly: true})
 	if err != nil {
-		return errExit(err), false
+		return o.a.fail(o.action+" "+tgtDocker, err), false
 	}
 	if _, running := containercli.FindRow(rows, d.Name); !running {
 		return exitcode.OK, true
@@ -844,10 +863,10 @@ func confirmDockerRedeploy(dc *containercli.Client, o actionOpts, d *spec.Docker
 	approved, cerr := confirmRedeploy(o.prompter, o.noPrompt, fmt.Sprintf(
 		"container %s is running and its compose file or credentials changed (or cannot be compared), so compose will recreate it", d.Name))
 	if cerr != nil {
-		return errExit(cerr), false
+		return o.a.fail(o.action+" "+tgtDocker, cerr), false
 	}
 	if !approved {
-		return redeployCancelled(), false
+		return o.a.declined(), false
 	}
 	return exitcode.OK, true
 }
@@ -898,38 +917,38 @@ func actPodman(o actionOpts, r gdurunner.Runner) int {
 	action, envPath := o.action, o.envPath
 	req, e, envDir, err := loadEnv(envPath)
 	if err != nil {
-		return usageExit(err)
+		return o.a.failUsage(action+" "+tgtPodman, err)
 	}
 	if e.Podman == nil {
-		return usageExit(fmt.Errorf("env.yaml has no podman: section to %s", action))
+		return o.a.failUsage(action+" "+tgtPodman, fmt.Errorf("env.yaml has no podman: section to %s", action))
 	}
 	// The refusals from the rootless rule and the quadlet directory exit 2, a
 	// session that cannot be repaired exits 1: see runner.ResolveQuadletScope.
 	h := o.host
 	sc, serr := runner.ResolveQuadletScope(h.scope, e.Podman.Rootful)
 	if serr != nil {
-		return errExit(serr)
+		return o.a.fail(action+" "+tgtPodman, serr)
 	}
 	res := resolver(envDir)
 	plan, errs, warns := gen.GeneratePodman(req, res)
-	printWarnings(warns)
+	o.a.printWarnings(warns)
 	if len(errs) > 0 {
-		return failFast(errs)
+		return o.a.failUsage(action+" "+tgtPodman, issueErr(errs))
 	}
-	out := &capture{}
+	out := o.a.capture()
 	ec, eerr := newPodmanEngine(r, e.Podman, sc, out)
 	if eerr != nil {
-		return errExit(eerr)
+		return o.a.fail(action+" "+tgtPodman, eerr)
 	}
 	pc, perr := newPodman(r, e.Podman, sc, out)
 	if perr != nil {
-		return errExit(perr)
+		return o.a.fail(action+" "+tgtPodman, perr)
 	}
 	sd, derr := newSystemd(r, sc, out)
 	if derr != nil {
-		return errExit(derr)
+		return o.a.fail(action+" "+tgtPodman, derr)
 	}
-	if code, ok := preflight(action, validate.PlatformPodman, nil, ec, nil, out); !ok {
+	if code, ok := o.a.preflight(action, validate.PlatformPodman, nil, ec, nil); !ok {
 		return code
 	}
 	// Everything but libs.dir reaches the container from podman's secret store,
@@ -939,15 +958,15 @@ func actPodman(o actionOpts, r gdurunner.Runner) int {
 	// unit also needs the user's manager to outlive its login. Both are settled
 	// before anything is written.
 	if sc.UserMode && h.scope.Linux {
-		if err := ensureLinger(sd.With(nil, nil), sc, h); err != nil {
-			return errExit(err)
+		if err := o.a.ensureLinger(sd.With(nil, nil), sc, h); err != nil {
+			return o.a.fail(action+" "+tgtPodman, err)
 		}
 		if err := checkSubIDs(pc.With(nil, nil), e.Podman, plan.RunAs, h); err != nil {
-			return errExit(err)
+			return o.a.fail(action+" "+tgtPodman, err)
 		}
 	}
 	for _, w := range podmanHostChecks(plan, sc) {
-		fmt.Fprintln(os.Stderr, "warning:", w)
+		o.a.progress().Warn("%s", w)
 	}
 	// Before anything is created: a limit this host cannot honour would
 	// otherwise fail only when the unit starts, after its secrets are already
@@ -955,16 +974,16 @@ func actPodman(o actionOpts, r gdurunner.Runner) int {
 	// and the deploy goes on.
 	lerrs, lwarns := podmanLiveChecks(pc.With(nil, nil), e.Podman, e.ExtraHosts, sc, false)
 	for _, w := range lwarns {
-		fmt.Fprintln(os.Stderr, "warning:", w)
+		o.a.progress().Warn("%s", w)
 	}
 	if len(lerrs) > 0 {
-		return failAll(lerrs)
+		return o.a.fail(action+" "+tgtPodman, errors.Join(lerrs...))
 	}
 	return podmanDeploy(sc, plan, e.Podman, res, o, podmanClients{engine: ec, podman: pc, systemd: sd, out: out})
 }
 
 // podmanClients are the clients a podman deploy runs through, built over one capture
-// (out) that report prints.
+// (out) that shows what they write as it happens.
 type podmanClients struct {
 	engine  *containercli.Client
 	podman  *podman.Client
@@ -983,12 +1002,12 @@ func podmanDeploy(sc runner.QuadletScope, plan gen.PodmanPlan, p *spec.Podman, r
 	// references secrets that must already exist.
 	kvs, cerr := gen.ResolveCredentials(plan.Secrets, res)
 	if cerr != nil {
-		return usageExit(cerr)
+		return o.a.failUsage(o.action+" "+tgtPodman, cerr)
 	}
 	files, fwarns, ferr := gen.ResolvePodmanFiles(plan.Files, res)
-	printWarnings(fwarns)
+	o.a.printWarnings(fwarns)
 	if ferr != nil {
-		return usageExit(ferr)
+		return o.a.failUsage(o.action+" "+tgtPodman, ferr)
 	}
 	// Read before the new unit replaces it: what the last deploy mounted (nil when
 	// there is no unit yet), so the secrets this unit drops can be removed.
@@ -1083,11 +1102,11 @@ func podmanDeploy(sc runner.QuadletScope, plan gen.PodmanPlan, p *spec.Podman, r
 		return confirmRedeploy(o.prompter, o.noPrompt, fmt.Sprintf("%s is running and %s changed, so it will be restarted",
 			plan.Service, podmanChangeSummary(unitChanged, changed, runningDiffers)))
 	}
-	cancelled, err := runner.PodmanDeploy(bg(), c.systemd, c.out, []string{plan.Service}, changedFor, approve, write, verify, store)
+	cancelled, err := runner.PodmanDeploy(bg(), c.systemd, o.a.progress(), []string{plan.Service}, changedFor, approve, write, verify, store)
 	if cancelled {
-		return redeployCancelled()
+		return o.a.declined()
 	}
-	return report(runner.ActionDeploy, tgtPodman, c.out.Take(), err)
+	return o.a.finish(runner.ActionDeploy+" "+tgtPodman, err)
 }
 
 // podmanRunningChanged reports whether the running container name differs from the unit
@@ -1176,7 +1195,7 @@ func presentPlatforms(e *spec.Env) []string {
 // present: true for every caller except status with explicit --pod/--container
 // targets, which names its own targets and so needs no section to run
 // against them (see actStatus).
-func resolvePlatform(flagVal string, present []string, requireSection bool, p *confirm.Prompter) (string, error) {
+func (a *app) resolvePlatform(flagVal string, present []string, requireSection, announce bool) (string, error) {
 	if flagVal != "" {
 		// Resolved first so the section check, the messages below, and every
 		// caller see a canonical name -- an operator who typed an alias is told
@@ -1191,42 +1210,39 @@ func resolvePlatform(flagVal string, present []string, requireSection bool, p *c
 			}
 			return "", fmt.Errorf("--platform %s: env.yaml has no %s: section (present: %s)", flagVal, flagVal, strings.Join(present, ", "))
 		}
+		if announce {
+			a.progress().Step("platform: %s", flagVal)
+		}
 		return flagVal, nil
 	}
 	switch len(present) {
 	case 0:
 		return "", fmt.Errorf("env.yaml has no kubernetes:, docker:, or podman: section; pass --platform to select one")
 	case 1:
-		fmt.Fprintf(os.Stderr, "platform: %s (the only section present in env.yaml)\n", present[0])
+		a.progress().Step("platform: %s (the only section present in env.yaml)", present[0])
 		return present[0], nil
 	default:
-		return promptPlatformMenu(p, present)
+		chosen, err := a.promptPlatformMenu(present)
+		if err == nil && announce {
+			a.progress().Step("platform: %s", chosen)
+		}
+		return chosen, err
 	}
 }
 
 // promptPlatformMenu lists present as a numbered menu and reads the operator's
-// choice via the prompter p. A non-TTY refusal or an unanswered prompt is wrapped
-// with a --platform hint so the operator has an immediate next step instead of
-// a bare "not a terminal" error.
-func promptPlatformMenu(p *confirm.Prompter, present []string) (string, error) {
-	var b strings.Builder
-	b.WriteString("multiple platforms are configured in env.yaml; choose one:\n")
-	for i, p := range present {
-		fmt.Fprintf(&b, "  %d) %s\n", i+1, p)
-	}
-	b.WriteString("> ")
-	line, answered, err := p.ReadLine(b.String())
+// choice through the prompter's Choose. A non-TTY refusal, an unanswered prompt or a reply
+// that is no choice is wrapped with a --platform hint so the operator has an immediate next
+// step instead of a bare "not a terminal" error.
+func (a *app) promptPlatformMenu(present []string) (string, error) {
+	i, answered, err := a.prompter.Choose("multiple platforms are configured in env.yaml; choose one:", present)
 	if err == nil && !answered {
 		err = confirm.Unanswered()
 	}
 	if err != nil {
 		return "", fmt.Errorf("choosing a platform interactively: %w; pass --platform instead", err)
 	}
-	n, cerr := strconv.Atoi(line)
-	if cerr != nil || n < 1 || n > len(present) {
-		return "", fmt.Errorf("%q is not a valid choice (want 1-%d); pass --platform instead", line, len(present))
-	}
-	return present[n-1], nil
+	return present[i], nil
 }
 
 // platformFlag registers the shared --platform selector (generate/deploy/
@@ -1252,16 +1268,16 @@ func loadEnvFile(envPath string) (*spec.Env, error) {
 
 // ---- version ---------------------------------------------------------------
 
-// actVersion prints solmq-conn-util's own version (see the package-level
-// version var) plus the Go toolchain and OS/arch it was built with. It takes
-// no flags and always succeeds.
-func actVersion() int {
-	fmt.Println("solmq-conn-util", version, runtime.Version(), runtime.GOOS+"/"+runtime.GOARCH)
-	// The support statement goes under the version line, never into it: this
-	// is the output people paste into a problem report, and the first line is
-	// still the only thing a script needs to read.
-	for _, ln := range notice.Short() {
-		fmt.Println(ln)
+// actVersion prints notice.VersionBlock: solmq-conn-util's own version (see the package-level
+// version var), the Go toolchain and OS/arch it was built with on the first line, a blank line
+// and the support statement. It takes no flags and no words.
+func actVersion(args []string, a app) int {
+	if len(args) > 0 {
+		return a.usageMsg("version", "unexpected argument %q (it takes none)", args[0])
+	}
+	s := a.results()
+	for _, ln := range notice.VersionBlock("solmq-conn-util", version) {
+		s.Line("%s", ln)
 	}
 	return exitcode.OK
 }
@@ -1271,34 +1287,116 @@ func actVersion() int {
 func runValidate(args []string, a app) int {
 	fs := verbFlagSet("validate")
 	env := envFlag(fs)
-	if _, err := collectFlagsAndDirs(fs, args); err != nil {
-		return flagExit("validate", err)
+	pos, err := collectFlagsAndDirs(fs, args)
+	if err != nil {
+		return a.flagExit("validate", err)
+	}
+	if len(pos) > 0 {
+		return a.usageMsg("validate", "unexpected argument %q (the env file is chosen with -e)", pos[0])
 	}
 	req, e, envDir, lerr := loadEnv(*env)
 	if lerr != nil {
-		return usageExit(lerr)
+		return a.failUsage("validate", lerr)
 	}
 	res := resolver(envDir)
 	verrs, warns := gen.Validate(req, res)
-	eerrs, herrs, hwarns := hostChecks(req, e, res, a.r, a.host)
-	nverr := len(verrs) + len(eerrs)
-	errs, warns := append(append(verrs, eerrs...), herrs...), append(warns, hwarns...)
-	printWarnings(warns)
-	if len(errs) > 0 {
-		for _, e := range errs { // validate: report every error
-			fmt.Fprintln(os.Stderr, "error:", e.String())
+	hosts := hostChecks(req, e, res, a.r, a.host)
+
+	// One row per check, keyed by what was checked: the env file, the workflows, and the host
+	// of each container section the file has. A check that found something prints a row for
+	// each problem in place of its [ ok ] row.
+	var rows []validateRow
+	envName := req.Env.Name
+	issueRows := func(key string, errs, warns []gen.Issue) []validateRow {
+		var out []validateRow
+		for _, i := range errs {
+			out = append(out, validateRow{output.LevelFail, key, i.Msg})
 		}
-		fmt.Fprintf(os.Stderr, "\n%d error(s)\n", len(errs))
-		// A problem in what env.yaml and the workflows say is a usage error; a
-		// host that is not ready for a deploy that would otherwise generate is
-		// a failure, the same as the deploy's own host check.
-		if nverr > 0 {
-			return exitcode.Usage
+		for _, i := range warns {
+			out = append(out, validateRow{output.LevelWarn, key, i.Msg})
 		}
-		return exitcode.Failure
+		return out
 	}
-	fmt.Fprintln(os.Stderr, "ok: no errors")
-	return exitcode.OK
+	pick := func(list []gen.Issue, env bool) (in []gen.Issue) {
+		for _, i := range list {
+			if (i.File == envName || i.File == "") == env {
+				in = append(in, i)
+			}
+		}
+		return in
+	}
+	envRows := issueRows(envName, pick(verrs, true), pick(warns, true))
+	if len(envRows) == 0 {
+		envRows = []validateRow{{output.LevelOK, envName, "valid"}}
+	}
+	rows = append(rows, envRows...)
+	// Everything that is not the env file's own is a workflow file's, keyed by its name.
+	var wfRows []validateRow
+	for _, i := range pick(verrs, false) {
+		wfRows = append(wfRows, validateRow{output.LevelFail, i.File, i.Msg})
+	}
+	for _, i := range pick(warns, false) {
+		wfRows = append(wfRows, validateRow{output.LevelWarn, i.File, i.Msg})
+	}
+	if len(wfRows) == 0 {
+		wfRows = []validateRow{{output.LevelOK, "workflows", workflowsValid(len(req.Workflows))}}
+	}
+	rows = append(rows, wfRows...)
+	usageProblem := len(verrs) > 0
+	for _, h := range hosts {
+		if h.skipped {
+			rows = append(rows, validateRow{output.LevelSkip, h.key, "not checked until the file above is valid"})
+			continue
+		}
+		hr := append(issueRows(h.key, h.envErrs, h.warns), issueRows(h.key, h.errs, nil)...)
+		if len(hr) == 0 {
+			hr = []validateRow{{output.LevelOK, h.key, "ready"}}
+		}
+		rows = append(rows, hr...)
+		usageProblem = usageProblem || len(h.envErrs) > 0
+	}
+
+	var t output.Tally
+	s := a.results().Counting(&t)
+	width := 0
+	for _, r := range rows {
+		width = max(width, utf8.RuneCountInString(r.key))
+	}
+	for _, r := range rows {
+		s.KVRowAt(r.level, width, r.key, r.text)
+	}
+	serr := s.Summary("validate", &t)
+	// A problem in what env.yaml and the workflows say is a usage error; a host that is not
+	// ready for a deploy that would otherwise generate is a failure, the same as the deploy's
+	// own host check.
+	if serr != nil && usageProblem {
+		return exitcode.Usage
+	}
+	return exitcode.Code(serr)
+}
+
+// validateRow is one row of validate's report: its tag, what was checked and what was found.
+type validateRow struct {
+	level     output.Level
+	key, text string
+}
+
+func workflowsValid(n int) string {
+	if n == 1 {
+		return "1 file, valid"
+	}
+	return fmt.Sprintf("%d files, each valid", n)
+}
+
+// hostReport is what validate found out about the host of one container section: the problems
+// that are a usage error (envErrs: what env.yaml or the user running validate got wrong), the
+// ones that are a host not ready (errs) and the warnings. skipped is true when the check
+// cannot run until the spec generates.
+type hostReport struct {
+	key           string
+	skipped       bool
+	envErrs, errs []gen.Issue
+	warns         []gen.Issue
 }
 
 // hostChecks runs, for validate, the checks a docker or podman deploy makes on
@@ -1306,90 +1404,105 @@ func runValidate(args []string, a app) int {
 // has: dockerHostChecks and podmanHostChecks, and for a rootless podman unit on
 // Linux the linger and subordinate-id probes, run through clients built over r. Each needs its
 // platform's plan, so it runs only once the spec generates for that platform;
-// until then gen.Validate's own errors are the ones to fix.
+// until then gen.Validate's own errors are the ones to fix, and the section's report is
+// skipped.
 //
 // envErrs are what env.yaml or the user running validate got wrong (the
 // rootless rule, the quadlet directory), which is a usage error like any other
 // validate error; errs are a host that is not ready, a failure.
-func hostChecks(req gen.Request, e *spec.Env, res gen.Resolver, r gdurunner.Runner, h hostFacts) (envErrs, errs, warns []gen.Issue) {
-	issue := func(msg string) gen.Issue { return gen.Issue{File: defaultEnvFile, Msg: msg} }
+func hostChecks(req gen.Request, e *spec.Env, res gen.Resolver, r gdurunner.Runner, h hostFacts) []hostReport {
+	var out []hostReport
 	if e.Docker != nil {
+		rep := hostReport{key: "docker host"}
+		issue := func(msg string) gen.Issue { return gen.Issue{Msg: msg} }
 		if plan, perrs, _ := gen.GenerateDocker(req, res); len(perrs) == 0 {
 			herrs, hwarns := dockerHostChecks(plan)
 			for _, err := range herrs {
-				errs = append(errs, issue(err.Error()))
+				rep.errs = append(rep.errs, issue(err.Error()))
 			}
 			for _, w := range hwarns {
-				warns = append(warns, issue(w))
+				rep.warns = append(rep.warns, issue(w))
 			}
+		} else {
+			rep.skipped = true
 		}
+		out = append(out, rep)
 	}
 	if e.Podman != nil {
+		rep := hostReport{key: "podman host"}
+		issue := func(msg string) gen.Issue { return gen.Issue{Msg: msg} }
 		sc, serr := runner.ResolveQuadletScope(h.scope, e.Podman.Rootful)
 		plan, perrs, _ := gen.GeneratePodman(req, res)
 		switch {
 		case serr != nil && exitcode.IsUsage(serr):
-			envErrs = append(envErrs, issue(serr.Error()))
+			rep.envErrs = append(rep.envErrs, issue(serr.Error()))
 		case serr != nil:
-			errs = append(errs, issue(serr.Error()))
+			rep.errs = append(rep.errs, issue(serr.Error()))
 		case len(perrs) == 0:
 			for _, w := range podmanHostChecks(plan, sc) {
-				warns = append(warns, issue(w))
+				rep.warns = append(rep.warns, issue(w))
 			}
 			pc, perr := newPodman(r, e.Podman, sc, nil)
 			if perr != nil {
-				envErrs = append(envErrs, issue(perr.Error()))
+				rep.envErrs = append(rep.envErrs, issue(perr.Error()))
 				break
 			}
 			if sc.UserMode && h.scope.Linux {
 				sd, derr := newSystemd(r, sc, nil)
 				if derr != nil {
-					errs = append(errs, issue(derr.Error()))
+					rep.errs = append(rep.errs, issue(derr.Error()))
 				} else {
 					for _, err := range rootlessHostErrors(sd, pc, e.Podman, plan.RunAs, sc, h) {
-						errs = append(errs, issue(err.Error()))
+						rep.errs = append(rep.errs, issue(err.Error()))
 					}
 				}
 			}
 			lerrs, lwarns := podmanLiveChecks(pc, e.Podman, e.ExtraHosts, sc, true)
 			for _, err := range lerrs {
-				errs = append(errs, issue(err.Error()))
+				rep.errs = append(rep.errs, issue(err.Error()))
 			}
 			for _, w := range lwarns {
-				warns = append(warns, issue(w))
+				rep.warns = append(rep.warns, issue(w))
 			}
+		default:
+			rep.skipped = true
 		}
+		out = append(out, rep)
 	}
-	return envErrs, errs, warns
+	return out
 }
 
 // runExamples writes the embedded starter env.yaml + workflows to dir (default
 // the current directory).
-func runExamples(args []string) int {
+func runExamples(args []string, a app) int {
 	fs := verbFlagSet("examples")
 	force := fs.Bool("f", false, "overwrite existing files")
 	fs.BoolVar(force, "force", false, "overwrite existing files")
 	pos, err := collectFlagsAndDirs(fs, args)
 	if err != nil {
-		return flagExit("examples", err)
+		return a.flagExit("examples", err)
 	}
 	dir := "."
+	if len(pos) > 1 {
+		return a.usageMsg("examples", "unexpected argument %q (it takes one directory)", pos[1])
+	}
 	if len(pos) > 0 {
 		dir = pos[0]
 	}
 	written, skipped, werr := examples.Write(dir, *force)
 	if werr != nil {
-		return errExit(werr)
+		return a.fail("examples", werr)
 	}
+	s := a.progress()
 	for _, p := range written {
-		fmt.Fprintln(os.Stderr, "wrote:", p)
+		s.OK("wrote %s", p)
 	}
 	for _, p := range skipped {
-		fmt.Fprintln(os.Stderr, "exists (use -f to overwrite):", p)
+		s.Skip("exists (use -f to overwrite): %s", p)
 	}
-	fmt.Fprintf(os.Stderr, "\n%d written, %d skipped in %q\n", len(written), len(skipped), dir)
-	fmt.Fprintf(os.Stderr, "next: solmq-conn-util generate config -e %s\n", filepath.Join(dir, defaultEnvFile))
-	return exitcode.OK
+	s.Info("%d written, %d skipped in %q", len(written), len(skipped), dir)
+	s.Line("next: solmq-conn-util generate config -e %s", filepath.Join(dir, defaultEnvFile))
+	return a.finish("examples", nil)
 }
 
 // ---- download --------------------------------------------------------------
@@ -1431,7 +1544,7 @@ var downloadSets = map[string]string{
 //
 // fs.Visit is what separates the first two: comparing *envPath against the
 // default would read a deliberately typed "-e env.yaml" as if it were implicit.
-func downloadDeployedImage(fs *flag.FlagSet, envPath string) (string, error) {
+func (a *app) downloadDeployedImage(fs *flag.FlagSet, envPath string) (string, error) {
 	explicit := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "e" || f.Name == "env" {
@@ -1447,13 +1560,13 @@ func downloadDeployedImage(fs *flag.FlagSet, envPath string) (string, error) {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", nil
 		}
-		fmt.Fprintf(os.Stderr, "note: %s could not be read (%v), so the omit list cannot be checked against the image you deploy\n", envPath, err)
+		a.progress().Info("%s could not be read (%v), so the omit list cannot be checked against the image you deploy", envPath, err)
 		return "", nil
 	}
 	return e.Image.Ref(), nil
 }
 
-func runDownload(args []string, download func(libs.Input) (libs.Report, error)) int {
+func runDownload(args []string, a app) int {
 	fs := verbFlagSet("download")
 	var urls []string
 	urlVal := repeatableName{&urls}
@@ -1466,31 +1579,25 @@ func runDownload(args []string, download func(libs.Input) (libs.Report, error)) 
 	fs.BoolVar(force, "force", false, "overwrite existing files")
 	pos, err := collectFlagsAndDirs(fs, args)
 	if err != nil {
-		return flagExit("download", err)
+		return a.flagExit("download", err)
 	}
 
 	if len(pos) == 0 {
-		fmt.Fprintf(os.Stderr, "download: missing target (%s)\n\n", pipeList(targetNames("download")))
-		fmt.Fprint(os.Stderr, verbUsage("download"))
-		return exitcode.Usage
+		return a.usagePage("download", "missing target (%s)", pipeList(targetNames("download")))
 	}
 	target := pos[0]
 	if !contains(targetNames("download"), target) {
-		fmt.Fprintf(os.Stderr, "download: unknown target %q (want %s)\n", target, wantList(targetNames("download")))
-		return exitcode.Usage
+		return a.usageMsg("download", "unknown target %q (want %s)", target, wantList(targetNames("download")))
 	}
 
 	setWords := targetSetNames("download", target)
 	if len(pos) < 2 {
-		fmt.Fprintf(os.Stderr, "download: missing set (%s)\n\n", pipeList(setWords))
-		fmt.Fprint(os.Stderr, verbUsage("download"))
-		return exitcode.Usage
+		return a.usagePage("download", "missing set (%s)", pipeList(setWords))
 	}
 	setArg := pos[1]
 	set, ok := downloadSets[setArg]
 	if !ok {
-		fmt.Fprintf(os.Stderr, "download: unknown set %q (want %s)\n", setArg, wantList(setWords))
-		return exitcode.Usage
+		return a.usageMsg("download", "unknown set %q (want %s)", setArg, wantList(setWords))
 	}
 
 	dir := "./libs"
@@ -1498,16 +1605,15 @@ func runDownload(args []string, download func(libs.Input) (libs.Report, error)) 
 		dir = pos[2]
 	}
 	if len(pos) > 3 {
-		fmt.Fprintf(os.Stderr, "download: unexpected argument %q\n", pos[3])
-		return exitcode.Usage
+		return a.usageMsg("download", "unexpected argument %q", pos[3])
 	}
 
-	deployedImage, ierr := downloadDeployedImage(fs, *envPath)
+	deployedImage, ierr := a.downloadDeployedImage(fs, *envPath)
 	if ierr != nil {
-		return usageExit(ierr)
+		return a.failUsage("download", ierr)
 	}
 
-	rep, derr := download(libs.Input{
+	rep, derr := a.download(libs.Input{
 		Dir:             dir,
 		Set:             set,
 		Version:         *version,
@@ -1518,9 +1624,9 @@ func runDownload(args []string, download func(libs.Input) (libs.Report, error)) 
 		DeployedImage:   deployedImage,
 	})
 	if derr != nil {
-		return errExit(derr)
+		return a.fail("download", derr)
 	}
-	return reportDownload(rep, dir)
+	return a.reportDownload(rep, dir)
 }
 
 // reportDownload prints libs.Download's Report mirroring runExamples' shape:
@@ -1550,58 +1656,57 @@ func runDownload(args []string, download func(libs.Input) (libs.Report, error)) 
 // failed counts in the footer, not the exit code. A run where every artifact
 // was omitted (the image already has all of it) has an empty Failed and so
 // exits 0: that is success, not failure.
-func reportDownload(rep libs.Report, dir string) int {
+func (a *app) reportDownload(rep libs.Report, dir string) int {
+	var t output.Tally
+	s := a.progress().Counting(&t)
 	for _, p := range rep.Written {
-		fmt.Fprintln(os.Stderr, "wrote:", p)
+		s.OK("wrote %s", p)
 	}
 	for _, p := range rep.Skipped {
-		fmt.Fprintln(os.Stderr, "exists (use -f to overwrite):", p)
+		s.Skip("exists (use -f to overwrite): %s", p)
 	}
 	for _, f := range rep.Failed {
-		fmt.Fprintf(os.Stderr, "failed: %s: %v\n", f.Name, f.Err)
+		s.Fail("%s: %v", f.Name, f.Err)
 	}
 	for _, note := range rep.Omitted {
-		fmt.Fprintln(os.Stderr, "omitted:", note)
+		s.Info("omitted: %s", note)
 	}
 	for _, note := range rep.Fallback {
-		fmt.Fprintln(os.Stderr, "guessed version:", note)
+		s.Warn("guessed version: %s", note)
 	}
 	for _, note := range rep.Unverified {
-		fmt.Fprintln(os.Stderr, "unverified:", note)
+		s.Warn("unverified: %s", note)
 	}
 	if rep.SeedChoice != "" {
-		fmt.Fprintln(os.Stderr, "seed:", rep.SeedChoice)
+		s.Info("seed: %s", rep.SeedChoice)
 	}
 	if rep.OmitListProvenance != "" {
 		line := "omit list: " + rep.OmitListProvenance
 		if rep.OmitListRange != "" {
 			line += " (built in; describes " + rep.OmitListRange + ")"
 		}
-		fmt.Fprintln(os.Stderr, line)
+		s.Info("%s", line)
 	}
 	for _, w := range rep.OmitListWarnings {
-		fmt.Fprintln(os.Stderr, "omit list warning:", w)
+		s.Warn("omit list: %s", w)
 	}
 	if rep.OmitListImageMismatch != "" {
-		fmt.Fprintln(os.Stderr, "omit list warning:", rep.OmitListImageMismatch)
+		s.Warn("omit list: %s", rep.OmitListImageMismatch)
 	}
-	fmt.Fprintf(os.Stderr, "\n%d written, %d skipped, %d omitted, %d unverified, %d failed in %q\n",
+	s.Info("%d written, %d skipped, %d omitted, %d unverified, %d failed in %q",
 		len(rep.Written), len(rep.Skipped), len(rep.Omitted), len(rep.Unverified), len(rep.Failed), dir)
 
 	everythingOmitted := len(rep.Omitted) > 0 && len(rep.Written) == 0 && len(rep.Skipped) == 0 && len(rep.Failed) == 0
 	if everythingOmitted {
-		fmt.Fprintln(os.Stderr, "next: every resolved jar is already on the connector image, so nothing was downloaded; --include-provided downloads the full closure anyway (-f only overwrites a file already on disk, it never revives an omitted jar)")
+		s.Line("next: every resolved jar is already on the connector image, so nothing was downloaded; --include-provided downloads the full closure anyway (-f only overwrites a file already on disk, it never revives an omitted jar)")
 	} else {
 		next := fmt.Sprintf("next: point the docker/podman libs.dir or kubernetes libs: config key at %q", dir)
 		if len(rep.Omitted) > 0 {
 			next += "; the omitted jars are already on the connector image and need no copy"
 		}
-		fmt.Fprintln(os.Stderr, next)
+		s.Line("%s", next)
 	}
-	if len(rep.Failed) > 0 {
-		return exitcode.Failure
-	}
-	return exitcode.OK
+	return exitcode.Code(s.Summary("download", &t))
 }
 
 // ---- auto-complete -------------------------------------------------------
@@ -1620,23 +1725,23 @@ var completionShellRenderers = map[string]func() string{
 // the caller to redirect or source. Nothing is read or written beyond that:
 // the script is rendered from the compiled-in command model, so it needs no
 // env.yaml and matches the binary that printed it.
-func runAutoComplete(args []string) int {
+func runAutoComplete(args []string, a app) int {
 	fs := verbFlagSet("auto-complete")
 	pos, err := collectFlagsAndDirs(fs, args)
 	if err != nil {
-		return flagExit("auto-complete", err)
+		return a.flagExit("auto-complete", err)
 	}
 	if len(pos) == 0 {
-		fmt.Fprintf(os.Stderr, "auto-complete: missing shell (%s)\n\n", pipeList(targetNames("auto-complete")))
-		fmt.Fprint(os.Stderr, verbUsage("auto-complete"))
-		return exitcode.Usage
+		return a.usagePage("auto-complete", "missing shell (%s)", pipeList(targetNames("auto-complete")))
 	}
 	h, ok := completionShellRenderers[pos[0]]
 	if !ok {
-		fmt.Fprintf(os.Stderr, "auto-complete: unknown shell %q (want %s)\n", pos[0], wantList(targetNames("auto-complete")))
-		return exitcode.Usage
+		return a.usageMsg("auto-complete", "unknown shell %q (want %s)", pos[0], wantList(targetNames("auto-complete")))
 	}
-	return emit("", h())
+	if len(pos) > 1 {
+		return a.usageMsg("auto-complete", "unexpected argument %q (it takes one shell)", pos[1])
+	}
+	return a.emit("", "", h())
 }
 
 // ---- shared flags + loading --------------------------------------------------
@@ -1684,13 +1789,6 @@ func deleteNamespaceFlag(fs *flag.FlagSet) *bool {
 func confirmRedeploy(p *confirm.Prompter, noPrompt bool, what string) (bool, error) {
 	return p.Confirm(fmt.Sprintf("deploy: %s -- continue? [y/N] ", what), confirm.Lenient,
 		noPrompt, "the redeploy", "pass "+noPromptFlagName)
-}
-
-// redeployCancelled is what a declined redeploy says: the host is exactly as it
-// was, so the next deploy asks again.
-func redeployCancelled() int {
-	fmt.Fprintln(os.Stderr, "deploy: cancelled; nothing changed")
-	return exitcode.OK
 }
 
 // confirmRemove asks once before anything is torn down, through the same
@@ -1834,30 +1932,6 @@ func absPath(dir, p string) string {
 
 // ---- output helpers ----------------------------------------------------------
 
-func emit(out, content string) int {
-	if out == "" {
-		fmt.Print(content)
-		return exitcode.OK
-	}
-	if err := os.WriteFile(out, []byte(content), 0o600); err != nil {
-		return errExit(err)
-	}
-	return exitcode.OK
-}
-
-// report prints a deployer's combined output and a final ok/error line.
-func report(action, platform, out string, err error) int {
-	if s := strings.TrimSpace(out); s != "" {
-		fmt.Fprintln(os.Stderr, s)
-	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %s %s failed: %v\n", action, platform, err)
-		return exitcode.Code(err)
-	}
-	fmt.Fprintf(os.Stderr, "ok: %s %s\n", action, platform)
-	return exitcode.OK
-}
-
 // warnIfPVUnchanged says so when a deploy re-applied a PersistentVolume that
 // already existed.
 //
@@ -1870,82 +1944,18 @@ func report(action, platform, out string, err error) int {
 // Read off the apply output rather than queried, because the only fact needed
 // is one kubectl has already reported. Advisory only: nothing is refused, since
 // an unchanged PV is the normal case for every redeploy that did not touch it.
-func warnIfPVUnchanged(out string) {
+func (a *app) warnIfPVUnchanged(out string) {
 	for _, ln := range strings.Split(out, "\n") {
 		ln = strings.TrimSpace(ln)
 		if strings.HasPrefix(ln, "persistentvolume/") && strings.HasSuffix(ln, " configured") {
-			fmt.Fprintf(os.Stderr, "warning: %s already existed; a PersistentVolume's capacity and nfs server/path cannot be changed by re-applying it, so any change to libs.pvc.create is not in effect. Delete the volume and deploy again to change them\n", strings.TrimSuffix(ln, " configured"))
+			a.progress().Warn("%s already existed; a PersistentVolume's capacity and nfs server/path cannot be changed by re-applying it, so any change to libs.pvc.create is not in effect. Delete the volume and deploy again to change them", strings.TrimSuffix(ln, " configured"))
 		}
-	}
-}
-
-// errExit reports an error and returns its exit code: 1 for something that ran
-// and failed, or that the live system refused, unless the error was marked with
-// exitcode.Usagef or exitcode.AsUsage where it was made, which makes it 2. An
-// error that is about what the tool was given -- argv, the env file, the files and
-// variables it names, the platform it selects -- is marked, or goes through
-// usageExit.
-func errExit(err error) int {
-	fmt.Fprintln(os.Stderr, "error:", err)
-	return exitcode.Code(err)
-}
-
-// usageExit prints err exactly as errExit does and exits 2: the tool refused
-// before acting because of what it was given.
-func usageExit(err error) int {
-	fmt.Fprintln(os.Stderr, "error:", err)
-	return exitcode.Usage
-}
-
-// usageExitEach prints every problem err holds, one "error:" line each -- the
-// module joins every problem it finds (errors.Join) -- and exits 2, as
-// usageExit does.
-func usageExitEach(err error) int {
-	errs := []error{err}
-	if j, ok := err.(interface{ Unwrap() []error }); ok {
-		errs = j.Unwrap()
-	}
-	for _, e := range errs {
-		fmt.Fprintln(os.Stderr, "error:", e)
-	}
-	return exitcode.Usage
-}
-
-// failFast reports what gen found wrong in what the env file and workflows
-// describe, before anything ran, so it exits 2: every problem of the module's
-// check of the shared keys when the first issue is one (validate.Run puts them
-// first), otherwise the first issue alone -- the tool's own rules stop at the
-// first.
-func failFast(errs []gen.Issue) int {
-	if !errs[0].Shared {
-		fmt.Fprintln(os.Stderr, "error:", errs[0].String())
-		return exitcode.Usage
-	}
-	for _, e := range errs {
-		if e.Shared {
-			fmt.Fprintln(os.Stderr, "error:", e.String())
-		}
-	}
-	return exitcode.Usage
-}
-
-// failAll reports every error, one per line, and exits non-zero.
-func failAll(errs []error) int {
-	for _, err := range errs {
-		fmt.Fprintln(os.Stderr, "error:", err)
-	}
-	return exitcode.Failure
-}
-
-func printWarnings(warns []gen.Issue) {
-	for _, w := range warns {
-		fmt.Fprintln(os.Stderr, "warning:", w.String())
 	}
 }
 
 // usage prints the top-level summary. The stream is the caller's statement of
 // intent: stdout when help was asked for (help, -h, --help -- pipeable, exit
 // 0), stderr when it is the side effect of a usage mistake (exit 2).
-func usage(w *os.File) {
+func usage(w io.Writer) {
 	fmt.Fprint(w, usageText())
 }

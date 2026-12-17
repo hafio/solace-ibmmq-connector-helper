@@ -558,10 +558,10 @@ func TestDeployPodmanBelowTheExtraHostsFloorWarnsAndGoesOn(t *testing.T) {
 	stderr := captureStderr(t, func() {
 		dispatch([]string{"deploy", "--platform", "podman", "-e", envPath}, a.withRunner(l))
 	})
-	if !strings.Contains(stderr, "warning: extraHosts: podman 4.6 is older than 5.3") || !strings.Contains(stderr, "The deploy goes on") {
+	if !strings.Contains(stderr, "[warn] extraHosts: podman 4.6 is older than 5.3") || !strings.Contains(stderr, "The deploy goes on") {
 		t.Errorf("a podman below the floor must be a warning on deploy:\n%s", stderr)
 	}
-	if strings.Contains(stderr, "error: extraHosts") {
+	if strings.Contains(stderr, "[fail] extraHosts") {
 		t.Errorf("a podman below the floor must not stop a deploy:\n%s", stderr)
 	}
 	if len(l.calls) <= 2 {
@@ -579,7 +579,7 @@ func TestValidateReportsPodmanHostProblems(t *testing.T) {
 		"  resources:\n    memory: 1g\n    cpuset: \"0-9\"\n")
 	l := &liveRunner{host: hostInfoJSON(4, "cpu", "pids"), version: "4.6.2"}
 	var code int
-	stderr := captureStderr(t, func() { code = dispatch([]string{"validate", "-e", envPath}, a.withRunner(l)) })
+	stderr := captureStdout(t, func() { code = dispatch([]string{"validate", "-e", envPath}, a.withRunner(l)) })
 	if code != 1 {
 		t.Errorf("exit = %d, want 1", code)
 	}
@@ -589,13 +589,13 @@ func TestValidateReportsPodmanHostProblems(t *testing.T) {
 		`podman.resources.cpuset "0-9" names CPU 9, but this host has CPUs 0-3`,
 		"extraHosts: podman 4.6 is older than 5.3: a unit written for 5.3 may not load on this host; upgrade podman to 5.3 or newer; or remove extraHosts",
 	} {
-		if !strings.Contains(stderr, "error: env.yaml: "+want) {
+		if !strings.Contains(stderr, "[fail] podman host : "+want) {
 			t.Errorf("validate does not report %q:\n%s", want, stderr)
 		}
 	}
 
 	ok := &liveRunner{host: hostInfoJSON(16, "cpu", "cpuset", "memory", "pids"), version: "5.8.2"}
-	stderr = captureStderr(t, func() { code = dispatch([]string{"validate", "-e", envPath}, a.withRunner(ok)) })
+	stderr = captureStdout(t, func() { code = dispatch([]string{"validate", "-e", envPath}, a.withRunner(ok)) })
 	if code != 0 {
 		t.Errorf("a capable host: exit = %d, want 0:\n%s", code, stderr)
 	}

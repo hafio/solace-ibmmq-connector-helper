@@ -77,19 +77,17 @@ func runShell(args []string, a app) int {
 
 	pos, err := collectFlagsAndDirs(fs, flagArgs)
 	if err != nil {
-		return flagExit(verbShell, err)
+		return a.flagExit(verbShell, err)
 	}
 	if len(pos) > 0 {
 		// cli has no target word: an instance is named with --pod/--container,
 		// and a command to run in it goes after "--", so a bare word here is a
 		// mistake worth naming rather than a name to guess at.
-		fmt.Fprintf(os.Stderr, "cli: unexpected argument %q (name an instance with %s or %s; a command to run goes after %s)\n",
+		return a.usageMsg("cli", "unexpected argument %q (name an instance with %s or %s; a command to run goes after %s)",
 			pos[0], podFlagName, containerFlagName, argSeparator)
-		return exitcode.Usage
 	}
 	if sawSep && len(remote) == 0 {
-		fmt.Fprintf(os.Stderr, "cli: %s was given with no command after it (leave it off to open a shell)\n", argSeparator)
-		return exitcode.Usage
+		return a.usageMsg("cli", "%s was given with no command after it (leave it off to open a shell)", argSeparator)
 	}
 
 	o := shellOpts{
@@ -100,7 +98,7 @@ func runShell(args []string, a app) int {
 		ns:       *namespace,
 		remote:   remote,
 	}
-	if code := checkShellFlags(o); code != 0 {
+	if code := a.checkShellFlags(o); code != 0 {
 		return code
 	}
 	return actShell(o, a)
@@ -108,7 +106,7 @@ func runShell(args []string, a app) int {
 
 // checkShellFlags rejects the combinations that cannot mean anything, before
 // any query runs -- the same contract checkLogsFlags keeps.
-func checkShellFlags(o shellOpts) int {
+func (a *app) checkShellFlags(o shellOpts) int {
 	// cli reaches one instance, so naming two is a question it cannot answer.
 	// Refused loudly rather than by quietly using the first, exactly as logs
 	// refuses it: a repeated flag is far more often a slip than an intention,
@@ -121,8 +119,7 @@ func checkShellFlags(o shellOpts) int {
 		{o.conts, containerFlagName},
 	} {
 		if len(f.vals) > 1 {
-			fmt.Fprintf(os.Stderr, "cli: %s may be given once -- cli reaches one instance; run cli with no %s to list what matches\n", f.name, f.name)
-			return exitcode.Usage
+			return a.usageMsg("cli", "%s may be given once -- cli reaches one instance; run cli with no %s to list what matches", f.name, f.name)
 		}
 	}
 	return exitcode.OK
@@ -142,7 +139,7 @@ func actShell(o shellOpts, a app) int {
 	// else so a typo costs no process at all.
 	for _, t := range o.remote {
 		if !validate.SafeToken(t) {
-			return usageExit(fmt.Errorf("the command token %q contains an unsafe character (%s); cli runs an argv, not a shell line, so a pipe or a glob has to be written inside the session instead", t, validate.UnsafeTokenReason))
+			return a.failUsage("cli", fmt.Errorf("the command token %q contains an unsafe character (%s); cli runs an argv, not a shell line, so a pipe or a glob has to be written inside the session instead", t, validate.UnsafeTokenReason))
 		}
 	}
 
@@ -152,7 +149,7 @@ func actShell(o shellOpts, a app) int {
 	// session nobody can type into. Only the shell form needs a terminal; the
 	// one-shot form is exactly what a script should be using instead.
 	if o.interactive() && !a.prompter.Terminal() {
-		return errExit(fmt.Errorf("cli opens an interactive shell and stdin is not a terminal; run `cli %s <command>` to run one command instead", argSeparator))
+		return a.fail("cli", fmt.Errorf("cli opens an interactive shell and stdin is not a terminal; run `cli %s <command>` to run one command instead", argSeparator))
 	}
 
 	sess, serr := resolveInstanceSession(instanceRequest{
@@ -164,24 +161,24 @@ func actShell(o shellOpts, a app) int {
 		conts:    o.conts,
 	}, a)
 	if serr != nil {
-		return usageExit(serr)
+		return a.failUsage("cli", serr)
 	}
 
 	// The same read-only preflight probe status and logs run, for the same
 	// reason: fail on an unreachable engine once, up front, rather than at the
 	// point of attach. Kubernetes asks nothing: the exec itself reports a refusal.
-	if code, ok := preflightRead(runner.ActionCLI, sess.platform, sess.kube, sess.cont, nil); !ok {
+	if code, ok := a.preflightRead(runner.ActionCLI, sess.platform, sess.kube, sess.cont); !ok {
 		return code
 	}
 
-	target, found, terr := resolveOneInstance(sess, namedInstance(sess.platform, o.pods, o.conts), shellInvocation(sess, o))
+	target, found, terr := resolveOneInstance(a, sess, namedInstance(sess.platform, o.pods, o.conts), shellInvocation(sess, o))
 	if terr != nil {
-		return errExit(terr)
+		return a.fail("cli "+sess.platform, terr)
 	}
 	if !found {
-		// The picker was printed: the run answered an ambiguous request with
-		// exactly what to type next, which is not a failure.
-		return exitcode.OK
+		// The picker was printed: the request was ambiguous, a usage error that
+		// answers with exactly what to type next.
+		return exitcode.Usage
 	}
 	return attachShell(a, sess, o, target)
 }
@@ -246,7 +243,7 @@ func attachShell(a app, sess instanceSession, o shellOpts, t instanceRef) int {
 
 	res, aerr := target.Attach(opts, payload...)
 	if aerr != nil {
-		return errExit(fmt.Errorf("opening a session on %s: %w", t.name, aerr))
+		return a.fail("cli "+sess.platform, fmt.Errorf("opening a session on %s: %w", t.name, aerr))
 	}
 	return res.ExitCode
 }

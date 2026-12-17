@@ -206,7 +206,7 @@ func TestDeployDockerDeclinedRunsNothing(t *testing.T) {
 	for _, answer := range []string{"n\n", "\n", "maybe\n"} {
 		q := &queueRunner{resp: []queuedResp{{"", nil}, {dockerRunningRow, nil}, {dockerInspectWithLabel("0000"), nil}}}
 		code, stderr, _ := deployDocker(t, envPath, q, true, answer)
-		if code != 0 || !strings.Contains(stderr, "deploy: cancelled; nothing changed") {
+		if code != 0 || !strings.Contains(stderr, "[info] cancelled; nothing was changed") || strings.Contains(stderr, "[ ok ]") {
 			t.Errorf("answer %q: exit=%d, want 0 and the cancelled message:\n%s", answer, code, stderr)
 		}
 		if got, want := verbs(q.calls), []string{"info", "ps", "inspect"}; !reflect.DeepEqual(got, want) {
@@ -778,7 +778,7 @@ func TestDeployPodmanDeclinedWritesNothing(t *testing.T) {
 	}
 	p := &podmanDeployRunner{stored: map[string]string{}, state: "active"} // every secret reads as missing: all changed
 	code, stderr, asked := r.run(t, p, true, "n\n")
-	if code != 0 || asked == "" || !strings.Contains(stderr, "deploy: cancelled; nothing changed") {
+	if code != 0 || asked == "" || !strings.Contains(stderr, "[info] cancelled; nothing was changed") || strings.Contains(stderr, "[ ok ]") {
 		t.Fatalf("exit=%d, asked %q, want 0 after a question and the cancelled message:\n%s", code, asked, stderr)
 	}
 	if r.unit(t) != old {

@@ -127,14 +127,13 @@ func runLogs(args []string, a app) int {
 
 	pos, err := collectFlagsAndDirs(fs, args)
 	if err != nil {
-		return flagExit("logs", err)
+		return a.flagExit("logs", err)
 	}
 	if len(pos) > 0 {
 		// logs has no target word: an instance is named with --pod/--container,
 		// not positionally, so a bare word here is a mistake worth naming rather
 		// than a name to guess at.
-		fmt.Fprintf(os.Stderr, "logs: unexpected argument %q (name an instance with %s or %s)\n", pos[0], podFlagName, containerFlagName)
-		return exitcode.Usage
+		return a.usageMsg("logs", "unexpected argument %q (name an instance with %s or %s)", pos[0], podFlagName, containerFlagName)
 	}
 
 	o := logsOpts{
@@ -149,7 +148,7 @@ func runLogs(args []string, a app) int {
 		tail:       tail.n,
 		since:      since.d,
 	}
-	if code := checkLogsFlags(o); code != 0 {
+	if code := a.checkLogsFlags(o); code != 0 {
 		return code
 	}
 	return actLogs(o, a)
@@ -159,10 +158,9 @@ func runLogs(args []string, a app) int {
 // query runs -- the same contract checkStatusFlags keeps. Only the
 // platform-independent ones live here; --previous against an engine that has no
 // such concept cannot be judged until the platform is resolved.
-func checkLogsFlags(o logsOpts) int {
+func (a *app) checkLogsFlags(o logsOpts) int {
 	if o.follow && o.previous {
-		fmt.Fprintf(os.Stderr, "logs: %s reads a log that has already ended, so it cannot be combined with %s\n", previousFlagName, followFlagName)
-		return exitcode.Usage
+		return a.usageMsg("logs", "%s reads a log that has already ended, so it cannot be combined with %s", previousFlagName, followFlagName)
 	}
 	// logs reads one instance, so naming two is a question it cannot answer.
 	// Refused loudly rather than by quietly using the first: a repeated flag is
@@ -176,8 +174,7 @@ func checkLogsFlags(o logsOpts) int {
 		{o.conts, containerFlagName},
 	} {
 		if len(f.vals) > 1 {
-			fmt.Fprintf(os.Stderr, "logs: %s may be given once -- logs reads one instance; run logs with no %s to list what matches\n", f.name, f.name)
-			return exitcode.Usage
+			return a.usageMsg("logs", "%s may be given once -- logs reads one instance; run logs with no %s to list what matches", f.name, f.name)
 		}
 	}
 	return exitcode.OK
@@ -197,31 +194,30 @@ func actLogs(o logsOpts, a app) int {
 		conts:    o.conts,
 	}, a)
 	if serr != nil {
-		return usageExit(serr)
+		return a.failUsage("logs", serr)
 	}
 
 	if o.previous && sess.platform != validate.PlatformKubernetes {
-		fmt.Fprintln(os.Stderr, "logs:", containercli.NoPrevious(containercli.Engine(sess.platform)))
-		return exitcode.Usage
+		return a.usageMsg("logs", "%s", containercli.NoPrevious(containercli.Engine(sess.platform)))
 	}
 
 	// The same read-only preflight probe status runs, for the same reason: fail
 	// on an unreachable engine once, up front, rather than at the point of read.
 	// Kubernetes asks nothing: the read itself reports a refusal.
-	if code, ok := preflightRead(runner.ActionLogs, sess.platform, sess.kube, sess.cont, nil); !ok {
+	if code, ok := a.preflightRead(runner.ActionLogs, sess.platform, sess.kube, sess.cont); !ok {
 		return code
 	}
 
-	target, found, terr := resolveOneInstance(sess, namedInstance(sess.platform, o.pods, o.conts), logsInvocation(sess, o))
+	target, found, terr := resolveOneInstance(a, sess, namedInstance(sess.platform, o.pods, o.conts), logsInvocation(sess, o))
 	if terr != nil {
-		return errExit(terr)
+		return a.fail("logs "+sess.platform, terr)
 	}
 	if !found {
-		// The picker was printed: the run answered an ambiguous request with
-		// exactly what to type next, which is not a failure.
-		return exitcode.OK
+		// The picker was printed: the request was ambiguous, a usage error that
+		// answers with exactly what to type next.
+		return exitcode.Usage
 	}
-	return readLog(sess, o, target)
+	return readLog(a, sess, o, target)
 }
 
 // logsInvocation rebuilds the command that was run, minus the instance, so the
@@ -268,9 +264,9 @@ func logsInvocation(sess instanceSession, o logsOpts) pickerLine {
 // shared runner reports a cancelled context as an error wrapping
 // context.Canceled rather than as success, so a follow whose own context was
 // cancelled is the clean end and is unpicked here; any other failure is one.
-func readLog(sess instanceSession, o logsOpts, t instanceRef) int {
+func readLog(a app, sess instanceSession, o logsOpts, t instanceRef) int {
 	// Both streams go straight to the terminal, as the old read did.
-	target := sess.target(os.Stdout, os.Stderr, t)
+	target := sess.target(a.outw(), a.errw(), t)
 
 	ctx := context.Background()
 	if o.follow {
@@ -290,7 +286,7 @@ func readLog(sess instanceSession, o logsOpts, t instanceRef) int {
 		if o.follow && ctx.Err() != nil && errors.Is(err, context.Canceled) {
 			return exitcode.OK
 		}
-		return errExit(fmt.Errorf("reading %s: %w", t.name, err))
+		return a.fail("logs "+sess.platform, fmt.Errorf("reading %s: %w", t.name, err))
 	}
 	return exitcode.OK
 }

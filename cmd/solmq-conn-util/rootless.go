@@ -36,14 +36,14 @@ func liveHost() hostFacts {
 // linger for the user's own account when it is off. Deploy runs it before it
 // writes anything, because a unit that stops at logout and never starts at boot
 // is a deploy that looks finished and is not.
-func ensureLinger(sd *systemd.Client, sc runner.QuadletScope, h hostFacts) error {
+func (a *app) ensureLinger(sd *systemd.Client, sc runner.QuadletScope, h hostFacts) error {
 	name := h.userName()
 	enabled, err := runner.EnsureLinger(bg(), sd, sc.Euid, name)
 	if err != nil {
 		return err
 	}
 	if enabled {
-		fmt.Fprintf(os.Stderr, "note: enabled linger for %s, so the rootless unit keeps running after logout and starts at boot\n", name)
+		a.progress().Info("enabled linger for %s, so the rootless unit keeps running after logout and starts at boot", name)
 	}
 	return nil
 }

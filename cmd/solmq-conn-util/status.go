@@ -34,11 +34,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hafio/go-deploy-utility/confirm"
 	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/kube"
+	"github.com/hafio/go-deploy-utility/output"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 	gduwatch "github.com/hafio/go-deploy-utility/watch"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
@@ -185,10 +187,10 @@ func runStatus(args []string, a app) int {
 
 	pos, err := collectFlagsAndDirs(fs, args)
 	if err != nil {
-		return flagExit("status", err)
+		return a.flagExit("status", err)
 	}
 
-	view, code := statusView(pos)
+	view, code := statusView(pos, a)
 	if code != 0 {
 		return code
 	}
@@ -203,7 +205,7 @@ func runStatus(args []string, a app) int {
 	if *details {
 		opts.level = statusreport.LevelDetails
 	}
-	if code := checkStatusFlags(opts, *output); code != 0 {
+	if code := checkStatusFlags(opts, *output, a); code != 0 {
 		return code
 	}
 	return actStatus(opts, a)
@@ -213,15 +215,14 @@ func runStatus(args []string, a app) int {
 // two views answer different questions and neither is a safe guess, so a bare
 // `status` prints the verb's own usage and exits 2 rather than picking one --
 // the same shape `download` uses for its missing target word.
-func statusView(pos []string) (statusreport.View, int) {
+func statusView(pos []string, a app) (statusreport.View, int) {
 	if len(pos) == 0 {
-		fmt.Fprintf(os.Stderr, "status: missing target (%s)\n\n", pipeList(targetNames("status")))
-		fmt.Fprint(os.Stderr, verbUsage("status"))
-		return 0, exitcode.Usage
+		code := statusUsage(a, "missing target (%s)", pipeList(targetNames("status")))
+		fmt.Fprint(a.errw(), verbUsage("status"))
+		return 0, code
 	}
 	if len(pos) > 1 {
-		fmt.Fprintf(os.Stderr, "status: unexpected argument %q\n", pos[1])
-		return 0, exitcode.Usage
+		return 0, statusUsage(a, "unexpected argument %q", pos[1])
 	}
 	switch resolveTarget("status", pos[0]) {
 	case statusTargetContainer:
@@ -231,31 +232,33 @@ func statusView(pos []string) (statusreport.View, int) {
 	case statusTargetAll:
 		return statusreport.ViewAll, exitcode.OK
 	}
-	fmt.Fprintf(os.Stderr, "status: unknown target %q (want %s)\n", pos[0], wantList(targetNames("status")))
-	return 0, exitcode.Usage
+	return 0, statusUsage(a, "unknown target %q (want %s)", pos[0], wantList(targetNames("status")))
+}
+
+// statusUsage prints the closing line of a status that was refused for what it was given and
+// returns exit 2. Nothing has run, so the line names the command alone.
+func statusUsage(a app, format string, args ...any) int {
+	return a.finish("status", exitcode.Usagef(format, args...))
 }
 
 // checkStatusFlags rejects the combinations that cannot mean anything, loudly
 // and before any query runs. A flag that would simply be ignored is the kind of
 // silent surprise this tool refuses elsewhere too: an operator who typed
 // --install on the container view expects it to do something.
-func checkStatusFlags(o statusOpts, output string) int {
+func checkStatusFlags(o statusOpts, output string, a app) int {
 	switch output {
 	case outputTable, outputJSON:
 	default:
-		fmt.Fprintf(os.Stderr, "status: unknown --output %q (want %s)\n", output, wantList([]string{outputTable, outputJSON}))
-		return exitcode.Usage
+		return statusUsage(a, "unknown --output %q (want %s)", output, wantList([]string{outputTable, outputJSON}))
 	}
 	if o.json && o.watch.on {
 		// A redraw loop emitting a document per tick is neither a stream a parser
 		// can read nor a screen a human can, so the two are refused together
 		// rather than one silently winning.
-		fmt.Fprintln(os.Stderr, "status: --output json cannot be combined with --watch")
-		return exitcode.Usage
+		return statusUsage(a, "--output json cannot be combined with --watch")
 	}
 	if o.all && (len(o.pods) > 0 || len(o.conts) > 0) {
-		fmt.Fprintln(os.Stderr, "status: --all searches for every instance by label, name and image, so it cannot be combined with --pod/--container")
-		return exitcode.Usage
+		return statusUsage(a, "--all searches for every instance by label, name and image, so it cannot be combined with --pod/--container")
 	}
 	if o.view == statusreport.ViewContainer {
 		// These three only steer the in-container script, which the container
@@ -270,22 +273,16 @@ func checkStatusFlags(o statusOpts, output string) int {
 			{o.port != 0, "--management-port"},
 		} {
 			if f.set {
-				fmt.Fprintf(os.Stderr, "status: %s applies to the %s and %s views, which run the in-container script; %s does not\n",
+				return statusUsage(a, "%s applies to the %s and %s views, which run the in-container script; %s does not",
 					f.name, statusTargetApplication, statusTargetAll, statusTargetContainer)
-				return exitcode.Usage
 			}
 		}
 	}
 	if o.verbose && o.watch.on {
-		// Not refused, unlike the json pair above: these two do not contradict
-		// each other, one simply wins. The redraw owns the screen, so step lines
-		// would scroll under a report that is cleared and rewritten every tick.
-		// Said out loud so the flag is not silently ignored.
-		//
-		// Last in this function on purpose: every check above exits 2, and a note
-		// describing how a run will look reads as nonsense in front of an error
-		// saying that run is not happening.
-		fmt.Fprintf(os.Stderr, "note: %s prints no steps under %s -- the redraw owns the screen\n", verboseFlagName, watchFlagName)
+		// A flag with no effect is a usage error, like the pairs above: the redraw
+		// owns the screen, so step lines would scroll under a report that is cleared
+		// and rewritten every tick, and --verbose would do nothing.
+		return statusUsage(a, "%s prints no steps under %s -- the redraw owns the screen", verboseFlagName, watchFlagName)
 	}
 	return exitcode.OK
 }
@@ -305,9 +302,10 @@ func actStatus(o statusOpts, a app) int {
 		all:      o.all,
 	}, a)
 	if serr != nil {
-		return usageExit(serr)
+		return a.finish("status", exitcode.AsUsage(serr))
 	}
 	o.ns = sess.ns
+	what := "status " + sess.platform
 
 	if o.user == "" {
 		o.user = spec.StatusUserName
@@ -316,21 +314,21 @@ func actStatus(o statusOpts, a app) int {
 	// sed address inside the generated script, where a '/' or a regex
 	// metacharacter would break the password lookup rather than fail loudly.
 	if !validate.SafeActuatorUser(o.user) {
-		return usageExit(fmt.Errorf("--user %q is not a usable account name (%s)", o.user, validate.SafeActuatorUserReason))
+		return a.finish(what, exitcode.Usagef("--user %q is not a usable account name (%s)", o.user, validate.SafeActuatorUserReason))
 	}
 
 	if o.port == 0 {
 		o.port = sess.env.Defaults.EffectiveManagementPort()
 	}
 	if o.port < 1 || o.port > 65535 {
-		return usageExit(fmt.Errorf("--management-port %d must be 1-65535", o.port))
+		return a.finish(what, exitcode.Usagef("--management-port %d must be 1-65535", o.port))
 	}
 
 	// Progress starts here rather than in the collector, because the first thing
 	// an operator waits on is the preflight probe below -- up to a few seconds of
 	// dead air before anything else has run. Deferred stop, so no error return
 	// between here and the report can leave a spinner on screen.
-	prog := newProgress(o, os.Stderr, a)
+	prog := newProgress(o, a.errw(), a)
 	defer prog.stop()
 
 	// Reuse the read-only engine probe before touching anything, same as
@@ -341,7 +339,7 @@ func actStatus(o statusOpts, a app) int {
 	if sess.platform != validate.PlatformKubernetes {
 		prog.step("preflight")
 	}
-	if code, ok := preflightRead(runner.ActionStatus, sess.platform, sess.kube, sess.cont, nil); !ok {
+	if code, ok := a.preflightRead(runner.ActionStatus, sess.platform, sess.kube, sess.cont); !ok {
 		return code
 	}
 
@@ -356,22 +354,22 @@ func actStatus(o statusOpts, a app) int {
 	}
 	pods, perr := resolveIndexes(sess, o.pods, o.all)
 	if perr != nil {
-		return errExit(perr)
+		return a.finish(what, perr)
 	}
 	conts, cerr := resolveIndexes(sess, o.conts, o.all)
 	if cerr != nil {
-		return errExit(cerr)
+		return a.finish(what, cerr)
 	}
 	o.pods, o.conts = pods, conts
 
-	c := &statusCollector{opts: o, platform: sess.platform, env: sess.env, kube: sess.kube, cont: sess.cont, r: a.r, prog: prog, host: a.host, prompter: a.prompter, workers: a.statusWorkers, now: a.now}
+	c := &statusCollector{opts: o, platform: sess.platform, env: sess.env, kube: sess.kube, cont: sess.cont, r: a.r, prog: prog, host: a.host, prompter: a.prompter, workers: a.statusWorkers, now: a.now, what: what, stderr: a.errw}
 	if o.watch.on {
 		// Ctrl-C ends the watch with success; the context is how the loop hears it.
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
-		return watchStatus(ctx, o, c, watchIO{redraw: gduwatch.CanRedraw(os.Stdout), out: os.Stdout})
+		return watchStatus(ctx, o, c, watchIO{redraw: gduwatch.CanRedraw(os.Stdout), out: a.outw()})
 	}
-	return c.renderOnce(os.Stdout)
+	return c.renderOnce(a.outw())
 }
 
 // ---- collection --------------------------------------------------------------
@@ -396,6 +394,12 @@ type statusCollector struct {
 	workers  int
 	// now is the clock each status script call is timed with: app.now.
 	now func() time.Time
+
+	// what names the command in a closing line, "status <platform>"; stderr is the app's
+	// writer, read at call time, which the watch loop's warnings and a failed run print through
+	// (nil discards).
+	what   string
+	stderr func() io.Writer
 
 	// prog names the step each slow call is on while the operator waits. Built
 	// once in actStatus, since the first step is the preflight probe that runs
@@ -423,12 +427,10 @@ func (c *statusCollector) session() instanceSession {
 	return instanceSession{env: c.env, platform: c.platform, ns: c.opts.ns, host: c.host, kube: c.kube, cont: c.cont}
 }
 
-// collect gathers the whole report. It returns the report plus whether any
-// instance could not be reached and run, or has a running workflow that is not
-// connected, which is what the exit code is about -- never which instance is
-// active, and never whether an engine query degraded (that is a note in the
-// report).
-func (c *statusCollector) collect() (statusreport.Report, bool, error) {
+// collect gathers the whole report. What the exit code is about is in the report as rows
+// tagged [fail] (statusreport.Build), never which instance is active and never whether an
+// engine query degraded (that is a warn row).
+func (c *statusCollector) collect() (statusreport.Report, error) {
 	// The last step ends here rather than in renderOnce, so the live line is
 	// erased before the report's first byte reaches the terminal -- on every path
 	// out, including a collection error.
@@ -445,18 +447,17 @@ func (c *statusCollector) collect() (statusreport.Report, bool, error) {
 		err = fmt.Errorf("unknown platform %q", c.platform)
 	}
 	if err != nil {
-		return rep, true, err
+		return rep, err
 	}
 	statusreport.SortInstances(rep.Instances)
 	c.compareImage(&rep)
 	c.compareProject(&rep)
 
-	failed := false
 	if c.opts.view != statusreport.ViewContainer {
-		failed = c.collectApplication(&rep)
+		c.collectApplication(&rep)
 		c.keepHealthDocuments(&rep)
 	}
-	return rep, failed, nil
+	return rep, nil
 }
 
 // keepHealthDocuments keeps each instance's raw health document only under
@@ -476,7 +477,7 @@ func (c *statusCollector) keepHealthDocuments(rep *statusreport.Report) {
 		}
 		if app.HealthDocument == nil {
 			app.Notes = append(app.Notes, fmt.Sprintf(
-				"status: no health document from this instance: its status script predates %s, or its health endpoint answered nothing; redeploy and restart it with this release", rawFlagName))
+				"no health document from this instance: its status script predates %s, or its health endpoint answered nothing; redeploy and restart it with this release", rawFlagName))
 		}
 	}
 }
@@ -852,30 +853,29 @@ type scriptResult struct {
 }
 
 // collectApplication runs the status script on each instance, filling in each
-// instance's application block. It reports whether any instance could not be
-// reached and run, or has a running workflow that is not connected.
+// instance's application block, or the reason it has none (Instance.Error, which
+// the report prints as a fail row, or a skip row for a declined install).
 //
 // One exec per instance both checks for the script and runs it. Only the
 // instances found without it cost more: the install confirmation is asked once
 // for all of them, rather than once per instance, and each one installed is
 // then run.
-func (c *statusCollector) collectApplication(rep *statusreport.Report) bool {
+func (c *statusCollector) collectApplication(rep *statusreport.Report) {
 	args := c.scriptArgs()
 	every := make([]int, len(rep.Instances))
 	for i := range every {
 		every[i] = i
 	}
-	missing, failed := c.applyScripts(rep, every, args)
+	missing := c.applyScripts(rep, every, args)
 	if len(missing) == 0 {
-		return failed
+		return
 	}
-	installed, installFailed := c.installScripts(rep, missing)
-	stillMissing, runFailed := c.applyScripts(rep, installed, args)
+	installed := c.installScripts(rep, missing)
+	stillMissing := c.applyScripts(rep, installed, args)
 	// The install reported success but the run found nothing at the path: the
 	// write landed somewhere else, or was undone. Said against the instance
 	// rather than offered another install, which would only repeat itself.
 	markMissing(rep, stillMissing, "the status script is still missing after the install")
-	return failed || installFailed || runFailed || len(stillMissing) > 0
 }
 
 // scriptArgs is what the script is run with: RawArg always, since every level
@@ -890,15 +890,12 @@ func (c *statusCollector) scriptArgs() []string {
 
 // applyScripts runs the script on the instances at idx and records each answer
 // against its instance: the parsed report, or why the script could not run. It
-// returns the instances the script was not found on, in report order, and
-// whether any instance could not be run or has a running workflow that is not
-// connected.
+// returns the instances the script was not found on, in report order.
 //
 // The script always exits 0 and puts its findings in the output, so an error
 // here is the exec failing rather than a standby instance -- reported against
 // that instance, so one unreachable instance does not hide the rest.
-func (c *statusCollector) applyScripts(rep *statusreport.Report, idx []int, args []string) ([]int, bool) {
-	failed := false
+func (c *statusCollector) applyScripts(rep *statusreport.Report, idx []int, args []string) []int {
 	var missing []int
 	for n, res := range c.runScripts(rep, idx, args) {
 		i := idx[n]
@@ -906,20 +903,15 @@ func (c *statusCollector) applyScripts(rep *statusreport.Report, idx []int, args
 		switch {
 		case res.err != nil:
 			inst.Error = fmt.Sprintf("could not run the status script: %v", res.err)
-			failed = true
 		case !res.present:
 			missing = append(missing, i)
 		default:
-			inst.Application = statusreport.ParseApplication(res.out)
 			// A workflow reads running once its bindings start, whatever its
-			// connections are doing, so one whose own health, bindings or
-			// binders are not UP fails the run like an unreachable instance.
-			if inst.Application.NotConnected() {
-				failed = true
-			}
+			// connections are doing; the report judges it (statusreport.Build).
+			inst.Application = statusreport.ParseApplication(res.out)
 		}
 	}
-	return missing, failed
+	return missing
 }
 
 // runScripts runs the status script on the instances at idx, up to
@@ -978,9 +970,9 @@ func (c *statusCollector) runScripts(rep *statusreport.Report, idx []int, args [
 // installScripts installs the status script on the missing instances, asking
 // first unless --install was given, and returns the ones it installed. The
 // question is asked at most once a run, so a watch loop does not block its
-// redraw on the same question every tick.
-func (c *statusCollector) installScripts(rep *statusreport.Report, missing []int) ([]int, bool) {
-	failed := false
+// redraw on the same question every tick. An instance left without it says why
+// in Instance.Error: a fail row, or a skip row when the operator declined.
+func (c *statusCollector) installScripts(rep *statusreport.Report, missing []int) []int {
 	doInstall := c.opts.install
 	if !doInstall && !c.promptedInstall {
 		c.promptedInstall = true
@@ -998,7 +990,7 @@ func (c *statusCollector) installScripts(rep *statusreport.Report, missing []int
 			// the run carries on rather than being abandoned.
 			rep.Notes = append(rep.Notes, cerr.Error())
 			markMissing(rep, missing, "the status script is not installed")
-			return nil, true
+			return nil
 		}
 		doInstall = answer
 	}
@@ -1008,7 +1000,7 @@ func (c *statusCollector) installScripts(rep *statusreport.Report, missing []int
 		inst := &rep.Instances[i]
 		if !doInstall {
 			inst.Error = "the status script is not installed, and the install prompt was declined"
-			failed = true
+			inst.Skipped = true
 			continue
 		}
 		c.prog.step("install script %s %d/%d", inst.Name, n+1, len(missing))
@@ -1016,12 +1008,11 @@ func (c *statusCollector) installScripts(rep *statusreport.Report, missing []int
 		ref := instanceRef{name: inst.Name, namespace: inst.Namespace}
 		if err := runner.InstallScript(bg(), c.session().target(out, out, ref), statusscript.ContainerPath, script); err != nil {
 			inst.Error = fmt.Sprintf("could not install the status script: %v", err)
-			failed = true
 			continue
 		}
 		installed = append(installed, i)
 	}
-	return installed, failed
+	return installed
 }
 
 // markMissing records why each of the given instances has no application
@@ -1055,35 +1046,102 @@ func confirmInstall(p *confirm.Prompter, missing []string, approved bool) (bool,
 // ---- rendering ---------------------------------------------------------------
 
 // renderOnce collects and prints one report. A collection error that stopped
-// the run (nothing to report on at all) goes to stderr with the exit code, the
-// way every other verb reports a failure; anything the report itself can carry
-// is already in it.
+// the run (nothing to report on at all) is the closing line on stderr, with the exit
+// code, the way every other verb reports a failure; anything the report itself can
+// carry is already in it.
 func (c *statusCollector) renderOnce(w io.Writer) int {
-	rep, failed, err := c.collect()
+	rep, err := c.collect()
 	if err != nil {
-		return errExit(err)
+		return c.finish(err)
 	}
-	return c.emit(w, rep, failed)
+	return c.emit(w, rep)
 }
 
-// emit prints a collected report, as the tables or as the JSON document, and
-// returns the exit code it stands for.
-func (c *statusCollector) emit(w io.Writer, rep statusreport.Report, failed bool) int {
+// errSink is the sink over stderr, built at each call from the writer the app handed in so a
+// test that swaps os.Stderr is still heard. Nil when there is none, which discards.
+func (c *statusCollector) errSink() *output.Sink {
+	if c.stderr == nil {
+		return nil
+	}
+	return output.New(c.stderr())
+}
+
+// finish prints the closing line of a run that could not report at all and returns the exit
+// code of its error.
+func (c *statusCollector) finish(err error) int {
+	c.errSink().Result(c.what, err)
+	return exitcode.Code(err)
+}
+
+// emit prints a collected report, as the rows or as the JSON document, and returns the exit
+// code it stands for: 1 when a row failed (exitcode contract E3), else 0. The rows are
+// counted in both forms; the JSON form prints none of them, since stdout stays one document
+// whose bytes do not depend on the rows, and no summary.
+func (c *statusCollector) emit(w io.Writer, rep statusreport.Report) int {
+	var t output.Tally
+	nodes := statusreport.Build(rep, c.opts.view, c.opts.level)
 	if c.opts.json {
 		doc, jerr := statusreport.JSON(rep)
 		if jerr != nil {
-			return errExit(jerr)
+			return c.finish(jerr)
 		}
+		quiet := output.New(nil).Counting(&t)
+		printNodes(quiet, nodes)
 		fmt.Fprint(w, doc)
-	} else {
-		for _, line := range statusreport.Render(rep, c.opts.view, c.opts.level) {
-			fmt.Fprintln(w, line)
+		return exitcode.Code(quiet.Summary("status", &t))
+	}
+	sink := output.New(w).Counting(&t)
+	printNodes(sink, nodes)
+	return exitcode.Code(sink.Summary("status", &t))
+}
+
+// printNodes prints a built report on s: a section as a heading, a group as the heading of a
+// sink two columns further in, the rows between two siblings on one key width, and a blank
+// line between two sections. Every value goes through a sink method as an argument, never as
+// a format, so what the engine or the script said cannot be read as one.
+func printNodes(s *output.Sink, nodes []statusreport.Node) {
+	width := 0
+	for _, n := range nodes {
+		if n.Kind == statusreport.NodeRow {
+			width = max(width, utf8.RuneCountInString(n.Key))
 		}
 	}
-	if failed {
-		return exitcode.Failure
+	for i, n := range nodes {
+		switch n.Kind {
+		case statusreport.NodeSection:
+			if i > 0 && nodes[i-1].Kind == statusreport.NodeSection {
+				s.Line("")
+			}
+			s.Section(n.Title)
+			printNodes(s, n.Nodes)
+		case statusreport.NodeGroup:
+			printNodes(s.Group(n.Title), n.Nodes)
+		case statusreport.NodeRow:
+			s.KVRowAt(n.Level, width, n.Key, n.Value)
+		case statusreport.NodeTable:
+			s.TaggedTable(n.Header, n.Rows)
+		case statusreport.NodeLine:
+			s.Line("%s", n.Text)
+		case statusreport.NodeNote:
+			printNote(s, n)
+		}
 	}
-	return exitcode.OK
+}
+
+// printNote prints a sentence at its level through the matching method, which counts it.
+func printNote(s *output.Sink, n statusreport.Node) {
+	switch n.Level {
+	case output.LevelOK:
+		s.OK("%s", n.Text)
+	case output.LevelWarn:
+		s.Warn("%s", n.Text)
+	case output.LevelFail:
+		s.Fail("%s", n.Text)
+	case output.LevelSkip:
+		s.Skip("%s", n.Text)
+	default:
+		s.Info("%s", n.Text)
+	}
 }
 
 // watchIO is where a watch loop writes and how it pauses, so a test can drive
@@ -1132,28 +1190,29 @@ func watchTitle(o statusOpts) string {
 //
 // Ctrl-C (ctx done) exits 0: a watch that was ended on purpose did not fail. The
 // exit code of an individual refresh is deliberately not carried out here --
-// there is no single answer for a loop that ran for an hour. A collection that
-// fails is returned to the loop, which draws the header and then warns on
-// stderr, naming the retry, so the clear cannot wipe the message.
+// there is no single answer for a loop that ran for an hour -- though every frame
+// ends with its own summary. A collection that fails is returned to the loop,
+// which draws the header and then warns on stderr, naming the retry, so the
+// clear cannot wipe the message.
 func watchStatus(ctx context.Context, o statusOpts, c *statusCollector, wio watchIO) int {
 	err := gduwatch.LoopFrames(ctx, gduwatch.Options{
 		Every:  o.watch.interval,
 		Title:  watchTitle(o),
 		Redraw: wio.redraw,
 		Out:    wio.out,
-		Warn:   func(msg string) { fmt.Fprintln(os.Stderr, "warning: "+msg) },
+		Warn:   func(msg string) { c.errSink().Warn("%s", msg) },
 		Sleep:  wio.sleep,
 	}, func(t time.Time, frame io.Writer) error {
 		c.opts.now = t
-		rep, failed, cerr := c.collect()
+		rep, cerr := c.collect()
 		if cerr != nil {
 			return cerr
 		}
-		c.emit(frame, rep, failed)
+		c.emit(frame, rep)
 		return nil
 	})
 	if err != nil {
-		return errExit(err)
+		return c.finish(err)
 	}
 	return exitcode.OK
 }

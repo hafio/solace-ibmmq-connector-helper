@@ -155,8 +155,9 @@ Because the container name is a constant, naming an instance costs no extra
 query.
 
 **`logs` and `cli` read one instance.** When several match and none is named,
-they print the matching commands, ready to paste, and exit 0. A guess or an
-interleave would be worse than a list.
+they print the matching commands, ready to paste, on stdout and exit 2 with a `[fail]`
+line on stderr: the request was ambiguous. A guess or an interleave would be worse than a
+list.
 
 ## 3. Deploy execution
 
@@ -223,7 +224,7 @@ keeps the namespace; `--no-prompt --delete-namespace` goes straight on); then th
 delete. Nothing in the gate fails the remove, which has already succeeded: a
 refusal, a listing that cannot be read, an occupant, a declined question, no
 terminal to ask on (`--no-prompt --delete-namespace` answers it) and a failed
-delete each keep the namespace with a warning and exit 0. The deploy manifest
+delete each keep the namespace with one `[warn]` row and exit 0. The deploy manifest
 carries no Namespace document either (`generate` still does, for a manual apply):
 the namespace is read, and only an absent one is created, on its own, when this
 identity may.
@@ -898,7 +899,8 @@ argv.
   argument, the stdin bytes or an environment value.
 
 Every runner prints nothing of its own. The child's output is returned to the
-caller, which reports it followed by `ok: <action> <platform>` or `error: ...`.
+caller, which shows it as it happens and ends with `[ ok ] <action> <platform>` or
+`[fail] <action> <platform>: <cause>` (`output.Sink.Result`).
 
 ## 13. Open questions against the 3.2.4 reference
 

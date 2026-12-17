@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/hafio/go-deploy-utility/output"
 )
 
 // sample builds a two-instance kubernetes report: one healthy, one crash
@@ -55,27 +57,74 @@ func sample() Report {
 	}
 }
 
-func render(t *testing.T, r Report, v View, l Level) string {
-	t.Helper()
-	return strings.Join(Render(r, v, l), "\n") + "\n"
+// levelName spells a level for a dump: the tag it prints with, or "none" for a value only read.
+func levelName(l output.Level) string {
+	switch l {
+	case output.LevelNone:
+		return "none"
+	case output.LevelOK:
+		return "ok"
+	case output.LevelWarn:
+		return "warn"
+	case output.LevelFail:
+		return "fail"
+	case output.LevelSkip:
+		return "skip"
+	}
+	return "info"
 }
 
-func TestRenderContainerViewBasic(t *testing.T) {
+// dump writes the nodes as one line each, children indented two columns, so a test reads the
+// data the way a person reads the report: its headings, its rows and the level of each.
+func dump(nodes []Node, depth int) string {
+	var b strings.Builder
+	pad := strings.Repeat("  ", depth)
+	for _, n := range nodes {
+		switch n.Kind {
+		case NodeSection:
+			b.WriteString(pad + "== " + n.Title + "\n")
+			b.WriteString(dump(n.Nodes, depth+1))
+		case NodeGroup:
+			b.WriteString(pad + "-- " + n.Title + "\n")
+			b.WriteString(dump(n.Nodes, depth+1))
+		case NodeRow:
+			b.WriteString(pad + "[" + levelName(n.Level) + "] " + n.Key + " = " + n.Value + "\n")
+		case NodeTable:
+			b.WriteString(pad + "table " + strings.Join(n.Header, "|") + "\n")
+			for _, r := range n.Rows {
+				b.WriteString(pad + "  [" + levelName(r.Level) + "] " + strings.Join(r.Cells, "|") + "\n")
+			}
+		case NodeNote:
+			b.WriteString(pad + "[" + levelName(n.Level) + "] " + n.Text + "\n")
+		case NodeLine:
+			b.WriteString(pad + "line " + n.Text + "\n")
+		}
+	}
+	return b.String()
+}
+
+func render(t *testing.T, r Report, v View, l Level) string {
+	t.Helper()
+	return dump(Build(r, v, l), 0)
+}
+
+func TestBuildContainerViewBasic(t *testing.T) {
 	got := render(t, sample(), ViewContainer, LevelBasic)
-	// The table pads to its widest cell, so compare column by column rather
-	// than guessing the padding: assert the parts that carry meaning.
 	for _, must := range []string{
-		"== kubernetes  prod / solmq-connector ==",
-		"NAME ", "STATE", "READY", "RESTARTS", "AGE", "IMAGE",
-		"pod-a", "running", "pod-b", "restarting (CrashLoopBackOff)",
-		"deployment: solmq-connector  1/2 ready, 1 up-to-date, 2 available",
-		"service:    solmq-connector  8090/TCP",
+		"== kubernetes  prod / solmq-connector\n",
+		"  table NAME|STATE|READY|RESTARTS|AGE|IMAGE\n",
+		"    [ok] pod-a|running|yes|0|3d7h|solace/x:2.14.1\n",
+		// A crash loop needs a person.
+		"    [fail] pod-b|restarting (CrashLoopBackOff)|no|7|3d7h|solace/x:2.13.0\n",
+		// One of two replicas is ready: not there yet. The service is only read.
+		"  [warn] deployment = solmq-connector  1/2 ready, 1 up-to-date, 2 available\n",
+		"  [none] service = solmq-connector  8090/TCP\n",
 	} {
 		if !strings.Contains(got, must) {
 			t.Errorf("container view is missing %q, got:\n%s", must, got)
 		}
 	}
-	// The basic level has no NODE column and no per-instance detail block.
+	// The basic level has no NODE column and no per-instance detail group.
 	if strings.Contains(got, "NODE") || strings.Contains(got, "digest") {
 		t.Errorf("basic level must not carry the details columns, got:\n%s", got)
 	}
@@ -85,34 +134,35 @@ func TestRenderContainerViewBasic(t *testing.T) {
 	}
 }
 
-func TestRenderContainerViewDetails(t *testing.T) {
+func TestBuildContainerViewDetails(t *testing.T) {
 	got := render(t, sample(), ViewContainer, LevelDetails)
 	for _, must := range []string{
 		"NODE",
 		"node-a",
-		"digest:", "sha256:9f2a1c",
-		"cpu:", "120m of 1 (12%)",
-		"memory:", "512Mi of 1Gi (50%)",
-		"components:",
-		"configmap", "solmq-connector-config", "present",
-		"secret", "solmq-connector-stores", "MISSING",
-		// Only ever rendered on a mismatch, so its presence is the finding.
-		"image-expected:", "solace/x:2.14.1",
-		"not running the configured image",
+		"  -- pod-a\n",
+		"    [none] digest = sha256:9f2a1c\n",
+		"    [none] cpu = 120m of 1 (12%)\n",
+		"    [none] memory = 512Mi of 1Gi (50%)\n",
+		"    -- components\n",
+		"      table KIND|NAME|STATUS|MOUNT\n",
+		"        [none] configmap|solmq-connector-config|present|/app/external/spring/config/application.yml\n",
+		"        [none] secret|solmq-connector-stores|MISSING|\n",
+		// Only ever set on a mismatch, so its presence is the finding, and it is not there yet.
+		"    [warn] image-expected = solace/x:2.14.1  (env.yaml -- this instance is not running the configured image)\n",
 	} {
 		if !strings.Contains(got, must) {
 			t.Errorf("details view is missing %q, got:\n%s", must, got)
 		}
 	}
-	// pod-b collected no resources, so it gets no resource lines at all rather
-	// than lines saying unknown.
-	detail := got[strings.Index(got, "pod-b\n"):]
-	if strings.Contains(detail, "cpu:") {
-		t.Errorf("an instance with no sample must not carry a cpu line:\n%s", detail)
+	// pod-b collected no resources, so its group carries no resource rows at all rather
+	// than rows saying unknown.
+	detail := got[strings.Index(got, "-- pod-b\n"):]
+	if strings.Contains(detail, "cpu") {
+		t.Errorf("an instance with no sample must not carry a cpu row:\n%s", detail)
 	}
 }
 
-func TestRenderContainerViewDockerUsesHealthColumn(t *testing.T) {
+func TestBuildContainerViewDockerUsesHealthColumn(t *testing.T) {
 	r := Report{
 		Platform: "docker",
 		Instances: []Instance{{
@@ -132,12 +182,12 @@ func TestRenderContainerViewDockerUsesHealthColumn(t *testing.T) {
 	}
 }
 
-// TestRenderContainerViewPodmanReportsTheHealthVerdict is the podman half of
-// the pair with the docker test above. The two platforms share one render
+// TestBuildContainerViewPodmanReportsTheHealthVerdict is the podman half of
+// the pair with the docker test above. The two platforms share one build
 // branch, so this pins that the verdict a quadlet's HealthCmd produces
 // actually reaches the table -- and that a container without a healthcheck
 // still falls back to n/a rather than an empty cell.
-func TestRenderContainerViewPodmanReportsTheHealthVerdict(t *testing.T) {
+func TestBuildContainerViewPodmanReportsTheHealthVerdict(t *testing.T) {
 	r := Report{
 		Platform: "podman",
 		Instances: []Instance{
@@ -155,10 +205,10 @@ func TestRenderContainerViewPodmanReportsTheHealthVerdict(t *testing.T) {
 	if !strings.Contains(got, "HEALTH") {
 		t.Errorf("podman reports the engine healthcheck verdict, got:\n%s", got)
 	}
-	if !strings.Contains(got, "healthy") {
+	if !strings.Contains(got, "[ok] solmq-connector|running|healthy|") {
 		t.Errorf("the verdict the quadlet healthcheck produced is missing, got:\n%s", got)
 	}
-	if !strings.Contains(got, NotApplicable) {
+	if !strings.Contains(got, "[ok] solmq-legacy|running|"+NotApplicable+"|") {
 		t.Errorf("a container with no healthcheck must still read %q, got:\n%s", NotApplicable, got)
 	}
 	if strings.Contains(got, "READY") {
@@ -166,69 +216,176 @@ func TestRenderContainerViewPodmanReportsTheHealthVerdict(t *testing.T) {
 	}
 }
 
-func TestRenderContainerViewAllNamespacesLeadsWithNamespace(t *testing.T) {
+func TestBuildContainerViewAllNamespacesLeadsWithNamespace(t *testing.T) {
 	// Under --all instances come from anywhere, so the run has no one namespace
-	// to put in the banner and each row carries its own.
+	// to put in the heading and each row carries its own.
 	r := Report{
 		Platform: "kubernetes",
 		Instances: []Instance{
-			{Name: "pod-a", Namespace: "prod", Container: &Container{State: StateRunning, Age: "1h0m", Image: "solace/x:1"}},
-			{Name: "pod-b", Namespace: "dev", Container: &Container{State: StateRunning, Age: "2h0m", Image: "solace/x:1"}},
+			{Name: "pod-a", Namespace: "prod", Container: &Container{State: StateRunning, Ready: "yes", Age: "1h0m", Image: "solace/x:1"}},
+			{Name: "pod-b", Namespace: "dev", Container: &Container{State: StateRunning, Ready: "yes", Age: "2h0m", Image: "solace/x:1"}},
 		},
 	}
 	got := render(t, r, ViewContainer, LevelBasic)
-	if !strings.Contains(got, "NAMESPACE") {
+	if !strings.Contains(got, "table NAMESPACE|NAME|") {
 		t.Errorf("a cluster-wide report needs the namespace column, got:\n%s", got)
 	}
-	if !strings.Contains(got, "prod") || !strings.Contains(got, "dev") {
+	if !strings.Contains(got, "[ok] prod|pod-a|") || !strings.Contains(got, "[ok] dev|pod-b|") {
 		t.Errorf("both namespaces should appear, got:\n%s", got)
 	}
 }
 
-func TestRenderApplicationViewBasicAndDetails(t *testing.T) {
+// TestContainerLevelFollowsTheTable pins choice 1a, condition by condition: what needs a
+// person is fail, what is on its way is warn, and a healthy instance is ok.
+func TestContainerLevelFollowsTheTable(t *testing.T) {
+	code := 137
+	cases := []struct {
+		name string
+		kube bool
+		c    Container
+		want output.Level
+	}{
+		{"kubernetes running and ready", true, Container{State: StateRunning, Ready: "yes"}, output.LevelOK},
+		{"kubernetes running, not ready yet", true, Container{State: StateRunning, Ready: "no"}, output.LevelWarn},
+		{"kubernetes restarted while serving", true, Container{State: StateRunning, Ready: "yes", Restarts: 2}, output.LevelWarn},
+		{"docker healthy", false, Container{State: StateRunning, Health: "healthy"}, output.LevelOK},
+		{"docker with no healthcheck", false, Container{State: StateRunning, Health: NotApplicable}, output.LevelOK},
+		{"docker starting", false, Container{State: StateRunning, Health: "starting"}, output.LevelWarn},
+		{"docker unhealthy", false, Container{State: StateRunning, Health: "unhealthy"}, output.LevelFail},
+		{"docker restarted while serving", false, Container{State: StateRunning, Health: "healthy", Restarts: 1}, output.LevelWarn},
+		{"exited", false, Container{State: StateExited, ExitCode: &code}, output.LevelFail},
+		{"a crash loop is restarting", true, Container{State: StateRestarting, Reason: "CrashLoopBackOff"}, output.LevelFail},
+		{"docker restarting", false, Container{State: StateRestarting}, output.LevelFail},
+		{"waiting with a crash loop reason", true, Container{State: StateWaiting, Reason: "CrashLoopBackOff"}, output.LevelFail},
+		{"waiting on an image pull", true, Container{State: StateWaiting, Reason: "ImagePullBackOff"}, output.LevelFail},
+		{"waiting on a bad config", true, Container{State: StateWaiting, Reason: "CreateContainerConfigError"}, output.LevelFail},
+		{"waiting while created", true, Container{State: StateWaiting, Reason: "ContainerCreating"}, output.LevelWarn},
+		{"waiting while initialising", true, Container{State: StateWaiting, Reason: "PodInitializing"}, output.LevelWarn},
+		{"waiting with no reason (a pending pod, a created container)", false, Container{State: StateWaiting}, output.LevelWarn},
+		{"paused", false, Container{State: StatePaused}, output.LevelWarn},
+		{"unknown", true, Container{State: StateUnknown}, output.LevelFail},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := containerLevel(c.kube, &c.c); got != c.want {
+				t.Errorf("containerLevel = %s, want %s", levelName(got), levelName(c.want))
+			}
+		})
+	}
+}
+
+func TestWorkloadLevelIsFailWhenNoReplicaIsReady(t *testing.T) {
+	cases := []struct {
+		name string
+		w    Workload
+		want output.Level
+	}{
+		{"all ready", Workload{Ready: 2, Desired: 2}, output.LevelOK},
+		{"short of replicas", Workload{Ready: 1, Desired: 2}, output.LevelWarn},
+		{"none ready", Workload{Ready: 0, Desired: 2}, output.LevelFail},
+		{"scaled to zero", Workload{}, output.LevelOK},
+	}
+	for _, c := range cases {
+		if got := workloadLevel(&c.w); got != c.want {
+			t.Errorf("%s: level = %s, want %s", c.name, levelName(got), levelName(c.want))
+		}
+	}
+}
+
+func TestHealthAndPartLevels(t *testing.T) {
+	cases := []struct {
+		status           string
+		wantHealth, part output.Level
+	}{
+		{"UP", output.LevelOK, output.LevelOK},
+		{"up", output.LevelOK, output.LevelOK},
+		{"DOWN", output.LevelFail, output.LevelWarn},
+		{"RECONNECTING", output.LevelWarn, output.LevelWarn},
+		{"OUT_OF_SERVICE", output.LevelWarn, output.LevelWarn},
+	}
+	for _, c := range cases {
+		if got := healthLevel(c.status); got != c.wantHealth {
+			t.Errorf("healthLevel(%q) = %s, want %s", c.status, levelName(got), levelName(c.wantHealth))
+		}
+		if got := partLevel(c.status); got != c.part {
+			t.Errorf("partLevel(%q) = %s, want %s", c.status, levelName(got), levelName(c.part))
+		}
+	}
+}
+
+func TestWorkflowLevelFailsOnlyARunningWorkflowThatIsNotConnected(t *testing.T) {
+	down := []NameStatus{{Name: "mq", Status: "DOWN"}}
+	cases := []struct {
+		name string
+		w    Workflow
+		want output.Level
+	}{
+		{"running and connected", Workflow{State: "running"}, output.LevelOK},
+		{"running, not connected", Workflow{State: "running", Degraded: down}, output.LevelFail},
+		{"stopped", Workflow{State: "stopped"}, output.LevelWarn},
+		{"stopped with a binder down", Workflow{State: "stopped", Degraded: down}, output.LevelWarn},
+	}
+	for _, c := range cases {
+		if got := workflowLevel(c.w); got != c.want {
+			t.Errorf("%s: level = %s, want %s", c.name, levelName(got), levelName(c.want))
+		}
+	}
+}
+
+func TestBuildApplicationViewBasicAndDetails(t *testing.T) {
 	basic := render(t, sample(), ViewApplication, LevelBasic)
-	// The banner is unchanged from what this verb printed before the container
-	// view existed.
-	if !strings.Contains(basic, "=== kubernetes  prod / solmq-connector / pod-a ===") {
-		t.Errorf("instance banner missing, got:\n%s", basic)
+	if !strings.Contains(basic, "== kubernetes  prod / solmq-connector / pod-a\n") {
+		t.Errorf("instance heading missing, got:\n%s", basic)
 	}
 	for _, must := range []string{
-		"leader-election mode:  active_standby",
-		"leader-election state: active",
-		"health:                UP",
-		"  workflows:",
-		"     0: running",
-		"    10: stopped",
+		// The leader-election answer is read, not judged: a standby is as healthy as the active.
+		"  [none] leader-election mode = active_standby\n",
+		"  [none] leader-election state = active\n",
+		"  [ok] health = UP\n",
+		"  -- workflows\n",
+		"    [ok] 0 = running\n",
+		"    [warn] 10 = stopped\n",
 	} {
 		if !strings.Contains(basic, must) {
 			t.Errorf("basic application block is missing %q, got:\n%s", must, basic)
 		}
 	}
 	// Enrichment is opt-in.
-	for _, mustNot := range []string{"uptime:", "version:", "java:", "config:", "heap:", "health components:"} {
+	for _, mustNot := range []string{"uptime", "version", "java", "config", "heap", "health components"} {
 		if strings.Contains(basic, mustNot) {
 			t.Errorf("basic level must not carry %q, got:\n%s", mustNot, basic)
 		}
 	}
 	// The container view is not in this rendering at all.
-	if strings.Contains(basic, "NAME ") || strings.Contains(basic, "== kubernetes  prod / solmq-connector ==") {
+	if strings.Contains(basic, "table ") || strings.Contains(basic, "== kubernetes  prod / solmq-connector\n") {
 		t.Errorf("the application view must not print the container table, got:\n%s", basic)
 	}
 
 	details := render(t, sample(), ViewApplication, LevelDetails)
 	for _, must := range []string{
-		"uptime:                3d 4h 31m",
-		"version:               2.14.1",
-		"java:                  openjdk 17.0.9",
-		"config:                /app/external/spring/config/application.yml",
-		"heap:                  412Mi of 1Gi (40%)",
-		"  health components:",
-		"    solace: UP",
-		"    ibmmq:  UP",
+		"  [none] uptime = 3d 4h 31m\n",
+		"  [none] version = 2.14.1\n",
+		"  [none] java = openjdk 17.0.9\n",
+		"  [none] config = /app/external/spring/config/application.yml\n",
+		"  [none] heap = 412Mi of 1Gi (40%)\n",
+		"  -- health components\n",
+		"    [ok] solace = UP\n",
+		"    [ok] ibmmq = UP\n",
 	} {
 		if !strings.Contains(details, must) {
 			t.Errorf("details application block is missing %q, got:\n%s", must, details)
 		}
+	}
+}
+
+func TestBuildHealthDownIsFailAndOtherWordsWarn(t *testing.T) {
+	r := Report{Platform: "docker", Instances: []Instance{
+		{Name: "a", Application: &Application{Health: "DOWN"}},
+		{Name: "b", Application: &Application{Health: "RECONNECTING"}},
+	}}
+	got := render(t, r, ViewApplication, LevelBasic)
+	if !strings.Contains(got, "[fail] health = DOWN\n") || !strings.Contains(got, "[warn] health = RECONNECTING\n") {
+		t.Errorf("health DOWN fails and another word warns, got:\n%s", got)
 	}
 }
 
@@ -246,11 +403,11 @@ func connectionsReport(conns []Connection, wfs []Workflow) Report {
 	}}}
 }
 
-// TestRenderConnectionsAndDegradedWorkflows covers how a running workflow that
-// is not connected reads: its row names what holds it down, the basic level
-// gets a connections block only when a binder is not UP and lists only those,
-// and the details level lists every binder.
-func TestRenderConnectionsAndDegradedWorkflows(t *testing.T) {
+// TestBuildConnectionsAndDegradedWorkflows covers how a running workflow that
+// is not connected reads: its row fails and names what holds it down, the basic
+// level gets a connections group only when a binder is not UP and lists only
+// those, and the details level lists every binder.
+func TestBuildConnectionsAndDegradedWorkflows(t *testing.T) {
 	conns := []Connection{
 		{Name: "mq-conn-1", Status: "RECONNECTING", Error: "JMSWMQ0018: Failed to connect to queue manager 'QM1'"},
 		{Name: "prod-solace", Status: "UP"},
@@ -262,16 +419,16 @@ func TestRenderConnectionsAndDegradedWorkflows(t *testing.T) {
 
 	basic := render(t, connectionsReport(conns, wfs), ViewApplication, LevelBasic)
 	for _, must := range []string{
-		"  connections:\n    mq-conn-1: RECONNECTING  JMSWMQ0018: Failed to connect to queue manager 'QM1'\n",
-		"    0: running (mq-conn-1: RECONNECTING)\n",
-		"    1: running\n",
+		"  -- connections\n    [warn] mq-conn-1 = RECONNECTING  JMSWMQ0018: Failed to connect to queue manager 'QM1'\n",
+		"    [fail] 0 = running (mq-conn-1: RECONNECTING)\n",
+		"    [ok] 1 = running\n",
 	} {
 		if !strings.Contains(basic, must) {
 			t.Errorf("basic block is missing %q, got:\n%s", must, basic)
 		}
 	}
-	// The block names the failing binder; the raw document is detail now.
-	for _, mustNot := range []string{"prod-solace", "health-detail:"} {
+	// The group names the failing binder; the raw document is detail now.
+	for _, mustNot := range []string{"prod-solace", "health-detail"} {
 		if strings.Contains(basic, mustNot) {
 			t.Errorf("basic level must not carry %q, got:\n%s", mustNot, basic)
 		}
@@ -279,25 +436,25 @@ func TestRenderConnectionsAndDegradedWorkflows(t *testing.T) {
 
 	details := render(t, connectionsReport(conns, wfs), ViewApplication, LevelDetails)
 	for _, must := range []string{
-		"    mq-conn-1:   RECONNECTING  JMSWMQ0018",
-		"    prod-solace: UP\n",
-		"health-detail:",
+		"    [warn] mq-conn-1 = RECONNECTING  JMSWMQ0018",
+		"    [ok] prod-solace = UP\n",
+		"health-detail",
 	} {
 		if !strings.Contains(details, must) {
 			t.Errorf("details block is missing %q, got:\n%s", must, details)
 		}
 	}
 
-	// Every binder UP: the basic report carries no connections block at all.
+	// Every binder UP: the basic report carries no connections group at all.
 	healthy := render(t, connectionsReport([]Connection{{Name: "mq-conn-1", Status: "UP"}}, wfs[1:]), ViewApplication, LevelBasic)
-	if strings.Contains(healthy, "connections:") {
-		t.Errorf("a healthy basic report must not carry the block, got:\n%s", healthy)
+	if strings.Contains(healthy, "connections") {
+		t.Errorf("a healthy basic report must not carry the group, got:\n%s", healthy)
 	}
 
 	// An older script sends no health document, so the raw detail is the only
 	// explanation and stays at the basic level.
 	old := render(t, connectionsReport(nil, []Workflow{{ID: "0", State: "running"}}), ViewApplication, LevelBasic)
-	if !strings.Contains(old, `health-detail:         {"status":"RECONNECTING"}`) || strings.Contains(old, "connections:") {
+	if !strings.Contains(old, `[none] health-detail = {"status":"RECONNECTING"}`) || strings.Contains(old, "connections") {
 		t.Errorf("without connections the raw detail stays at the basic level, got:\n%s", old)
 	}
 
@@ -312,61 +469,95 @@ func TestRenderConnectionsAndDegradedWorkflows(t *testing.T) {
 	}
 }
 
-// TestRenderHealthDocumentInFull covers what status --raw prints: the document
-// indented as JSON under its own header, after the workflows, in place of the
-// one-line health-detail copy.
-func TestRenderHealthDocumentInFull(t *testing.T) {
+// TestBuildHealthDocumentInFull covers what status --raw prints: the document
+// indented as JSON under its own heading, after the workflows, in place of the
+// one-line health-detail copy, as lines of the document and not as rows.
+func TestBuildHealthDocumentInFull(t *testing.T) {
 	r := connectionsReport(nil, []Workflow{{ID: "0", State: "running"}})
 	r.Instances[0].Application.HealthDocument = []byte(`{"status":"DOWN","components":{"binders":{"status":"DOWN"}}}`)
-	got := render(t, r, ViewApplication, LevelBasic)
-	want := "  health document:\n" +
-		"    {\n" +
-		"      \"status\": \"DOWN\",\n" +
-		"      \"components\": {\n" +
-		"        \"binders\": {\n" +
-		"          \"status\": \"DOWN\"\n" +
-		"        }\n" +
-		"      }\n" +
-		"    }\n"
-	if !strings.Contains(got, want) {
-		t.Errorf("want the document in full:\n%s\ngot:\n%s", want, got)
+	nodes := Build(r, ViewApplication, LevelBasic)
+	var lines []string
+	for _, n := range nodes[0].Nodes {
+		if n.Kind == NodeLine {
+			lines = append(lines, n.Text)
+		}
 	}
-	if strings.Contains(got, "health-detail:") {
+	want := []string{
+		"       health document",
+		"         {",
+		"           \"status\": \"DOWN\",",
+		"           \"components\": {",
+		"             \"binders\": {",
+		"               \"status\": \"DOWN\"",
+		"             }",
+		"           }",
+		"         }",
+	}
+	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
+		t.Errorf("want the document in full:\n%s\ngot:\n%s", strings.Join(want, "\n"), strings.Join(lines, "\n"))
+	}
+	got := dump(nodes, 0)
+	if strings.Contains(got, "health-detail") {
 		t.Errorf("the full document replaces the one-line copy, got:\n%s", got)
 	}
-	if strings.Index(got, "health document:") < strings.Index(got, "workflows:") {
+	if strings.Index(got, "health document") < strings.Index(got, "-- workflows") {
 		t.Errorf("the document belongs after the workflows, got:\n%s", got)
 	}
 }
 
-func TestRenderFailedInstanceKeepsItsBlock(t *testing.T) {
+func TestBuildFailedInstanceKeepsItsSection(t *testing.T) {
 	// The whole point of the rework: an instance whose script could not run
-	// still gets a block, with the failure as a body line under the container
+	// still gets a section, with the failure as a fail row under the container
 	// facts that explain it.
 	got := render(t, sample(), ViewAll, LevelBasic)
-	if !strings.Contains(got, "=== kubernetes  prod / solmq-connector / pod-b ===") {
-		t.Errorf("a failed instance must still get a banner, got:\n%s", got)
+	if !strings.Contains(got, "== kubernetes  prod / solmq-connector / pod-b\n") {
+		t.Errorf("a failed instance must still get a section, got:\n%s", got)
 	}
-	if !strings.Contains(got, "  status: could not run the status script: command terminated with exit code 126") {
-		t.Errorf("the failure should read as a status note, got:\n%s", got)
+	if !strings.Contains(got, "  [fail] could not run the status script: command terminated with exit code 126\n") {
+		t.Errorf("the failure should read as a fail row, got:\n%s", got)
 	}
 	// And the container table above it says why.
 	if strings.Index(got, "restarting (CrashLoopBackOff)") > strings.Index(got, "could not run the status script") {
-		t.Error("the container table should come before the application blocks")
+		t.Error("the container table should come before the application sections")
 	}
 }
 
-func TestRenderNotesAndScriptNotesShareOneIdiom(t *testing.T) {
+// TestBuildADeclinedInstallIsASkipRow covers the one failure that is a choice: the operator
+// said no to the install question, so the report says what it lacks without failing.
+func TestBuildADeclinedInstallIsASkipRow(t *testing.T) {
+	r := sample()
+	r.Instances[1].Error = "the status script is not installed, and the install prompt was declined"
+	r.Instances[1].Skipped = true
+	got := render(t, r, ViewApplication, LevelBasic)
+	if !strings.Contains(got, "  [skip] the status script is not installed, and the install prompt was declined\n") {
+		t.Errorf("a declined install is a skip row, got:\n%s", got)
+	}
+	if strings.Contains(got, "[fail]") {
+		t.Errorf("a declined install must not fail the report, got:\n%s", got)
+	}
+	doc, err := JSON(r)
+	if err != nil || strings.Contains(doc, "Skipped") || strings.Contains(doc, "skipped") {
+		t.Errorf("the choice is not part of the json document (err %v):\n%s", err, doc)
+	}
+}
+
+func TestBuildNotesAreWarnRowsWithoutTheStatusLeadIn(t *testing.T) {
 	r := sample()
 	r.Notes = []string{"no resource usage: metrics API not available"}
-	r.Instances[0].Application.Notes = []string{"status: workflows is not exposed"}
+	r.Instances[0].Application.Notes = []string{"status: workflows is not exposed", "a line the parser did not know"}
 	got := render(t, r, ViewAll, LevelBasic)
 	// A note the CLI made and a note the in-container script made read the same.
-	if !strings.Contains(got, "  status: workflows is not exposed") {
-		t.Errorf("the script's own note should keep its prefix, got:\n%s", got)
+	for _, must := range []string{
+		"  [warn] workflows is not exposed\n",
+		"  [warn] a line the parser did not know\n",
+		"[warn] no resource usage: metrics API not available\n",
+	} {
+		if !strings.Contains(got, must) {
+			t.Errorf("missing %q, got:\n%s", must, got)
+		}
 	}
-	if !strings.Contains(got, "status: no resource usage: metrics API not available") {
-		t.Errorf("a run-level note should be given the same prefix, got:\n%s", got)
+	if strings.Contains(got, "status:") {
+		t.Errorf("the tag replaces the lead-in, got:\n%s", got)
 	}
 	// Run-level notes are about the collection, so they come last.
 	if strings.Index(got, "no resource usage") < strings.Index(got, "leader-election mode") {
@@ -374,13 +565,13 @@ func TestRenderNotesAndScriptNotesShareOneIdiom(t *testing.T) {
 	}
 }
 
-func TestRenderEmptyReport(t *testing.T) {
-	if got := Render(Report{Platform: "docker"}, ViewAll, LevelBasic); len(got) != 0 {
-		t.Errorf("a report with no instances renders nothing, got %q", got)
+func TestBuildEmptyReport(t *testing.T) {
+	if got := Build(Report{Platform: "docker"}, ViewAll, LevelBasic); len(got) != 0 {
+		t.Errorf("a report with no instances builds nothing, got %v", got)
 	}
 }
 
-func TestRenderInstanceWithNoContainerFactsStillReportsItsApplication(t *testing.T) {
+func TestBuildInstanceWithNoContainerFactsStillReportsItsApplication(t *testing.T) {
 	// An engine query that failed leaves the container half nil; the
 	// application half is still worth printing, and the row is left out rather
 	// than filled with dashes.
@@ -391,15 +582,15 @@ func TestRenderInstanceWithNoContainerFactsStillReportsItsApplication(t *testing
 		Notes:     []string{"could not read the pod list"},
 	}
 	got := render(t, r, ViewAll, LevelBasic)
-	if strings.Contains(got, "NAME ") {
-		t.Errorf("no table should be printed when nothing was collected, got:\n%s", got)
+	if strings.Contains(got, "table ") {
+		t.Errorf("no table should be built when nothing was collected, got:\n%s", got)
 	}
-	if !strings.Contains(got, "leader-election state: active") {
+	if !strings.Contains(got, "[none] leader-election state = active") {
 		t.Errorf("the application half should still report, got:\n%s", got)
 	}
 }
 
-func TestJSONIsTheSameModelTheTablesRender(t *testing.T) {
+func TestJSONIsTheSameModelTheRowsAreBuiltFrom(t *testing.T) {
 	doc, err := JSON(sample())
 	if err != nil {
 		t.Fatalf("JSON: %v", err)

@@ -12,9 +12,9 @@ package main
 //   - spinner (the default): one line on stderr, rewritten in place, naming the
 //     step in flight. Only when stderr is a terminal, since the rewrite is
 //     meaningless in a file.
-//   - steps (--verbose): one durable line per step, printed when the step ends,
-//     always carrying its elapsed time -- which is what answers "why is this
-//     environment slow", and what survives a `2>` into a log.
+//   - steps (--verbose): one durable `::` step line per step, printed when the step
+//     ends, always carrying its elapsed time in its text -- which is what answers
+//     "why is this environment slow", and what survives a `2>` into a log.
 //
 // Everything here writes to stderr and only to stderr: the report is the
 // artifact and it owns stdout, so `status --output json > doc.json` is
@@ -25,10 +25,12 @@ package main
 
 import (
 	"fmt"
-	"os"
+	"io"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hafio/go-deploy-utility/output"
 )
 
 // progressMode is how a run reports the step it is on. progressOff is the zero
@@ -62,7 +64,7 @@ const progressLineWidth = 79
 // nil receiver and in progressOff, so call sites are one unconditional line
 // with no branching -- the same rule enableVirtualTerminal follows.
 type progress struct {
-	w    *os.File
+	w    io.Writer
 	mode progressMode
 	// frameRate and now are app.progressFrameRate and app.now, kept here so the
 	// frame goroutine and the step timer read them without reaching for the app.
@@ -91,7 +93,7 @@ type progress struct {
 // screen, and step lines would scroll under a report being cleared every tick),
 // then --verbose, which is an explicit request and so prints whether or not
 // stderr is a terminal, and only then the spinner, which needs one.
-func newProgress(o statusOpts, w *os.File, a app) *progress {
+func newProgress(o statusOpts, w io.Writer, a app) *progress {
 	switch {
 	case o.watch.on:
 		return &progress{w: w, mode: progressOff, frameRate: a.progressFrameRate, now: a.now}
@@ -136,7 +138,14 @@ func (p *progress) done(took time.Duration, format string, args ...any) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	fmt.Fprintf(p.w, "step: %s %s\n", fmt.Sprintf(format, args...), progressElapsed(took))
+	p.stepLine(fmt.Sprintf(format, args...), took)
+}
+
+// stepLine prints one durable step line, "    :: <label> <elapsed>", through the sink every
+// other line of the run is printed by. The elapsed time is part of the text: the sink has no
+// clock of its own.
+func (p *progress) stepLine(label string, took time.Duration) {
+	output.New(p.w).Step("%s %s", label, progressElapsed(took))
 }
 
 // stop ends the step in flight and leaves the stream as it found it: the live
@@ -220,7 +229,7 @@ func (p *progress) finishLocked() {
 		return
 	}
 	if p.mode == progressSteps {
-		fmt.Fprintf(p.w, "step: %s %s\n", p.label, progressElapsed(p.now().Sub(p.start)))
+		p.stepLine(p.label, p.now().Sub(p.start))
 	} else {
 		p.eraseLocked()
 	}

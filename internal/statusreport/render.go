@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/output"
+
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/validate"
 )
 
@@ -25,37 +27,175 @@ const (
 	ViewAll
 )
 
-// Render returns the report's lines, without a trailing blank. The caller
-// prints them; nothing here writes to a stream, so the same rendering serves
-// stdout, a watch redraw buffer, and a test.
-func Render(r Report, view View, level Level) []string {
-	var out []string
+// NodeKind says what one Node of a built report is, and so which sink method the caller
+// prints it with.
+type NodeKind int
+
+const (
+	// NodeSection is a heading (Sink.Section) over its Nodes, which print on the same sink.
+	NodeSection NodeKind = iota
+	// NodeGroup is the heading of a nested set of rows (Sink.Group); its Nodes print on the
+	// sink Group returns.
+	NodeGroup
+	// NodeRow is one key and value row at Level (Sink.KVRowAt). The rows that are siblings
+	// share one key width.
+	NodeRow
+	// NodeTable is a header and tagged rows (Sink.TaggedTable).
+	NodeTable
+	// NodeNote is a sentence at Level (OK, Warn, Skip, Fail or Info), whose text is data.
+	NodeNote
+	// NodeLine is text printed as it is (Sink.Line), for the raw health document.
+	NodeLine
+)
+
+// Node is one part of a built report, plain data with no printing. The caller walks the
+// tree and prints each node by its Kind; the package itself writes nothing, so the same
+// build serves stdout, a watch frame, a nil sink that only counts for --output json, and a
+// test. Level is the verdict of a row or a note; output.LevelNone is a value that was only
+// read, which carries no tag.
+type Node struct {
+	Kind  NodeKind
+	Level output.Level
+
+	// Title heads a NodeSection or a NodeGroup.
+	Title string
+	// Key and Value are a NodeRow's.
+	Key, Value string
+	// Header and Rows are a NodeTable's.
+	Header []string
+	Rows   []output.Row
+	// Text is a NodeNote's sentence or a NodeLine's line.
+	Text string
+	// Nodes are the children of a NodeSection or a NodeGroup.
+	Nodes []Node
+}
+
+// Build turns the report into the nodes the caller prints: one section for the engine's
+// view, one per instance for the connector's, then the run-level notes. The level of every
+// row follows one rule, the one solace-util reports Kubernetes by: ok is the expected
+// steady state, warn is "exists, not there yet", fail is "needs intervention", and a value
+// that was only read has no tag (output.LevelNone). The caller counts the tagged rows, and
+// a fail row is what makes status exit 1.
+func Build(r Report, view View, level Level) []Node {
+	var out []Node
 	if view != ViewApplication {
-		out = append(out, renderContainers(r, level)...)
+		out = append(out, containerSection(r, level)...)
 	}
 	if view != ViewContainer {
-		app := renderApplications(r, level)
-		if len(out) > 0 && len(app) > 0 {
-			out = append(out, "")
-		}
-		out = append(out, app...)
+		out = append(out, applicationSections(r, level)...)
 	}
 	// Run-level notes last: they are about the collection, not about any one
 	// instance, and an operator reads them after the facts they qualify.
 	for _, n := range r.Notes {
-		out = append(out, noteLine(n))
+		out = append(out, note(output.LevelWarn, n))
 	}
 	return out
 }
 
-// noteLine gives every note the same "status:" lead-in the in-container script
-// already uses for its own, so a problem found out here and a problem found in
-// there read the same way.
-func noteLine(n string) string {
-	if strings.HasPrefix(n, prefixNote) {
-		return n
+// note is a sentence row. The "status:" lead-in the in-container script puts on its own
+// notes is dropped: the tag says what it said.
+func note(l output.Level, text string) Node {
+	text = strings.TrimSpace(strings.TrimPrefix(text, prefixNote))
+	return Node{Kind: NodeNote, Level: l, Text: text}
+}
+
+// row is a key and value row at level l.
+func row(l output.Level, key, value string) Node {
+	return Node{Kind: NodeRow, Level: l, Key: key, Value: value}
+}
+
+// rows turns a builder's pairs into untagged rows, the facts that are only read.
+func rows(pairs [][2]string) []Node {
+	out := make([]Node, 0, len(pairs))
+	for _, p := range pairs {
+		out = append(out, row(output.LevelNone, p[0], p[1]))
 	}
-	return prefixNote + " " + n
+	return out
+}
+
+// ---- levels ------------------------------------------------------------------
+
+// waitingNotYet are the reasons a waiting container gives while it is on its way up. Any
+// other reason (CrashLoopBackOff, ImagePullBackOff, CreateContainerConfigError, ...) is an
+// error that needs a person.
+var waitingNotYet = map[string]bool{
+	"":                  true,
+	"ContainerCreating": true,
+	"PodInitializing":   true,
+	"Pending":           true,
+}
+
+// containerLevel is the verdict on one instance's engine facts. A container that is not
+// running, is restarting, is stuck waiting with an error, or fails its own health check
+// needs intervention; one that is starting, paused, not ready yet or has restarted while
+// serving is only not there yet.
+func containerLevel(kube bool, c *Container) output.Level {
+	switch c.State {
+	case StateRunning:
+		switch {
+		case !kube && c.Health == "unhealthy":
+			return output.LevelFail
+		case !kube && c.Health == "starting", kube && c.Ready == "no", c.Restarts > 0:
+			return output.LevelWarn
+		}
+		return output.LevelOK
+	case StateWaiting:
+		if waitingNotYet[c.Reason] {
+			return output.LevelWarn
+		}
+		return output.LevelFail
+	case StatePaused:
+		return output.LevelWarn
+	}
+	// exited, restarting (a crash loop) and unknown
+	return output.LevelFail
+}
+
+// workloadLevel is the verdict on the deployment row: none of its replicas ready needs
+// intervention, fewer than wanted is not there yet.
+func workloadLevel(w *Workload) output.Level {
+	switch {
+	case w.Desired > 0 && w.Ready == 0:
+		return output.LevelFail
+	case w.Ready < w.Desired:
+		return output.LevelWarn
+	}
+	return output.LevelOK
+}
+
+// healthLevel is the verdict on a health status: UP is as expected, DOWN needs a person,
+// any other word is not a verdict yet.
+func healthLevel(status string) output.Level {
+	switch {
+	case IsUp(status):
+		return output.LevelOK
+	case strings.EqualFold(strings.TrimSpace(status), "DOWN"):
+		return output.LevelFail
+	}
+	return output.LevelWarn
+}
+
+// partLevel is the verdict on one dependency of a healthy instance (a binder, a health
+// component): UP is as expected and anything else is a warning, since an instance whose
+// whole health is DOWN is already a fail row of its own, and a workflow that depends on a
+// binder is judged by its own row.
+func partLevel(status string) output.Level {
+	if IsUp(status) {
+		return output.LevelOK
+	}
+	return output.LevelWarn
+}
+
+// workflowLevel is the verdict on one workflow: a running workflow that is not connected
+// needs intervention, one that is not running is a warning.
+func workflowLevel(w Workflow) output.Level {
+	switch {
+	case w.State != "running":
+		return output.LevelWarn
+	case len(w.Degraded) > 0:
+		return output.LevelFail
+	}
+	return output.LevelOK
 }
 
 // ---- container view ----------------------------------------------------------
@@ -74,7 +214,10 @@ const (
 	colImage          = "IMAGE"
 )
 
-func renderContainers(r Report, level Level) []string {
+// containerSection is the engine's view: the table with a verdict per instance, the
+// workload rows, and under the details level one group per instance. It is nil when no
+// instance has engine facts.
+func containerSection(r Report, level Level) []Node {
 	if len(r.Instances) == 0 {
 		return nil
 	}
@@ -95,10 +238,10 @@ func renderContainers(r Report, level Level) []string {
 	// shares one, or in a column of its own when they differ, which is what a
 	// cluster-wide --all produces.
 	sharedNS, multiNS := namespaceScope(r)
-	t := NewTable(head...)
 	if multiNS {
-		t = NewTable(append([]string{"NAMESPACE"}, head...)...)
+		head = append([]string{"NAMESPACE"}, head...)
 	}
+	var body []output.Row
 	for _, inst := range r.Instances {
 		c := inst.Container
 		if c == nil {
@@ -107,42 +250,37 @@ func renderContainers(r Report, level Level) []string {
 			// why, so the row is left out rather than filled with dashes.
 			continue
 		}
-		row := make([]string, 0, len(head)+1)
+		cells := make([]string, 0, len(head))
 		if multiNS {
-			row = append(row, inst.Namespace)
+			cells = append(cells, inst.Namespace)
 		}
-		row = append(row, inst.Name, stateCell(c))
+		cells = append(cells, inst.Name, stateCell(c))
 		if kube {
-			row = append(row, c.Ready)
+			cells = append(cells, c.Ready)
 		} else {
-			row = append(row, c.Health)
+			cells = append(cells, c.Health)
 		}
-		row = append(row, strconv.Itoa(c.Restarts), c.Age)
+		cells = append(cells, strconv.Itoa(c.Restarts), c.Age)
 		if level == LevelDetails && kube {
-			row = append(row, c.Node)
+			cells = append(cells, c.Node)
 		}
-		row = append(row, c.Image)
-		t.Row(row...)
+		cells = append(cells, c.Image)
+		body = append(body, output.Row{Level: containerLevel(kube, c), Cells: cells})
 	}
-	if t.Empty() {
+	if len(body) == 0 {
 		return nil
 	}
 
-	out := []string{Banner(r.Platform, sharedNS, r.Group)}
-	out = append(out, t.Lines()...)
-	if w := renderWorkload(r.Workload); len(w) > 0 {
-		out = append(out, "")
-		out = append(out, w...)
-	}
+	nodes := []Node{{Kind: NodeTable, Header: head, Rows: body}}
+	nodes = append(nodes, workloadRows(r.Workload)...)
 	if level == LevelDetails {
 		for _, inst := range r.Instances {
-			if d := renderContainerDetail(inst); len(d) > 0 {
-				out = append(out, "")
-				out = append(out, d...)
+			if d := containerDetail(inst); d != nil {
+				nodes = append(nodes, *d)
 			}
 		}
 	}
-	return out
+	return []Node{{Kind: NodeSection, Title: Title(r.Platform, sharedNS, r.Group), Nodes: nodes}}
 }
 
 // namespaceScope decides where the namespace is reported: the one every
@@ -183,76 +321,77 @@ func stateCell(c *Container) string {
 	}
 }
 
-func renderWorkload(w *Workload) []string {
+// workloadRows are the deployment, with its verdict, and the service, which is only read.
+func workloadRows(w *Workload) []Node {
 	if w == nil {
 		return nil
 	}
-	var b kvBuilder
+	var out []Node
 	if w.Deployment != "" {
-		b.add("deployment", fmt.Sprintf("%s  %d/%d ready, %d up-to-date, %d available",
-			w.Deployment, w.Ready, w.Desired, w.UpToDate, w.Available))
+		out = append(out, row(workloadLevel(w), "deployment", fmt.Sprintf("%s  %d/%d ready, %d up-to-date, %d available",
+			w.Deployment, w.Ready, w.Desired, w.UpToDate, w.Available)))
 	}
 	if w.Service != "" {
 		svc := w.Service
 		if len(w.ServicePorts) > 0 {
 			svc += "  " + strings.Join(w.ServicePorts, ", ")
 		}
-		b.add("service", svc)
+		out = append(out, row(output.LevelNone, "service", svc))
 	}
-	return KV(0, b.pairs)
+	return out
 }
 
-// renderContainerDetail is the per-instance block the details level adds under
-// the table: the facts that do not fit a column, each dropped when it was not
-// collected. An instance with nothing extra to say prints no block at all.
-func renderContainerDetail(inst Instance) []string {
+// containerDetail is the per-instance group the details level adds under the table: the
+// facts that do not fit a column, each dropped when it was not collected. An instance with
+// nothing extra to say has no group at all.
+func containerDetail(inst Instance) *Node {
 	c := inst.Container
 	if c == nil {
 		return nil
 	}
 	var b kvBuilder
 	b.add("digest", c.Digest)
-	if c.ImageExpected != "" {
-		// Only ever set when it differs from what is running, so the wording can
-		// state the mismatch outright rather than leaving the reader to compare.
-		b.add("image-expected", c.ImageExpected+"  (env.yaml -- this instance is not running the configured image)")
-	}
 	b.add("started", c.StartedAt)
 	if c.RestartSource != "" {
 		b.add("restarts", strconv.Itoa(c.Restarts)+" (from "+c.RestartSource+")")
 	}
 	b.add("cpu", resourceLine(c.CPU))
 	b.add("memory", resourceLine(c.Memory))
-	lines := KV(2, b.pairs)
-	if len(c.Components) > 0 {
-		ct := NewTable("KIND", "NAME", "STATUS", "MOUNT")
-		for _, comp := range c.Components {
-			ct.Row(comp.Kind, comp.Name, comp.Status, comp.Detail)
-		}
-		lines = append(lines, "  components:")
-		for _, l := range ct.Lines() {
-			lines = append(lines, "    "+l)
-		}
+	nodes := rows(b.pairs)
+	if c.ImageExpected != "" {
+		// Only ever set when it differs from what is running, so the wording can
+		// state the mismatch outright rather than leaving the reader to compare.
+		nodes = append(nodes, row(output.LevelWarn, "image-expected",
+			c.ImageExpected+"  (env.yaml -- this instance is not running the configured image)"))
 	}
-	if len(lines) == 0 {
+	if len(c.Components) > 0 {
+		ct := make([]output.Row, 0, len(c.Components))
+		for _, comp := range c.Components {
+			ct = append(ct, output.Row{Level: output.LevelNone, Cells: []string{comp.Kind, comp.Name, comp.Status, comp.Detail}})
+		}
+		nodes = append(nodes, Node{Kind: NodeGroup, Title: "components", Nodes: []Node{
+			{Kind: NodeTable, Header: []string{"KIND", "NAME", "STATUS", "MOUNT"}, Rows: ct},
+		}})
+	}
+	if len(nodes) == 0 {
 		return nil
 	}
-	return append([]string{inst.Name}, lines...)
+	return &Node{Kind: NodeGroup, Title: inst.Name, Nodes: nodes}
 }
 
 // ---- application view --------------------------------------------------------
 
-func renderApplications(r Report, level Level) []string {
-	var out []string
+func applicationSections(r Report, level Level) []Node {
+	var out []Node
 	for _, inst := range r.Instances {
 		if inst.Application == nil && inst.Error == "" {
 			continue
 		}
-		if len(out) > 0 {
-			out = append(out, "")
-		}
-		out = append(out, InstanceBanner(r.Platform, inst.Namespace, groupOf(r, inst), inst.Name))
-		out = append(out, renderApplication(inst, level)...)
+		out = append(out, Node{
+			Kind:  NodeSection,
+			Title: Title(r.Platform, inst.Namespace, groupOf(r, inst), inst.Name),
+			Nodes: applicationNodes(inst, level),
+		})
 	}
 	return out
 }
@@ -268,85 +407,90 @@ func groupOf(r Report, inst Instance) string {
 	return r.Group
 }
 
-func renderApplication(inst Instance, level Level) []string {
-	var lines []string
+func applicationNodes(inst Instance, level Level) []Node {
+	var nodes []Node
 	app := inst.Application
 	if app != nil {
+		// The leader-election state is an answer, not a verdict: a standby is as healthy
+		// as the active instance, so it carries no tag.
 		var b kvBuilder
 		b.add("leader-election mode", app.LeaderElectionMode)
 		b.add("leader-election state", app.LeaderElectionState)
-		b.add("health", app.Health)
+		nodes = append(nodes, rows(b.pairs)...)
+		if app.Health != "" {
+			nodes = append(nodes, row(healthLevel(app.Health), "health", app.Health))
+		}
 		// The raw document is the only explanation an older script gives. Once
 		// its binders are read into the connections block, which names the
 		// failing one and its error, the document is detail.
 		// A document printed in full below makes the one-line copy redundant.
+		var d kvBuilder
 		if app.HealthDocument == nil && (level == LevelDetails || len(app.Connections) == 0) {
-			b.add("health-detail", app.HealthDetail)
+			d.add("health-detail", app.HealthDetail)
 		}
 		if level == LevelDetails {
-			b.add("uptime", app.Uptime)
-			b.add("version", app.Version)
-			b.add("java", app.Java)
-			b.add("config", app.Config)
-			b.add("heap", resourceLine(app.Heap))
+			d.add("uptime", app.Uptime)
+			d.add("version", app.Version)
+			d.add("java", app.Java)
+			d.add("config", app.Config)
+			d.add("heap", resourceLine(app.Heap))
 		}
-		lines = append(lines, KV(2, b.pairs)...)
-		lines = append(lines, renderConnections(app.Connections, level)...)
+		nodes = append(nodes, rows(d.pairs)...)
+		nodes = append(nodes, connectionsGroup(app.Connections, level)...)
 		if level == LevelDetails && len(app.HealthComponents) > 0 {
-			lines = append(lines, "  health components:")
-			pairs := make([][2]string, 0, len(app.HealthComponents))
+			g := Node{Kind: NodeGroup, Title: "health components"}
 			for _, hc := range app.HealthComponents {
-				pairs = append(pairs, [2]string{hc.Name, hc.Status})
+				g.Nodes = append(g.Nodes, row(partLevel(hc.Status), hc.Name, hc.Status))
 			}
-			lines = append(lines, KV(4, pairs)...)
+			nodes = append(nodes, g)
 		}
-		lines = append(lines, renderWorkflows(app.Workflows)...)
-		lines = append(lines, renderHealthDocument(app.HealthDocument)...)
+		nodes = append(nodes, workflowsGroup(app.Workflows)...)
+		nodes = append(nodes, healthDocument(app.HealthDocument)...)
 		for _, n := range app.Notes {
-			lines = append(lines, "  "+noteLine(n))
+			nodes = append(nodes, note(output.LevelWarn, n))
 		}
 	}
 	if inst.Error != "" {
-		// The failure is a body line under this instance's own banner, with the
+		// The failure is a row under this instance's own heading, with the
 		// container facts above it, rather than a bare line on stderr with nothing
-		// to explain it.
-		lines = append(lines, "  "+noteLine(inst.Error))
+		// to explain it. An install the operator declined is a skip: it was a
+		// choice, and the report says what it lacks.
+		l := output.LevelFail
+		if inst.Skipped {
+			l = output.LevelSkip
+		}
+		nodes = append(nodes, note(l, inst.Error))
 	}
-	return lines
+	return nodes
 }
 
-// renderWorkflows prints one row per workflow, ids right-aligned so the colons
-// line up and 0 stacks under 10 instead of stepping right -- the same rule the
-// in-container script follows when it is run by hand.
-func renderWorkflows(wfs []Workflow) []string {
+// workflowsGroup is one row per workflow, keyed by its id, with the binders and bindings
+// that are not UP after its state.
+func workflowsGroup(wfs []Workflow) []Node {
 	if len(wfs) == 0 {
 		return nil
 	}
-	width := 0
+	g := Node{Kind: NodeGroup, Title: "workflows"}
 	for _, w := range wfs {
-		if n := len(w.ID); n > width {
-			width = n
-		}
-	}
-	out := []string{"  workflows:"}
-	for _, w := range wfs {
-		row := "    " + strings.Repeat(" ", width-len(w.ID)) + w.ID + ": " + w.State
+		val := w.State
 		if len(w.Degraded) > 0 {
 			parts := make([]string, 0, len(w.Degraded))
 			for _, d := range w.Degraded {
 				parts = append(parts, d.Name+": "+d.Status)
 			}
-			row += " (" + strings.Join(parts, ", ") + ")"
+			val += " (" + strings.Join(parts, ", ") + ")"
 		}
-		out = append(out, row)
+		g.Nodes = append(g.Nodes, row(workflowLevel(w), w.ID, val))
 	}
-	return out
+	return []Node{g}
 }
 
-// renderHealthDocument prints the health document in full, indented as JSON
+// healthDocument prints the health document in full, indented as JSON
 // under its own header, so status --raw shows exactly what the instance
-// answered. A document that cannot be indented is printed as it came.
-func renderHealthDocument(doc json.RawMessage) []string {
+// answered. A document that cannot be indented is printed as it came. These are
+// lines of the document, not rows of the report, so they go through Line and keep
+// their indent.
+func healthDocument(doc json.RawMessage) []Node {
 	if len(doc) == 0 {
 		return nil
 	}
@@ -355,19 +499,19 @@ func renderHealthDocument(doc json.RawMessage) []string {
 	if json.Indent(&buf, doc, "", "  ") == nil {
 		text = buf.String()
 	}
-	out := []string{"  health document:"}
+	out := []Node{{Kind: NodeLine, Text: "       health document"}}
 	for _, l := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
-		out = append(out, "    "+l)
+		out = append(out, Node{Kind: NodeLine, Text: "         " + l})
 	}
 	return out
 }
 
-// renderConnections prints one row per binder: its status and the first line
-// of its error. At the basic level the block appears only when a binder is not
-// UP and lists only those, so its presence is the finding and a healthy report
-// is unchanged; the details level lists every binder.
-func renderConnections(conns []Connection, level Level) []string {
-	pairs := make([][2]string, 0, len(conns))
+// connectionsGroup is one row per binder: its status and the first line of its error. At
+// the basic level the group appears only when a binder is not UP and lists only those, so
+// its presence is the finding and a healthy report is unchanged; the details level lists
+// every binder.
+func connectionsGroup(conns []Connection, level Level) []Node {
+	var g Node
 	for _, c := range conns {
 		if c.Status == "" || (level != LevelDetails && IsUp(c.Status)) {
 			continue
@@ -376,12 +520,13 @@ func renderConnections(conns []Connection, level Level) []string {
 		if c.Error != "" {
 			val += "  " + c.Error
 		}
-		pairs = append(pairs, [2]string{c.Name, val})
+		g.Nodes = append(g.Nodes, row(partLevel(c.Status), c.Name, val))
 	}
-	if len(pairs) == 0 {
+	if len(g.Nodes) == 0 {
 		return nil
 	}
-	return append([]string{"  connections:"}, KV(4, pairs)...)
+	g.Kind, g.Title = NodeGroup, "connections"
+	return []Node{g}
 }
 
 // ---- json --------------------------------------------------------------------

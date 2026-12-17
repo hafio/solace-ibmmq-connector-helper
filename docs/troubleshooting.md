@@ -225,7 +225,7 @@ in [configuration.md](configuration.md), the verbs in
 - **Kubernetes: a namespace with anything else in it is never removed.** The
   occupants are listed and the namespace kept, with or without `--delete-namespace`.
 - **Kubernetes: `remove` says the namespace "was left in place".** The gate
-  never fails a remove that succeeded. The warning names why: the listing could
+  never fails a remove that succeeded. The `[warn]` row names why: the listing could
   not be read, you may not `delete namespaces` (asked before the question), you
   passed no `--delete-namespace` (`--no-prompt` alone keeps it), the question has no
   terminal (pass `--no-prompt --delete-namespace`), a list of one kind was

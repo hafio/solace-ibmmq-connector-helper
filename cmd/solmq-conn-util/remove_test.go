@@ -159,7 +159,7 @@ func runMinimalEnvVerbs(t *testing.T, a app, platform, section string) {
 			if code != 0 {
 				t.Fatalf("exit=%d, want 0\n%s", code, stderr)
 			}
-			if !strings.Contains(stderr, "ok: "+args[0]+" "+platform) {
+			if !strings.Contains(stderr, "[ ok ] "+args[0]+" "+platform) {
 				t.Errorf("stderr lacks the ok line:\n%s", stderr)
 			}
 		})
@@ -259,7 +259,7 @@ func TestRemoveKubernetesSparesAnOperatorSecretWithADerivedName(t *testing.T) {
 			if got := teardownObjects(q.calls[removeProbes].stdin); !reflect.DeepEqual(got, kubeTeardownObjects) {
 				t.Errorf("the teardown deletes %v, want %v:\n%s", got, kubeTeardownObjects, q.calls[removeProbes].stdin)
 			}
-			for _, w := range []string{"secret/" + c.existing, "leaving namespace"} {
+			for _, w := range []string{"secret/" + c.existing, "was left in place: it still holds"} {
 				if !strings.Contains(stderr, w) {
 					t.Errorf("stderr should carry %q, got:\n%s", w, stderr)
 				}
@@ -309,7 +309,7 @@ func TestRemoveKubernetesRefusesANameTheManifestCannotHold(t *testing.T) {
 		a := testApp(f)
 		asked := withPrompter(&a, true, "y\ny\n")
 		code, stderr := runKube(t, a, filepath.Join(dir, "env.yaml"), args...)
-		if code != 2 || !strings.Contains(stderr, "error: kubernetes: Service: name: must be a DNS label that starts with a letter") {
+		if code != 2 || !strings.Contains(stderr, "[fail] remove kubernetes: kubernetes: Service: name: must be a DNS label that starts with a letter") {
 			t.Errorf("%v: exit=%d, want 2 with the module's Service name rule:\n%s", args, code, stderr)
 		}
 		if len(f.calls) != 0 || asked.Len() != 0 {
@@ -441,17 +441,17 @@ func TestRemoveNamespaceGate(t *testing.T) {
 		want      []string
 	}{
 		{"--no-prompt alone keeps it and reads nothing", []string{noPromptFlagName}, false, "", removeProbes + 1, false,
-			[]string{"warning: namespace " + ns + " was left in place: --no-prompt alone never deletes a namespace; pass --no-prompt --delete-namespace to delete it"}},
+			[]string{"[warn] namespace " + ns + " was left in place: --no-prompt alone never deletes a namespace; pass --no-prompt --delete-namespace to delete it"}},
 		{"both flags delete it without asking", []string{noPromptFlagName, deleteNamespaceFlagName}, false, "", removeProbes + 1 + 2 + 1 + 1, true,
-			[]string{"ok: remove namespace kubernetes"}},
+			[]string{"[ ok ] namespace " + ns + " removed"}},
 		{"a yes and the typed name delete it", nil, true, "y\ny\n" + ns + "\n", removeProbes + 1 + 2 + 1 + 1, true,
-			[]string{"ok: remove namespace kubernetes"}},
+			[]string{"[ ok ] namespace " + ns + " removed"}},
 		{"a wrong name keeps it", nil, true, "y\ny\nprod\n", removeProbes + 1 + 2 + 1, false,
-			[]string{"remove: the name typed is not " + ns + "; namespace " + ns + " left in place"}},
+			[]string{"[warn] namespace " + ns + " was left in place: the name typed is not " + ns}},
 		{"a no keeps it", nil, true, "y\nn\n", removeProbes + 1 + 2 + 1, false,
-			[]string{"remove: namespace " + ns + " left in place"}},
+			[]string{"[warn] namespace " + ns + " was left in place, as answered"}},
 		{"no answer keeps it and names the flags", nil, true, "y\n", removeProbes + 1 + 2 + 1, false,
-			[]string{"warning: namespace " + ns + " was left in place, since it could not be asked about", "pass --no-prompt --delete-namespace instead"}},
+			[]string{"[warn] namespace " + ns + " was left in place, since it could not be asked about", "pass --no-prompt --delete-namespace instead"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			q := &occupiedRunner{}

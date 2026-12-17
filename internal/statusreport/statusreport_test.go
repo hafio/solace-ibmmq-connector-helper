@@ -1,7 +1,6 @@
 package statusreport
 
 import (
-	"strings"
 	"testing"
 	"time"
 )
@@ -128,76 +127,23 @@ func TestBytesAndCores(t *testing.T) {
 	}
 }
 
-func TestBanners(t *testing.T) {
+func TestTitle(t *testing.T) {
 	// A name that is not set is dropped, so a separator always sits between two
-	// real names -- and the instance form is unchanged from what this verb
-	// printed before the container view existed.
+	// real names.
 	cases := []struct {
 		name string
 		got  string
 		want string
 	}{
-		{"section, all names", Banner("kubernetes", "prod", "solmq-connector"), "== kubernetes  prod / solmq-connector =="},
-		{"section, no names", Banner("docker"), "== docker =="},
-		{"section, gap in the middle", Banner("docker", "", "solmq-connector"), "== docker  solmq-connector =="},
-		{"instance", InstanceBanner("kubernetes", "prod", "solmq-connector", "pod-a"), "=== kubernetes  prod / solmq-connector / pod-a ==="},
-		{"instance, podman has only the container", InstanceBanner("podman", "", "", "solmq"), "=== podman  solmq ==="},
+		{"all names", Title("kubernetes", "prod", "solmq-connector"), "kubernetes  prod / solmq-connector"},
+		{"no names", Title("docker"), "docker"},
+		{"gap in the middle", Title("docker", "", "solmq-connector"), "docker  solmq-connector"},
+		{"an instance", Title("kubernetes", "prod", "solmq-connector", "pod-a"), "kubernetes  prod / solmq-connector / pod-a"},
+		{"podman has only the container", Title("podman", "", "", "solmq"), "podman  solmq"},
 	}
 	for _, c := range cases {
 		if c.got != c.want {
 			t.Errorf("%s: got %q, want %q", c.name, c.got, c.want)
-		}
-	}
-}
-
-func TestTableAlignsColumnsAndNeverPadsTheLast(t *testing.T) {
-	tb := NewTable("NAME", "STATE", "IMAGE")
-	tb.Row("pod-a", "running", "solace/x:1")
-	tb.Row("much-longer-pod-b", "exited", "solace/x:2")
-	tb.Row("pod-c") // a row that stops early is padded, not a panic
-	got := tb.Lines()
-	want := []string{
-		"NAME               STATE    IMAGE",
-		"pod-a              running  solace/x:1",
-		"much-longer-pod-b  exited   solace/x:2",
-		"pod-c              -        -",
-	}
-	if len(got) != len(want) {
-		t.Fatalf("got %d lines, want %d:\n%s", len(got), len(want), strings.Join(got, "\n"))
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("line %d = %q, want %q", i, got[i], want[i])
-		}
-		if strings.HasSuffix(got[i], " ") {
-			t.Errorf("line %d has trailing whitespace: %q", i, got[i])
-		}
-	}
-}
-
-func TestTableEmptyReportsNoRows(t *testing.T) {
-	tb := NewTable("NAME")
-	if !tb.Empty() {
-		t.Error("a table with no rows should report Empty")
-	}
-	tb.Row("pod-a")
-	if tb.Empty() {
-		t.Error("a table with a row should not report Empty")
-	}
-}
-
-func TestKVAlignsValuesOnTheWidestKey(t *testing.T) {
-	got := KV(2, [][2]string{
-		{"health", "UP"},
-		{"leader-election state", "active"},
-	})
-	want := []string{
-		"  health:                UP",
-		"  leader-election state: active",
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("line %d = %q, want %q", i, got[i], want[i])
 		}
 	}
 }

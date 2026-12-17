@@ -76,32 +76,37 @@ func removeKubernetes(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 	k := e.Kubernetes
 	set, serr := gen.KubernetesRemoveSet(e)
 	if serr != nil {
-		return usageExit(serr)
+		return o.a.failUsage(o.action+" "+tgtKubernetes, serr)
 	}
 	manifest, merr := set.Manifest()
 	if merr != nil {
-		return usageExitEach(merr)
+		return o.a.failUsage(o.action+" "+tgtKubernetes, merr)
 	}
-	out := &capture{}
+	out := o.a.capture()
 	kc, cerr := newKube(r, k, out)
 	if cerr != nil {
-		return errExit(cerr)
+		return o.a.fail(o.action+" "+tgtKubernetes, cerr)
 	}
 	kprobes, kerr := runner.KubernetesProbes(o.action, set.Namespace, set.Objects, set.PV != "")
 	if kerr != nil {
-		return errExit(kerr)
+		return o.a.fail(o.action+" "+tgtKubernetes, kerr)
 	}
-	if code, ok := preflight(o.action, validate.PlatformKubernetes, kc, nil, kprobes, out); !ok {
+	if code, ok := o.a.preflight(o.action, validate.PlatformKubernetes, kc, nil, kprobes); !ok {
 		return code
 	}
 	// The set holds no Namespace and no CustomResourceDefinition, which Delete refuses.
 	_, rerr := kc.Delete(bg(), []byte(manifest), kube.DeleteOptions{})
-	if code := report(o.action, tgtKubernetes, out.Take(), rerr); code != 0 {
+	if rerr != nil {
 		// A failed teardown leaves the namespace alone: whatever did not come
 		// down is still in there.
+		return o.a.finish(o.action+" "+tgtKubernetes, rerr)
+	}
+	// The namespace offer follows the delete; its rows say what became of the namespace and
+	// the closing line is the command's.
+	if code := removeNamespace(kc, o, k, set.Objects); code != 0 {
 		return code
 	}
-	return removeNamespace(kc, o, k, set.Objects)
+	return o.a.finish(o.action+" "+tgtKubernetes, nil)
 }
 
 // removeDocker takes the compose project down with a file naming only the
@@ -112,18 +117,18 @@ func removeDocker(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 	d := e.Docker
 	file, terr := compose.Teardown(d.ProjectName, d.Name)
 	if terr != nil {
-		return usageExitEach(terr)
+		return o.a.failUsage(o.action+" "+tgtDocker, terr)
 	}
-	out := &capture{}
+	out := o.a.capture()
 	dc, derr := newDocker(r, d, out)
 	if derr != nil {
-		return errExit(derr)
+		return o.a.fail(o.action+" "+tgtDocker, derr)
 	}
-	if code, ok := preflight(o.action, validate.PlatformDocker, nil, dc, nil, out); !ok {
+	if code, ok := o.a.preflight(o.action, validate.PlatformDocker, nil, dc, nil); !ok {
 		return code
 	}
 	_, rerr := dc.ComposeDown(bg(), containercli.ComposeOptions{File: file, Project: d.ProjectName, Dir: envDirOf(o.envPath)})
-	return report(o.action, tgtDocker, out.Take(), rerr)
+	return o.a.finish(o.action+" "+tgtDocker, rerr)
 }
 
 // removePodman stops the service, removes its unit and reloads the generator,
@@ -140,22 +145,22 @@ func removePodman(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 	// session that cannot be repaired exits 1: see runner.ResolveQuadletScope.
 	sc, serr := runner.ResolveQuadletScope(o.host.scope, p.Rootful)
 	if serr != nil {
-		return errExit(serr)
+		return o.a.fail(o.action+" "+tgtPodman, serr)
 	}
-	out := &capture{}
+	out := o.a.capture()
 	ec, eerr := newPodmanEngine(r, p, sc, out)
 	if eerr != nil {
-		return errExit(eerr)
+		return o.a.fail(o.action+" "+tgtPodman, eerr)
 	}
 	pc, perr := newPodman(r, p, sc, out)
 	if perr != nil {
-		return errExit(perr)
+		return o.a.fail(o.action+" "+tgtPodman, perr)
 	}
 	sd, derr := newSystemd(r, sc, out)
 	if derr != nil {
-		return errExit(derr)
+		return o.a.fail(o.action+" "+tgtPodman, derr)
 	}
-	if code, ok := preflight(o.action, validate.PlatformPodman, nil, ec, nil, out); !ok {
+	if code, ok := o.a.preflight(o.action, validate.PlatformPodman, nil, ec, nil); !ok {
 		return code
 	}
 	unitFile := podmangen.UnitFilename(p.Name)
@@ -169,5 +174,5 @@ func removePodman(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 	if rerr == nil {
 		rerr = serr2
 	}
-	return report(o.action, tgtPodman, out.Take(), rerr)
+	return o.a.finish(o.action+" "+tgtPodman, rerr)
 }

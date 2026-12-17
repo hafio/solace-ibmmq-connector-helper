@@ -2,9 +2,7 @@ package main
 
 import (
 	"bytes"
-	"fmt"
 	"io"
-	"os"
 	"strings"
 	"sync"
 
@@ -36,12 +34,18 @@ import (
 type capture struct {
 	mu sync.Mutex
 	b  bytes.Buffer
+	// live, when set, also receives everything written, as it arrives, so the child's output
+	// shows while it runs and the buffer is only for code that reads it.
+	live io.Writer
 }
 
 // Write keeps p.
 func (c *capture) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.live != nil {
+		_, _ = c.live.Write(p)
+	}
 	return c.b.Write(p)
 }
 
@@ -175,11 +179,12 @@ func clientNotices(platform string, e *spec.Env) []string {
 	return out
 }
 
-// noteClients prints each clientNotices line as an info line on stderr. A command
+// noteClients prints each clientNotices line as an [info] row on stderr. A command
 // calls it once per run, after the env file is read and the platform is settled and
 // before the first client runs.
-func noteClients(platform string, e *spec.Env) {
+func (a *app) noteClients(platform string, e *spec.Env) {
+	s := a.progress()
 	for _, n := range clientNotices(platform, e) {
-		fmt.Fprintln(os.Stderr, "info:", n)
+		s.Info("%s", n)
 	}
 }

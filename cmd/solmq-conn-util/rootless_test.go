@@ -110,8 +110,9 @@ func runPodmanVerb(t *testing.T, verb, section string, a app) (int, string) {
 		withPrompter(&a, true, "y\n")
 	}
 	var code int
-	stderr := captureStderr(t, func() { code = dispatch(args, a) })
-	return code, stderr
+	var stdout, stderr string
+	stdout = captureStdout(t, func() { stderr = captureStderr(t, func() { code = dispatch(args, a) }) })
+	return code, stdout + stderr // validate's report is on stdout, everything else on stderr
 }
 
 func unitWritten(quadletDir string) bool {
@@ -136,7 +137,7 @@ func TestDeployPodmanRootlessLinger(t *testing.T) {
 	}{
 		{"already lingers: no enable call", &probeRunner{}, 0, nil, false, true},
 		{"off: enabled for the user's own account", &probeRunner{linger: "no"}, 0,
-			[]string{"note: enabled linger for alice"}, true, true},
+			[]string{"[info] enabled linger for alice"}, true, true},
 		{"enable refused: the administrator form", &probeRunner{linger: "no", enableErr: errors.New("exit status 1")}, 1,
 			[]string{"linger is not enabled for alice (Linger=no)", "sudo loginctl enable-linger alice"}, true, false},
 		{"probe fails: an error naming the command", &probeRunner{lingerErr: errors.New("exit status 1")}, 1,

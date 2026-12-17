@@ -116,7 +116,7 @@ func resolveInstanceSession(t instanceRequest, a app) (instanceSession, error) {
 		return s, err
 	}
 
-	platform, err := resolvePlatform(t.platform, presentPlatforms(e), !t.explicitTargets(), a.prompter)
+	platform, err := a.resolvePlatform(t.platform, presentPlatforms(e), !t.explicitTargets(), false)
 	if err != nil {
 		return s, err
 	}
@@ -141,7 +141,7 @@ func resolveInstanceSession(t instanceRequest, a app) (instanceSession, error) {
 
 	s = instanceSession{verb: t.verb, env: e, platform: platform, ns: ns, host: a.host}
 	// Once per run: a watch tick or a second target reuses this session.
-	noteClients(platform, e)
+	a.noteClients(platform, e)
 	switch platform {
 	case validate.PlatformKubernetes:
 		s.kube, err = newKube(a.r, e.Kubernetes, nil)
@@ -604,7 +604,7 @@ type pickerLine struct {
 //
 // found is false when the picker was printed instead: discovery turned up more
 // than one instance and the operator named none, so there is nothing to act on
-// until they say which. An error is a run that could not get that far at all.
+// until they say which, and the caller exits 2. An error is a run that could not get that far at all.
 //
 // named is the operator's --pod/--container value, "" when they gave none, and
 // line is what the picker rebuilds its paste-back commands from. Each verb
@@ -615,7 +615,7 @@ type pickerLine struct {
 // `get pods <name>` call on kubernetes was to learn which container to name,
 // and the namespace it also read back was the one the query was already scoped
 // by.
-func resolveOneInstance(sess instanceSession, named string, line pickerLine) (instanceRef, bool, error) {
+func resolveOneInstance(a app, sess instanceSession, named string, line pickerLine) (instanceRef, bool, error) {
 	var ref instanceRef
 	flag := podOrContainerFlag(sess.platform)
 
@@ -649,7 +649,7 @@ func resolveOneInstance(sess instanceSession, named string, line pickerLine) (in
 	if len(refs) == 1 {
 		return refs[0], true, nil
 	}
-	printInstancePicker(os.Stdout, sess, line, refs)
+	a.printInstancePicker(sess, line, refs)
 	return ref, false, nil
 }
 
@@ -657,16 +657,23 @@ func resolveOneInstance(sess instanceSession, named string, line pickerLine) (in
 // pasted back verbatim, which is the point of it: an operator who ran the verb
 // and got three pods should not have to retype the flags they already gave.
 //
-// It goes to stdout because it is the answer to the run, not a diagnostic about
-// it.
-func printInstancePicker(w io.Writer, sess instanceSession, line pickerLine, refs []instanceRef) {
+// The commands go to stdout because they are the answer to the run, not a diagnostic about
+// it; the [fail] row that says the run needs one of them goes to stderr first, since an
+// ambiguous request is a usage error (exit 2).
+func (a *app) printInstancePicker(sess instanceSession, line pickerLine, refs []instanceRef) {
 	flag := podOrContainerFlag(sess.platform)
-	fmt.Fprintf(w, "%d %s match; %s takes one. Run one of:\n\n", len(refs), instanceNoun(sess.platform, len(refs)), sess.verb)
+	n, noun := len(refs), instanceNoun(sess.platform, len(refs))
+	a.progress().Fail("%s %s: %d %s match and none was named", sess.verb, sess.platform, n, noun)
+	w := a.results()
+	w.Line("%d %s match; %s takes one. Run one of:", n, noun, sess.verb)
+	w.Line("")
 	for _, ref := range refs {
-		fmt.Fprintln(w, "  "+pickerCommand(line, flag, ref.name))
+		w.Line("  %s", pickerCommand(line, flag, ref.name))
 	}
-	fmt.Fprintf(w, "\nor by index, 0-%d in the order listed:\n\n", len(refs)-1)
-	fmt.Fprintln(w, "  "+pickerCommand(line, flag, "0"))
+	w.Line("")
+	w.Line("or by index, 0-%d in the order listed:", n-1)
+	w.Line("")
+	w.Line("  %s", pickerCommand(line, flag, "0"))
 }
 
 // pickerCommand assembles one paste-able line: what came before the instance,

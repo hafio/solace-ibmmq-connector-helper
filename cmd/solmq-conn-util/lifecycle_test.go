@@ -64,7 +64,7 @@ func TestLifecycleVerbsActInPlace(t *testing.T) {
 					t.Errorf("call %d = %v, want %v", i, f.calls[i].argv, w)
 				}
 			}
-			if !strings.Contains(stderr, "ok: "+c.verb+" "+c.platform) {
+			if !strings.Contains(stderr, "[ ok ] "+c.verb+" "+c.platform) {
 				t.Errorf("stderr = %q, want the ok line", stderr)
 			}
 		})
@@ -144,13 +144,13 @@ func TestLifecycleRolloutWait(t *testing.T) {
 		want       []string
 	}{
 		{"start, refused", "start", queuedResp{forbidden, exit1}, 0,
-			[]string{"warning: the wait for deployment/solmq-connector to roll out was refused", "the change was applied", "ok: start kubernetes"}},
+			[]string{"[warn] the wait for deployment/solmq-connector to roll out was refused", "the change was applied", "[ ok ] start kubernetes"}},
 		{"restart, refused", "restart", queuedResp{forbidden, exit1}, 0,
-			[]string{"warning: the wait for deployment/solmq-connector to roll out was refused", "ok: restart kubernetes"}},
+			[]string{"[warn] the wait for deployment/solmq-connector to roll out was refused", "[ ok ] restart kubernetes"}},
 		{"start, timed out", "start", queuedResp{"error: timed out waiting for the condition", exit1}, 1,
-			[]string{"error: start kubernetes failed", "deployment/solmq-connector did not finish rolling out"}},
+			[]string{"[fail] start kubernetes:", "deployment/solmq-connector did not finish rolling out"}},
 		{"restart, rollout failed", "restart", queuedResp{`error: deployment "solmq-connector" exceeded its progress deadline`, exit1}, 1,
-			[]string{"error: restart kubernetes failed", "exceeded its progress deadline"}},
+			[]string{"[fail] restart kubernetes:", "exceeded its progress deadline"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -187,7 +187,7 @@ func TestLifecycleRolloutWait(t *testing.T) {
 }
 
 // A client key that names a program other than the standard one is said once before
-// the first command runs (noteClients: "info: <key>: running <cli> in place of
+// the first command runs (noteClients: "[info] <key>: running <cli> in place of
 // <standard>"), and the command then runs that program. A key the module refuses
 // (here a privilege-escalation wrapper) is a usage error, exit 2, before anything runs.
 func TestLifecycleNamesANonStandardCLIAndRefusesAWrapper(t *testing.T) {
@@ -200,7 +200,7 @@ func TestLifecycleNamesANonStandardCLIAndRefusesAWrapper(t *testing.T) {
 
 	f := useFakeRunner(t)
 	code, stderr := runKube(t, testApp(f), envWith("/opt/bin/kubectl"), "stop")
-	if code != 0 || !strings.Contains(stderr, "info: kubernetes.cli: running /opt/bin/kubectl in place of kubectl") {
+	if code != 0 || !strings.Contains(stderr, "[info] kubernetes.cli: running /opt/bin/kubectl in place of kubectl") {
 		t.Errorf("exit=%d, want 0 with the info line:\n%s", code, stderr)
 	}
 	if len(f.calls) != 2 || f.calls[0].argv[0] != "/opt/bin/kubectl" || f.calls[1].argv[0] != "/opt/bin/kubectl" {
@@ -208,7 +208,7 @@ func TestLifecycleNamesANonStandardCLIAndRefusesAWrapper(t *testing.T) {
 	}
 
 	f = useFakeRunner(t)
-	if _, stderr := runKube(t, testApp(f), envWith("kubectl"), "stop"); strings.Contains(stderr, "info:") {
+	if _, stderr := runKube(t, testApp(f), envWith("kubectl"), "stop"); strings.Contains(stderr, "[info]") {
 		t.Errorf("the standard program is not announced:\n%s", stderr)
 	}
 

@@ -15,6 +15,7 @@ import (
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
+	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/podman"
 	"github.com/hafio/go-deploy-utility/runner/runnertest"
 	"github.com/hafio/go-deploy-utility/systemd"
@@ -323,7 +324,7 @@ func TestPodmanDeployReloadThenStart(t *testing.T) {
 			d := &deployFns{answer: true, f: f, changed: c.changed}
 			env := []string{"XDG_RUNTIME_DIR=/run/user/1000"}
 			var w strings.Builder
-			cancelled, err := PodmanDeploy(bg(), sysd(t, f, c.user, env...), &w, []string{"solmq-connector.service"},
+			cancelled, err := PodmanDeploy(bg(), sysd(t, f, c.user, env...), output.New(&w), []string{"solmq-connector.service"},
 				d.changedFor, d.approve, d.write, d.verify, d.store)
 			if err != nil || cancelled {
 				t.Fatalf("err = %v, cancelled = %v", err, cancelled)
@@ -387,7 +388,7 @@ func TestPodmanDeployChangedForSeesTheRunningServices(t *testing.T) {
 	f := &runnertest.Fake{Script: runnertest.Seq(runnertest.Reply{Stdout: "active\n"})}
 	var seen map[string]bool
 	d := &deployFns{answer: true, f: f}
-	_, err := PodmanDeploy(bg(), sysd(t, f, false), &strings.Builder{}, []string{"a.service"},
+	_, err := PodmanDeploy(bg(), sysd(t, f, false), nil, []string{"a.service"},
 		func(running map[string]bool) bool { seen = running; return false }, d.approve, d.write, d.verify, d.store)
 	if err != nil {
 		t.Fatal(err)
@@ -403,7 +404,7 @@ func TestPodmanDeployDeclinedChangesNothing(t *testing.T) {
 	f := &runnertest.Fake{Script: runnertest.Seq(runnertest.Reply{Stdout: "active\n"})}
 	d := &deployFns{answer: false, f: f, changed: true}
 	var w strings.Builder
-	cancelled, err := PodmanDeploy(bg(), sysd(t, f, true), &w, []string{"a.service"}, d.changedFor, d.approve, d.write, d.verify, d.store)
+	cancelled, err := PodmanDeploy(bg(), sysd(t, f, true), output.New(&w), []string{"a.service"}, d.changedFor, d.approve, d.write, d.verify, d.store)
 	if err != nil || !cancelled || w.String() != "" {
 		t.Fatalf("out = %q, cancelled = %v, err = %v; want a cancelled, silent deploy", w.String(), cancelled, err)
 	}
@@ -422,7 +423,7 @@ func TestPodmanDeployUnaskableQuestionStopsBeforeAnyWrite(t *testing.T) {
 	f := &runnertest.Fake{Script: runnertest.Seq(runnertest.Reply{Stdout: "active\n"})}
 	d := &deployFns{askErr: fmt.Errorf("confirming the redeploy interactively: no terminal; pass --no-prompt instead"),
 		f: f, changed: true}
-	cancelled, err := PodmanDeploy(bg(), sysd(t, f, false), &strings.Builder{}, []string{"a.service"},
+	cancelled, err := PodmanDeploy(bg(), sysd(t, f, false), nil, []string{"a.service"},
 		d.changedFor, d.approve, d.write, d.verify, d.store)
 	if err == nil || cancelled || !strings.Contains(err.Error(), "--no-prompt") {
 		t.Fatalf("err = %v, cancelled = %v; want the question's own error", err, cancelled)
@@ -436,7 +437,7 @@ func TestPodmanDeployUnaskableQuestionStopsBeforeAnyWrite(t *testing.T) {
 func TestPodmanDeployWriteFailureStopsBeforeSystemctl(t *testing.T) {
 	f := &runnertest.Fake{Script: runnertest.Seq(runnertest.Reply{Stdout: "inactive\n", Code: 3})}
 	d := &deployFns{writeErr: fmt.Errorf("boom"), f: f, changed: true}
-	cancelled, err := PodmanDeploy(bg(), sysd(t, f, false), &strings.Builder{}, []string{"a.service"},
+	cancelled, err := PodmanDeploy(bg(), sysd(t, f, false), nil, []string{"a.service"},
 		d.changedFor, d.approve, d.write, d.verify, d.store)
 	if err == nil || err.Error() != "boom" || cancelled {
 		t.Fatalf("err = %v, want the write's own", err)
@@ -454,7 +455,7 @@ func TestPodmanDeployVerifiesTheProgramBeforeSecretsAndStart(t *testing.T) {
 	t.Run("order: write, reload, verify, store, start", func(t *testing.T) {
 		f := &runnertest.Fake{Script: runnertest.Seq(runnertest.Reply{Stdout: "inactive\n", Code: 3})}
 		d := &deployFns{answer: true, f: f, changed: true}
-		if _, err := PodmanDeploy(bg(), sysd(t, f, false), &strings.Builder{}, []string{"a.service"},
+		if _, err := PodmanDeploy(bg(), sysd(t, f, false), nil, []string{"a.service"},
 			d.changedFor, d.approve, d.write, d.verify, d.store); err != nil {
 			t.Fatal(err)
 		}
@@ -469,7 +470,7 @@ func TestPodmanDeployVerifiesTheProgramBeforeSecretsAndStart(t *testing.T) {
 	t.Run("a failed verify stores nothing and starts nothing", func(t *testing.T) {
 		f := &runnertest.Fake{Script: runnertest.Seq(runnertest.Reply{Stdout: "inactive\n", Code: 3})}
 		d := &deployFns{answer: true, f: f, changed: true, verifyErr: fmt.Errorf("different podman")}
-		cancelled, err := PodmanDeploy(bg(), sysd(t, f, false), &strings.Builder{}, []string{"a.service"},
+		cancelled, err := PodmanDeploy(bg(), sysd(t, f, false), nil, []string{"a.service"},
 			d.changedFor, d.approve, d.write, d.verify, d.store)
 		if cancelled || err == nil || !strings.Contains(err.Error(), "different podman") ||
 			!strings.Contains(err.Error(), "no secret was created and nothing was started") {
@@ -482,7 +483,7 @@ func TestPodmanDeployVerifiesTheProgramBeforeSecretsAndStart(t *testing.T) {
 	t.Run("a failed store ends the deploy before the start", func(t *testing.T) {
 		f := &runnertest.Fake{Script: runnertest.Seq(runnertest.Reply{Stdout: "inactive\n", Code: 3})}
 		d := &deployFns{answer: true, f: f, changed: true, storeErr: fmt.Errorf("no space")}
-		if _, err := PodmanDeploy(bg(), sysd(t, f, false), &strings.Builder{}, []string{"a.service"},
+		if _, err := PodmanDeploy(bg(), sysd(t, f, false), nil, []string{"a.service"},
 			d.changedFor, d.approve, d.write, d.verify, d.store); err == nil || err.Error() != "no space" {
 			t.Fatalf("err = %v, want the store's own", err)
 		}
@@ -493,7 +494,7 @@ func TestPodmanDeployVerifiesTheProgramBeforeSecretsAndStart(t *testing.T) {
 	t.Run("unchanged and stopped: verified for the start, nothing stored", func(t *testing.T) {
 		f := &runnertest.Fake{Script: runnertest.Seq(runnertest.Reply{Stdout: "inactive\n", Code: 3})}
 		d := &deployFns{answer: true, f: f}
-		if _, err := PodmanDeploy(bg(), sysd(t, f, false), &strings.Builder{}, []string{"a.service"},
+		if _, err := PodmanDeploy(bg(), sysd(t, f, false), nil, []string{"a.service"},
 			d.changedFor, d.approve, d.write, d.verify, d.store); err != nil {
 			t.Fatal(err)
 		}
@@ -504,7 +505,7 @@ func TestPodmanDeployVerifiesTheProgramBeforeSecretsAndStart(t *testing.T) {
 	t.Run("unchanged and running: nothing to verify", func(t *testing.T) {
 		f := &runnertest.Fake{Script: runnertest.Seq(runnertest.Reply{Stdout: "active\n"})}
 		d := &deployFns{answer: true, f: f}
-		if _, err := PodmanDeploy(bg(), sysd(t, f, false), &strings.Builder{}, []string{"a.service"},
+		if _, err := PodmanDeploy(bg(), sysd(t, f, false), nil, []string{"a.service"},
 			d.changedFor, d.approve, d.write, d.verify, d.store); err != nil {
 			t.Fatal(err)
 		}
@@ -517,7 +518,7 @@ func TestPodmanDeployVerifiesTheProgramBeforeSecretsAndStart(t *testing.T) {
 func TestPodmanDeploySystemModeNoUserFlag(t *testing.T) {
 	f := &runnertest.Fake{}
 	d := &deployFns{answer: true, f: f, changed: true}
-	if _, err := PodmanDeploy(bg(), sysd(t, f, false), &strings.Builder{}, []string{"a.service"},
+	if _, err := PodmanDeploy(bg(), sysd(t, f, false), nil, []string{"a.service"},
 		d.changedFor, d.approve, d.write, d.verify, d.store); err != nil {
 		t.Fatal(err)
 	}
@@ -549,7 +550,7 @@ func TestPodmanDeployStartFailureIsReported(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			f := &runnertest.Fake{Script: runnertest.Seq(c.replies...)}
 			d := &deployFns{answer: true, f: f, changed: true}
-			_, err := PodmanDeploy(bg(), sysd(t, f, true), &strings.Builder{}, []string{"a.service"},
+			_, err := PodmanDeploy(bg(), sysd(t, f, true), nil, []string{"a.service"},
 				d.changedFor, d.approve, d.write, d.verify, d.store)
 			if err == nil || !strings.Contains(err.Error(), c.wantErr) {
 				t.Fatalf("err = %v, want it to contain %q", err, c.wantErr)

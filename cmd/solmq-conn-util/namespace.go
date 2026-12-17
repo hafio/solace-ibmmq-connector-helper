@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/hafio/go-deploy-utility/confirm"
@@ -52,9 +51,9 @@ import (
 //     Refused, warn and carry on, since the apply's own write stops a deploy into a
 //     namespace that is not there. Unanswered is an error.
 //
-// ok is false when the deploy must stop, with the exit code to return. out is the
-// deploy's capture, which a failure's report prints.
-func ensureNamespace(kc *kube.Client, ns string, out *capture) (code int, ok bool) {
+// ok is false when the deploy must stop, with the exit code to return; the closing line is
+// already printed. What the clients wrote showed as it happened.
+func (a *app) ensureNamespace(kc *kube.Client, ns string) (code int, ok bool) {
 	state, _, _ := kc.With(nil, nil).NamespaceState(bg(), ns)
 	if state == kube.NamespaceExists {
 		return exitcode.OK, true
@@ -65,19 +64,19 @@ func ensureNamespace(kc *kube.Client, ns string, out *capture) (code int, ok boo
 	case perr == nil:
 		manifest, merr := kube.NamespaceManifest(ns)
 		if merr != nil {
-			return report(runner.ActionDeploy, tgtKubernetes, out.Take(), merr), false
+			return a.finish(runner.ActionDeploy+" "+tgtKubernetes, merr), false
 		}
-		made := &capture{}
+		made := a.capture()
 		if _, aerr := kc.With(made, made).Apply(bg(), manifest); aerr != nil {
-			return report("create namespace "+ns+" for", tgtKubernetes, made.String(), aerr), false
+			return a.finish("create namespace "+ns+" for "+tgtKubernetes, aerr), false
 		}
 	case !errors.As(perr, &refused):
-		return report(runner.ActionDeploy, tgtKubernetes, out.Take(), perr), false
+		return a.finish(runner.ActionDeploy+" "+tgtKubernetes, perr), false
 	case state == kube.NamespaceAbsent:
-		return report(runner.ActionDeploy, tgtKubernetes, out.Take(), kc.MissingNamespace(ns, perr)), false
+		return a.finish(runner.ActionDeploy+" "+tgtKubernetes, kc.MissingNamespace(ns, perr)), false
 	default:
-		fmt.Fprintf(os.Stderr, "warning: namespace %s could not be read (that needs get namespaces) and this identity may "+
-			"not create namespaces (%v); carrying on, and the deploy stops at its first write if the namespace is missing\n", ns, perr)
+		a.progress().Warn("namespace %s could not be read (that needs get namespaces) and this identity may "+
+			"not create namespaces (%v); carrying on, and the deploy stops at its first write if the namespace is missing", ns, perr)
 	}
 	return exitcode.OK, true
 }
@@ -91,9 +90,10 @@ func ensureNamespace(kc *kube.Client, ns string, out *capture) (code int, ok boo
 // protected name, or any occupant at all leaves it in place, and so does a refused
 // delete permission (asked before the question, so nobody is asked and then
 // refused), a declined question, a name typed wrong, a missing terminal, --no-prompt
-// without --delete-namespace and a failed delete. The exit code stays 0 throughout --
+// without --delete-namespace and a failed delete. Each of these is one [warn] row that
+// says the namespace was left in place. The exit code stays 0 throughout --
 // the teardown the operator asked for did succeed, and declining to delete a
-// namespace is an outcome, not a failure.
+// namespace is an outcome, not a failure. The closing line is the caller's.
 //
 // owned is what the instance owns: the set the delete went by
 // (gen.KubernetesRemoveSet). An object an earlier deploy built that this file
@@ -101,12 +101,13 @@ func ensureNamespace(kc *kube.Client, ns string, out *capture) (code int, ok boo
 // and so is a Secret the file names as the operator's.
 func removeNamespace(kc *kube.Client, o actionOpts, k *spec.Kubernetes, owned []nsgate.Object) int {
 	ns := k.Namespace
+	s := o.a.progress()
 	if ns == "" {
-		fmt.Fprintf(os.Stderr, "remove: no namespace in env.yaml to remove\n")
+		s.Warn("no namespace in env.yaml to remove")
 		return exitcode.OK
 	}
 	if nsgate.Protected(ns) {
-		fmt.Fprintf(os.Stderr, "remove: %s is a cluster namespace and is never removed\n", ns)
+		s.Warn("%s is a cluster namespace and is never removed", ns)
 		return exitcode.OK
 	}
 
@@ -115,43 +116,43 @@ func removeNamespace(kc *kube.Client, o actionOpts, k *spec.Kubernetes, owned []
 		Terminal: o.prompter.Terminal(), NoPrompt: o.noPrompt, DeleteNamespace: o.deleteNamespace,
 	})
 	if action == nsgate.Keep {
-		fmt.Fprintf(os.Stderr, "warning: namespace %s was left in place: %s\n", ns, reason)
+		s.Warn("namespace %s was left in place: %s", ns, reason)
 		return exitcode.OK
 	}
 
 	listing, _, lerr := nsgate.Read(bg(), kc, ns)
 	if lerr != nil {
 		// A namespace is not worth deleting on a guess.
-		fmt.Fprintf(os.Stderr, "remove: could not check what is in namespace %s, so it was left in place: %v\n", ns, lerr)
+		s.Warn("namespace %s was left in place: could not check what is in it: %v", ns, lerr)
 		return exitcode.OK
 	}
 	if occupants := listing.Occupants(owned); len(occupants) > 0 {
-		fmt.Fprintf(os.Stderr, "\nnamespace %s still holds %d resource(s) this release does not own:\n", ns, len(occupants))
+		lines := make([]string, 0, len(occupants))
 		for _, occ := range occupants {
-			fmt.Fprintln(os.Stderr, "  "+occ.String())
+			lines = append(lines, occ.String())
 		}
-		fmt.Fprintf(os.Stderr, "leaving namespace %s in place.\n", ns)
+		s.Warn("namespace %s was left in place: it still holds %d resource(s) this release does not own:\n%s",
+			ns, len(occupants), strings.Join(lines, "\n"))
 		return exitcode.OK
 	}
 
 	// The permission is asked before the question, so nobody is asked and then
 	// refused.
 	if _, derr := rbac.Run(bg(), kc, nsgate.DeleteProbeFor(ns)); derr != nil {
-		fmt.Fprintf(os.Stderr, "warning: namespace %s was left in place: %v\n", ns, derr)
+		s.Warn("namespace %s was left in place: %v", ns, derr)
 		return exitcode.OK
 	}
-	if action == nsgate.Ask && !askNamespaceRemoval(o.prompter, ns) {
+	if action == nsgate.Ask && !o.a.askNamespaceRemoval(o.prompter, ns) {
 		return exitcode.OK
 	}
-	gone := &capture{}
+	gone := o.a.capture()
+	s.Step("deleting namespace %s", ns)
 	if _, derr := kc.With(gone, gone).DeleteNamespace(bg(), ns, kube.DefaultDeleteTimeout); derr != nil {
-		if s := strings.TrimSpace(gone.String()); s != "" {
-			fmt.Fprintln(os.Stderr, s)
-		}
-		fmt.Fprintf(os.Stderr, "warning: namespace %s was left in place, since deleting it failed: %v\n", ns, derr)
+		s.Warn("namespace %s was left in place, since deleting it failed: %v", ns, derr)
 		return exitcode.OK
 	}
-	return report("remove namespace", tgtKubernetes, gone.Take(), nil)
+	s.OK("namespace %s removed", ns)
+	return exitcode.OK
 }
 
 // askNamespaceRemoval asks the two questions nsgate.Decide's Ask stands for, through the
@@ -163,26 +164,27 @@ func removeNamespace(kc *kube.Client, o actionOpts, k *spec.Kubernetes, owned []
 // something the teardown does not, and something the operator may well not have
 // created: saying yes to removing a deployment is not saying yes to removing the
 // namespace around it, and the typed name shows which namespace is meant.
-func askNamespaceRemoval(p *confirm.Prompter, ns string) bool {
+func (a *app) askNamespaceRemoval(p *confirm.Prompter, ns string) bool {
+	s := a.progress()
 	instead := "pass " + noPromptFlagName + " " + deleteNamespaceFlagName
 	yes, cerr := p.Confirm(fmt.Sprintf("namespace %s holds nothing else -- remove the namespace too? [y/N] ", ns),
 		confirm.Lenient, false, "the namespace removal", instead)
 	if cerr != nil {
-		fmt.Fprintf(os.Stderr, "warning: namespace %s was left in place, since it could not be asked about: %v\n", ns, cerr)
+		s.Warn("namespace %s was left in place, since it could not be asked about: %v", ns, cerr)
 		return false
 	}
 	if !yes {
-		fmt.Fprintf(os.Stderr, "remove: namespace %s left in place\n", ns)
+		s.Warn("namespace %s was left in place, as answered", ns)
 		return false
 	}
 	matched, answered, nerr := p.AskName(fmt.Sprintf("type the namespace name (%s) to confirm its removal: ", ns), ns)
 	switch {
 	case nerr != nil:
-		fmt.Fprintf(os.Stderr, "warning: namespace %s was left in place, since it could not be asked about: %v; %s instead\n", ns, nerr, instead)
+		s.Warn("namespace %s was left in place, since it could not be asked about: %v; %s instead", ns, nerr, instead)
 	case !answered:
-		fmt.Fprintf(os.Stderr, "warning: namespace %s was left in place, since no name was typed; %s instead\n", ns, instead)
+		s.Warn("namespace %s was left in place, since no name was typed; %s instead", ns, instead)
 	case !matched:
-		fmt.Fprintf(os.Stderr, "remove: the name typed is not %s; namespace %s left in place\n", ns, ns)
+		s.Warn("namespace %s was left in place: the name typed is not %s", ns, ns)
 	default:
 		return true
 	}

@@ -68,8 +68,17 @@ shared `confirm` package.
 refused it (a preflight, a host check, a failed platform command); 2 refused
 before acting because of what it was given (an unknown verb, flag or
 combination, an unreadable or invalid `env.yaml`, a file or variable it names,
-the platform selected). `cli` passes the remote command's own status back once
-it is running.
+the platform selected, an extra word the verb does not take, several instances
+matching with none named). `cli` passes the remote command's own status back once
+it is running. A question answered no prints `[info] cancelled; nothing was changed` and
+exits 0.
+
+**What is printed.** Every line has one look: a tag (`[ ok ]`, `[warn]`, `[fail]`, `[info]`,
+`[skip]`), `::` for a step the tool is taking (the env file, the platform), and `>` for a
+further line of a message. Progress, warnings and the closing line go to stderr; stdout holds
+only what a command returns. What the programs a command runs print appears as it happens. A
+command that changes something ends with one closing line, `[ ok ] deploy podman` or
+`[fail] deploy podman: <cause>`.
 
 **Trust model.** `env.yaml` is executable configuration: the command line its
 `cli`, `context` and `contextFile` keys build runs with your privileges, and a
@@ -85,7 +94,21 @@ solmq-conn-util validate -e env.yaml
 ```
 
 Runs every check across `env.yaml`, every platform section present, and the
-workflows, and prints every finding in one run. Non-zero exit on any error.
+workflows, and prints every finding in one run, on stdout: one row per check, keyed by
+what was checked (`env.yaml`, `workflows`, `docker host`, `podman host`). A check that
+found nothing is an `[ ok ]` row; one that found something prints a `[fail]` or `[warn]`
+row for each problem in its place, with any remedy on `>` lines; a host check that cannot
+run until the file is valid is a `[skip]` row. A `summary` line and one closing line with
+every tally end the report. Exit 2 for a problem in `env.yaml` or the workflows, 1 for a
+failed host check, 0 otherwise (warnings and skipped rows alone exit 0).
+
+```text
+[warn] env.yaml    : tls.stores.client: the certificate expires in 20 days
+[ ok ] workflows   : 2 files, each valid
+[fail] docker host : nr_open: 65536 (need 1048576)
+--- summary ------------------------------------------------
+[fail] validate: 1 ok, 1 warn, 0 skip, 1 fail
+```
 
 - Reports every error `generate` and `deploy` would stop at, including the TLS
   store checks: it opens each existing PKCS12 with its password, builds each
@@ -172,7 +195,7 @@ probes and before the apply, the tool reads the namespace (`get namespace <ns>`)
 
 **The rollout wait.** After a successful apply the tool runs `kubectl rollout
 status deployment/<name> --timeout=300s`. It is a convenience, and the change is
-already applied: if kubectl refuses it (Forbidden) the tool prints a `warning:`
+already applied: if kubectl refuses it (Forbidden) the tool prints a `[warn]` row
 and exits 0; a timeout or a rollout that fails is an error, exit 1.
 
 `cli` names the program: `docker`, or `kubectl` or `oc`; podman is always
@@ -195,7 +218,7 @@ deploy:
 1. asks logind for your linger state (`loginctl show-user <uid>
    --property=Linger`; a probe that cannot run ends the deploy) and, when it is
    not `yes`, runs `loginctl enable-linger` for your own account, printing one
-   `note:` line. A refused enable ends the deploy with `sudo loginctl
+   `[info]` row. A refused enable ends the deploy with `sudo loginctl
    enable-linger <user>` for an administrator;
 2. for a numeric `runAs` other than `default` and id 0, asks `podman info` for
    your uid and gid maps and refuses an id outside them, with the `usermod`
@@ -308,7 +331,7 @@ question never fails a remove.
   credentials Secret is not in the list and stays (and keeps the namespace).
   No Namespace is in the list. Then the namespace
   gate runs, in this order, and nothing in it fails the remove (exit 0
-  throughout; the namespace is kept with a message):
+  throughout; the namespace is kept with one `[warn]` row that says why):
   1. the cluster namespaces (`default`, `kube-system`, `kube-public`,
      `kube-node-lease`) are never removed;
   2. what is left in the namespace is listed with one read per namespaced kind,
@@ -363,7 +386,7 @@ credential resolved, no store opened. `restart` is how the connector picks up a
 rotated store or a changed `application.yml` where `deploy` does not restart it.
 
 On kubernetes `start` and `restart` then wait for the rollout (`rollout status`,
-300s); `stop` does not. A wait kubectl refuses prints a `warning:` and the verb
+300s); `stop` does not. A wait kubectl refuses prints a `[warn]` row and the verb
 exits 0, since the change is made; a timeout or failed rollout is exit 1.
 
 ## 7. status
@@ -388,14 +411,20 @@ configured container name, narrowed with
 ### 7.1 Container view
 
 ```text
-== kubernetes  prod / solmq-connector ==
-NAME                              STATE                          READY  RESTARTS  AGE   IMAGE
-solmq-connector-7d9f8c6b5-k8m1r   restarting (CrashLoopBackOff)  no     7         3d7h  solace/solace-pubsub-connector-ibmmq:2.13.0
-solmq-connector-7d9f8c6b5-x2n4q   running                        yes    0         3d7h  solace/solace-pubsub-connector-ibmmq:2.13.0
-
-deployment: solmq-connector  1/2 ready, 2 up-to-date, 1 available
-service:    solmq-connector  8090/TCP
+=== kubernetes  prod / solmq-connector =====================
+       NAME                             STATE                          READY  RESTARTS  AGE   IMAGE
+[fail] solmq-connector-7d9f8c6b5-k8m1r  restarting (CrashLoopBackOff)  no     7         3d7h  solace/solace-pubsub-connector-ibmmq:2.13.0
+[ ok ] solmq-connector-7d9f8c6b5-x2n4q  running                        yes    0         3d7h  solace/solace-pubsub-connector-ibmmq:2.13.0
+[warn] deployment : solmq-connector  1/2 ready, 2 up-to-date, 1 available
+       service    : solmq-connector  8090/TCP
+--- summary ------------------------------------------------
+[fail] status: 1 ok, 1 warn, 0 skip, 1 fail
 ```
+
+Every row of a report carries a tag, or none when it only states a value. `[ ok ]` is
+the expected steady state, `[warn]` is "exists, not there yet" and `[fail]` is "needs
+intervention" (section 7.5 lists every condition). The report ends with a `summary`
+line counting the tagged rows, and the exit code follows it.
 
 | Column | Meaning |
 |---|---|
@@ -406,23 +435,28 @@ service:    solmq-connector  8090/TCP
 | `AGE`, `IMAGE` | how long it has run, and the image reference it is running |
 
 On kubernetes the Deployment's replica counts and the Service follow the table.
-A read that fails becomes a `status:` note, not a failed run.
+The deployment row is `[ ok ]` when every replica is ready, `[warn]` when some are
+not, and `[fail]` when none is. A read that fails becomes a `[warn]` row, not a failed run.
 
 ### 7.2 Application view
 
 ```text
 === kubernetes  prod / solmq-connector / solmq-connector-7d9f8c6b5-x2n4q ===
-  leader-election mode:  active_standby
-  leader-election state: active
-  health:                UP
-  workflows:
-     0: running
-     9: running
-    10: stopped
+       leader-election mode  : active_standby
+       leader-election state : active
+[ ok ] health                : UP
+       workflows
+[ ok ]   0  : running
+[ ok ]   9  : running
+[warn]   10 : stopped
+--- summary ------------------------------------------------
+[ ok ] status: 3 ok, 1 warn, 0 skip, 0 fail
 ```
 
-One block per instance, under a banner naming it (namespace / deployment / pod;
-compose project / container; or the container alone).
+One section per instance, under a heading naming it (namespace / deployment / pod;
+compose project / container; or the container alone). The workflows, connections and
+health components are groups: their heading has no tag and their rows sit two columns
+in, the tags staying in the first column.
 
 | Line | From |
 |---|---|
@@ -430,25 +464,25 @@ compose project / container; or the container alone).
 | `leader-election state` | `/actuator/leaderelection`: `active` or `standby` |
 | `health` | `/actuator/health`: `UP`, or the status plus a `health-detail` line with the raw document. Once a `connections` block names the failing binder, that line is shown under `-d` only |
 | `connections` | `/actuator/health`: one row per binder with its status and the first line of its error. Shown only when a binder is not `UP`, and then only those binders. `-d` lists every binder |
-| `workflows` | `/actuator/workflows`: one `<id>: <state>` row per configured workflow, ordered numerically. A `running` row whose own health, bindings or binders are not `UP` names them in parentheses |
+| `workflows` | `/actuator/workflows`: one `<id> : <state>` row per configured workflow, ordered numerically. A `running` row whose own health, bindings or binders are not `UP` names them in parentheses |
 
 `running` means only that the workflow's bindings have started. A workflow can
 read `running` while its MQ or Solace connection is still retrying. The row's
 parentheses and the `connections` block show that case:
 
 ```text
-  health:                RECONNECTING
-  connections:
-    mq-conn-1: RECONNECTING  JMSWMQ0018: Failed to connect to queue manager 'QM1'
-  workflows:
-    0: running (mq-conn-1: RECONNECTING)
-    1: running
+[warn] health                : RECONNECTING
+       connections
+[warn]   mq-conn-1 : RECONNECTING  JMSWMQ0018: Failed to connect to queue manager 'QM1'
+       workflows
+[fail]   0 : running (mq-conn-1: RECONNECTING)
+[ ok ]   1 : running
 ```
 
 A `DOWN` instance answers `/actuator/health` with HTTP 503, which the script
 cannot read. The script therefore reads the `solmq` health group first, which
 answers 200 at any status. A config deployed by an older release has no such
-group. There, a `DOWN` instance shows no health line, and a `status:` line says
+group. There, a `DOWN` instance shows no health row, and a `[warn]` row says
 the health endpoint answered nothing. Redeploy and restart to add the group.
 
 Each workflow is matched to its binders through the `binder:` keys of its
@@ -460,10 +494,10 @@ from an older release reports no connections until it is redeployed.
 - A standby carries no workflow lines. That is the normal shape.
 - Unconfigured slots (`N/A`) are filtered out. An active instance with every
   slot empty gets a note.
-- An instance that cannot be reached still gets a block, with the failure as a
-  `status:` line.
+- An instance that cannot be reached still gets a section, with the failure as a
+  `[fail]` row.
 - On docker, a compose project that differs from `projectName` in `env.yaml`
-  gets a note, since `remove` would then miss the stack.
+  gets a `[warn]` row, since `remove` would then miss the stack.
 
 ### 7.3 Installing the status script
 
@@ -475,19 +509,21 @@ status script missing on solmq-connector-7d9f8c6b5-x2n4q -- install it now? [y/N
 ```
 
 `--install` skips the prompt (required on a non-TTY). Declining skips those
-instances and exits 1. `--install`, `--user` and `--management-port` apply to
+instances: each gets a `[skip]` row saying the script is not installed, and the exit
+code is 0 unless another row failed. With no terminal and no `--install` nothing can be
+asked, so each of those instances is a `[fail]` row and the exit code is 1. `--install`, `--user` and `--management-port` apply to
 the `application` and `all` views only; with `container` they are a usage error.
 
 ### 7.4 Flags
 
 | Flag | Meaning |
 |---|---|
-| `--raw` | print each instance's health document in full under its block, as JSON. With `--output json` it is the `healthDocument` object. An instance whose script predates it gets a `status:` line instead. Not with the `container` view |
+| `--raw` | print each instance's health document in full under its section, as JSON, on lines of their own after the workflows. With `--output json` it is the `healthDocument` object. An instance whose script predates it gets a `[warn]` row instead. Not with the `container` view |
 | `-d`, `--details` | add the enrichment lines below. Costs one sampling call (`kubectl top`, `docker stats`), and four more actuator calls and a `java -version` inside each instance; kubernetes needs a metrics API |
 | `--all` | report every instance found by any of three keys together: the label `app.kubernetes.io/managed-by=solmq-conn-util` stamped at deploy, a part of the default instance name (`connector`), or the image's own name `solace-pubsub-connector-ibmmq` (last path element, no tag or digest): every namespace on kubernetes (a `NAMESPACE` column appears when they span several), every container on docker/podman, stopped ones included. If listing every namespace is refused it warns and looks in the env file's namespace. Needs no `env.yaml` but still a `--platform`. Not with `--pod`/`--container` |
-| `-w`, `--watch` | re-render every 5s until Ctrl-C (exit 0); the 5s is the pause after each refresh, so a slow collection never shortens it. The previous report stays on screen while the next one is collected. On a terminal the screen is redrawn under an `Every 5s: ...` header; when stdout is not a terminal each refresh is appended under a `=== <time> ===` section line, with no escape bytes. A refresh that fails is reported on stderr as a warning naming the retry, and the next one still runs. The install prompt is asked at most once |
-| `--output json` | one document on stdout, notes on stderr. Fields are a compatibility contract under `schemaVersion`; empty fields are omitted. Not with `--watch` |
-| `-v`, `--verbose` | one `step:` line per engine call on stderr, with its elapsed time, instead of the spinner. Printed whether or not stderr is a terminal; nothing under `--watch` |
+| `-w`, `--watch` | re-render every 5s until Ctrl-C (exit 0); the 5s is the pause after each refresh, so a slow collection never shortens it. The previous report stays on screen while the next one is collected. On a terminal the screen is redrawn under an `Every 5s: ...` header; when stdout is not a terminal each refresh is appended under a `=== <time> ===` line, with no escape bytes. Every refresh is a whole report with its own summary, and the watch ends with 0 whatever the rows said. A refresh that fails is reported on stderr as a `[warn]` row naming the retry, and the next one still runs. The install prompt is asked at most once. Not with `--verbose` |
+| `--output json` | one document on stdout, notes on stderr. Fields are a compatibility contract under `schemaVersion`; empty fields are omitted. The rows and the summary are not printed, but the exit code still follows the `[fail]` rows the table would have shown. Not with `--watch` |
+| `-v`, `--verbose` | one `::` step line per engine call on stderr, with its elapsed time in the text, instead of the spinner. Printed whether or not stderr is a terminal. With `--watch` it is a usage error (exit 2): the redraw owns the screen, so it would have no effect |
 | `--pod`, `--container` | limit to these instances, by name or by index into the listed (alphabetical) order; repeatable |
 | `--namespace` | kubernetes namespace (default: the deployment's) |
 | `--management-port`, `--user` | the actuator port and account the script uses (defaults: the configured port, `solmq-status`) |
@@ -496,8 +532,9 @@ the `application` and `all` views only; with `container` they are a usage error.
 
 - Container side: the worker node, image digest, start time, CPU and memory
   against allocation, and the objects the pod or container references
-  (ConfigMap, Secrets, PVCs) with their presence. `image-expected` is printed
-  only when the running image differs from `env.yaml`.
+  (ConfigMap, Secrets, PVCs) with their presence, each instance as a group under
+  the table. `image-expected` is a `[warn]` row, printed only when the running image
+  differs from `env.yaml`.
 - Application side: uptime, version, java, the config path the script read,
   heap against `-Xmx`, every binder in `connections`, and per-component health. A line whose source answers
   nothing is dropped. Without `-d` the script does not collect uptime,
@@ -523,20 +560,47 @@ the `application` and `all` views only; with `container` they are a usage error.
 
 By default a spinner on stderr names the step in flight (`/ status script on
 2 instance(s)  4s`) and is erased before the report. Under `-v` each instance
-gets its own `step:` line as its script finishes, then one line for the whole
-batch. It appears only when stderr is
+gets its own step line as its script finishes (`    :: status script pod-a 1/2 0.4s`),
+then one line for the whole batch. The spinner appears only when stderr is
 a terminal. Progress never changes stdout or the exit code, so
 `status --output json > report.json` is the same bytes either way.
 
 ### 7.5 Exit code and cost
 
-- **0**: every instance was reported. A standby, an unhealthy container, a
-  crash loop or a missing metrics API are answers, not failures.
-- **1**: a running workflow is not connected: its own health, a binding or a
-  binder it uses is not `UP`. Also when an instance's script was missing and
-  not installed, or could not be installed or run, or the run could not start
-  (no instances, unreadable `env.yaml`, failed preflight).
-- **2**: usage error.
+The exit code follows the rows. A `[fail]` row makes `status` exit 1, in the tables and
+under `--output json` alike, and the summary's closing line is tagged `[fail]` then.
+Otherwise it is 0. A watch ends with 0 when Ctrl-C stops it.
+
+- **0**: no row failed. `[warn]` rows are findings, not failures: an instance still
+  starting, a deployment short of replicas, a restart while serving, an image that
+  differs from `env.yaml`, a missing metrics API, a stopped workflow or a binder that
+  is down with no running workflow. A standby carries no tag, and a declined status
+  install is a `[skip]` row.
+- **1**: a `[fail]` row, which is what needs a person (the list below), or the run could
+  not start (no instances, failed preflight).
+- **2**: usage error, including `--verbose` with `--watch`, and an `env.yaml` that is
+  missing, unreadable or invalid.
+
+Which rows are `[fail]` and which `[warn]`:
+
+| Condition | Row |
+|---|---|
+| running and ready (kubernetes), running and `healthy` or with no healthcheck (docker, podman) | `[ ok ]` |
+| `starting`, `ContainerCreating`, `PodInitializing`, a pending pod, paused, running but not ready yet | `[warn]` |
+| restarted while serving (RESTARTS above 0 on an instance that is otherwise `[ ok ]`) | `[warn]` |
+| stopped: `exited`, dead or an unknown state | `[fail]` |
+| a crash loop: `restarting`, or `waiting` with an error reason such as `CrashLoopBackOff`, `ImagePullBackOff` or `CreateContainerConfigError` | `[fail]` |
+| unhealthy: the engine's own healthcheck fails | `[fail]` |
+| deployment: all replicas ready / some / none | `[ ok ]` / `[warn]` / `[fail]` |
+| image differs from `env.yaml`; compose project differs; no metrics API; a read that degraded | `[warn]` |
+| application `health`: `UP` / another word / `DOWN` | `[ ok ]` / `[warn]` / `[fail]` |
+| a running workflow whose own health, binding or binder is not `UP` | `[fail]` |
+| a workflow that is not running | `[warn]` |
+| a binder or health component that is `UP` / not `UP` | `[ ok ]` / `[warn]` |
+| `leader-election` mode and state (`standby` included), `service`, uptime, version, java, config, heap, digest and the other values only read | no tag |
+| the status script could not run, is not installed with no terminal to ask on, could not be installed, or is still missing after the install | `[fail]` |
+| the status install was declined at the prompt | `[skip]` |
+| the script's own notes and lines the parser did not know | `[warn]` |
 
 | View | kubernetes | docker | podman |
 |---|---|---|---|
@@ -598,12 +662,13 @@ exactly as for `status`. `--all` is not a `logs` flag.
 | `--namespace` | as `status` |
 
 When several instances match and none is named, nothing is read. The matches
-are listed as commands to paste back, with the flags already typed, and the run
-exits 0:
+are listed as commands to paste back, with the flags already typed, on stdout, and the run
+exits 2, with a `[fail]` row on stderr:
 
 ```text
 $ solmq-conn-util logs --tail 50
-3 pods match; logs reads one. Run one of:
+[fail] logs kubernetes: 3 pods match and none was named
+3 pods match; logs takes one. Run one of:
 
   solmq-conn-util logs --platform kubernetes --tail 50 --pod solmq-connector-7d9f8c6b5-abc12
   ...

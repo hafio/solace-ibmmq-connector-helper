@@ -1,6 +1,6 @@
 // Package statusreport is the CLI-side half of the status verb's reporting: the
 // typed model every status view is built into, and the two renderings of it --
-// the human tables/blocks and the --output json document.
+// the rows the caller prints (Build) and the --output json document.
 //
 // It is a pure package: no os/exec, no filesystem, no network, no globals. The
 // caller (cmd/solmq-conn-util) runs the read-only engine queries through
@@ -82,8 +82,7 @@ type Report struct {
 	Instances []Instance `json:"instances"`
 	// Notes are run-level problems that did not stop the report: a metrics API
 	// that is not installed, a workload object that could not be read. They are
-	// rendered as "status:" lines, the same idiom the in-container script uses
-	// for its own notes.
+	// printed as warn rows after the rest of the report.
 	Notes []string `json:"notes,omitempty"`
 }
 
@@ -131,6 +130,10 @@ type Instance struct {
 	// a bare stderr message, so the container facts that explain it sit right
 	// above it.
 	Error string `json:"error,omitempty"`
+
+	// Skipped marks Error as an install the operator declined: a choice, so the
+	// report shows it as a skip rather than a failure. Not part of the document.
+	Skipped bool `json:"-"`
 }
 
 // Container is the engine's view of one instance.
@@ -295,30 +298,11 @@ type NameStatus struct {
 
 // ---- formatting vocabulary ---------------------------------------------------
 
-// The report has exactly two banner levels, so a reader can tell a section
-// from an instance at a glance without counting characters: a section groups
-// instances, an instance heads one block. The instance form is unchanged from
-// the report this verb printed before the container view existed.
-const (
-	sectionRule  = "=="
-	instanceRule = "==="
-)
-
-// Banner renders a section header: the platform, then the names that locate
+// Title renders the heading of a section: the platform, then the names that locate
 // the group on it, joined with " / ". An unset name is dropped rather than
 // rendered as an empty segment, so a separator always sits between two real
 // names.
-func Banner(platform string, parts ...string) string {
-	return banner(sectionRule, platform, parts...)
-}
-
-// InstanceBanner renders one instance's header, the identity line above its
-// report block.
-func InstanceBanner(platform string, parts ...string) string {
-	return banner(instanceRule, platform, parts...)
-}
-
-func banner(rule, platform string, parts ...string) string {
+func Title(platform string, parts ...string) string {
 	kept := make([]string, 0, len(parts))
 	for _, s := range parts {
 		if s != "" {
@@ -329,107 +313,7 @@ func banner(rule, platform string, parts ...string) string {
 	if len(kept) > 0 {
 		head += "  " + strings.Join(kept, " / ")
 	}
-	return rule + " " + head + " " + rule
-}
-
-// Table is the report's one table shape: a header row and body rows, every
-// column padded to its widest cell and separated by a two-space gutter. The
-// last column is never padded, so a long image reference cannot leave trailing
-// whitespace on every line.
-type Table struct {
-	head []string
-	rows [][]string
-}
-
-// NewTable starts a table with the given column headings.
-func NewTable(head ...string) *Table { return &Table{head: head} }
-
-// Row appends one row. A row shorter than the heading is padded with empty
-// cells, so a caller that has nothing for a trailing column can just leave it
-// off rather than passing "".
-func (t *Table) Row(cells ...string) {
-	row := make([]string, len(t.head))
-	copy(row, cells)
-	t.rows = append(t.rows, row)
-}
-
-// Empty reports whether the table has no body rows, so a caller can skip
-// printing a heading with nothing under it.
-func (t *Table) Empty() bool { return len(t.rows) == 0 }
-
-// Lines renders the table, heading first. An empty cell renders as "-" so a
-// column never silently collapses into the gutter and a missing value is
-// visibly missing.
-func (t *Table) Lines() []string {
-	widths := make([]int, len(t.head))
-	for i, h := range t.head {
-		widths[i] = len(h)
-	}
-	cell := func(s string) string {
-		if s == "" {
-			return "-"
-		}
-		return s
-	}
-	for _, r := range t.rows {
-		for i, c := range r {
-			if n := len(cell(c)); n > widths[i] {
-				widths[i] = n
-			}
-		}
-	}
-	out := make([]string, 0, len(t.rows)+1)
-	out = append(out, joinCells(t.head, widths))
-	for _, r := range t.rows {
-		cells := make([]string, len(r))
-		for i, c := range r {
-			cells[i] = cell(c)
-		}
-		out = append(out, joinCells(cells, widths))
-	}
-	return out
-}
-
-func joinCells(cells []string, widths []int) string {
-	var b strings.Builder
-	for i, c := range cells {
-		if i > 0 {
-			b.WriteString("  ")
-		}
-		if i == len(cells)-1 {
-			b.WriteString(c) // never pad the last column: no trailing whitespace
-			continue
-		}
-		b.WriteString(c)
-		for n := len(c); n < widths[i]; n++ {
-			b.WriteByte(' ')
-		}
-	}
-	return b.String()
-}
-
-// KV renders aligned "key: value" lines at the given indent, every value
-// starting in the one column the widest key decides, so a block of facts reads
-// as two columns however long its longest label is. A pair with an empty value
-// is dropped by the caller (see kvBuilder), not here: this function renders
-// what it is given.
-func KV(indent int, pairs [][2]string) []string {
-	width := 0
-	for _, p := range pairs {
-		if n := len(p[0]); n > width {
-			width = n
-		}
-	}
-	pad := strings.Repeat(" ", indent)
-	out := make([]string, 0, len(pairs))
-	for _, p := range pairs {
-		key := p[0] + ":"
-		for n := len(key); n < width+1; n++ {
-			key += " "
-		}
-		out = append(out, pad+key+" "+p[1])
-	}
-	return out
+	return head
 }
 
 // kvBuilder collects key/value pairs, skipping any whose value is empty, so a

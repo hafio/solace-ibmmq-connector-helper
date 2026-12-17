@@ -14,7 +14,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,6 +23,7 @@ import (
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
+	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/podman"
 	"github.com/hafio/go-deploy-utility/rootless"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
@@ -31,8 +31,8 @@ import (
 )
 
 // Deploy actions shared by every target. These are the CLI verbs, and they reach
-// the operator verbatim (report's "ok: remove kubernetes", runAction's flag-error
-// prefix), so they stay spelled as the verbs are. The platform subcommands they
+// the operator verbatim (the closing line "[ ok ] remove kubernetes", runAction's
+// flag-error prefix), so they stay spelled as the verbs are. The platform subcommands they
 // map to are separate literals -- kube.Delete is kubectl's own "delete", the
 // probe's verb the can-i permission of the same name, Docker compose's "down".
 const (
@@ -311,7 +311,7 @@ func ServiceRunning(ctx context.Context, sd *systemd.Client, service string) boo
 //     when it creates it, so a running container would keep the old application.yml
 //     and stores, and start on an active unit does nothing. A running service
 //     with nothing changed is left alone, and w says so.
-func PodmanDeploy(ctx context.Context, sd *systemd.Client, w io.Writer, services []string, changedFor func(running map[string]bool) bool, approve func() (bool, error), write, verify, store func() error) (cancelled bool, err error) {
+func PodmanDeploy(ctx context.Context, sd *systemd.Client, w *output.Sink, services []string, changedFor func(running map[string]bool) bool, approve func() (bool, error), write, verify, store func() error) (cancelled bool, err error) {
 	running := make(map[string]bool, len(services))
 	anyRunning := false
 	for _, s := range services {
@@ -350,11 +350,11 @@ func PodmanDeploy(ctx context.Context, sd *systemd.Client, w io.Writer, services
 		verb := "start"
 		switch {
 		case running[s] && !changed:
-			fmt.Fprintln(w, s+" is unchanged and left running; `solmq-conn-util restart` restarts it")
+			w.Info("%s is unchanged and left running; `solmq-conn-util restart` restarts it", s)
 			continue
 		case running[s]:
 			verb = "restart"
-			fmt.Fprintln(w, s+" was running; restarting it to load the new configuration")
+			w.Step("%s was running; restarting it to load the new configuration", s)
 		}
 		var serr error
 		if verb == "restart" {
