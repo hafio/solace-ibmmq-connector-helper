@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/capturetest"
 	"github.com/hafio/go-deploy-utility/exitcode"
+	"github.com/hafio/go-deploy-utility/filetest"
 	"github.com/hafio/go-deploy-utility/output"
 )
 
@@ -78,8 +80,8 @@ func TestPrintersFollowTheAppsWriters(t *testing.T) {
 
 	var zero app
 	var stderr string
-	stdout := captureStdout(t, func() {
-		stderr = captureStderr(t, func() {
+	stdout := capturetest.Stdout(t, func() {
+		stderr = capturetest.Stderr(t, func() {
 			zero.progress().Info("to stderr")
 			zero.results().Info("to stdout")
 		})
@@ -159,10 +161,10 @@ func TestValidatePrintsOneRowPerCheckAndTheSummary(t *testing.T) {
 func TestValidateSkipsTheHostCheckOfAFileThatDoesNotGenerate(t *testing.T) {
 	var out, errw bytes.Buffer
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	write(t, dir, "10.yaml", invalidWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", invalidWF)
 	a := appOver(&out, &errw)
-	if code := dispatch([]string{"validate", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(useFakeRunner(t))); code != 2 {
+	if code := dispatch([]string{"validate", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(newFake())); code != 2 {
 		t.Fatalf("exit = %d, want 2:\n%s%s", code, out.String(), errw.String())
 	}
 	for _, want := range []string{"[fail] 10.yaml", "[skip] docker host : not checked until the file above is valid", "--- summary ---", "[fail] validate: "} {
@@ -179,10 +181,10 @@ func TestValidateSkipsTheHostCheckOfAFileThatDoesNotGenerate(t *testing.T) {
 func TestValidateExitsOneForAFailedHostCheckAlone(t *testing.T) {
 	var out, errw bytes.Buffer
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+"\ntls:\n  stores:\n    ts:\n      password: ts\n      existing:\n        pkcs12: ./certs/missing.p12\n"+dockerEnv)
-	write(t, dir, "10.yaml", strings.Replace(tlsWF, "    truststore: ts\n", "    truststore: ts\n", 1))
+	filetest.Write(t, dir, "env.yaml", sharedEnv+"\ntls:\n  stores:\n    ts:\n      password: ts\n      existing:\n        pkcs12: ./certs/missing.p12\n"+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", strings.Replace(tlsWF, "    truststore: ts\n", "    truststore: ts\n", 1))
 	a := appOver(&out, &errw)
-	if code := dispatch([]string{"validate", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(useFakeRunner(t))); code != 1 {
+	if code := dispatch([]string{"validate", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(newFake())); code != 1 {
 		t.Errorf("exit = %d, want 1:\n%s%s", code, out.String(), errw.String())
 	}
 	if !strings.Contains(out.String(), "[fail] docker host : ") {
@@ -194,8 +196,8 @@ func TestValidateExitsOneForAFailedHostCheckAlone(t *testing.T) {
 // the closing line; stdout stays empty. Without -o the artifact alone is on stdout.
 func TestGenerateToAFileEndsWithTheClosingLine(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 	target := filepath.Join(t.TempDir(), "compose.yaml")
 	var out, errw bytes.Buffer
 	a := appOver(&out, &errw)
@@ -224,8 +226,8 @@ func TestGenerateToAFileEndsWithTheClosingLine(t *testing.T) {
 func overwriteRun(t *testing.T, terminal bool, input string, extra ...string) (code int, asked, errw, content string) {
 	t.Helper()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 	target := filepath.Join(t.TempDir(), "compose.yaml")
 	if err := os.WriteFile(target, []byte("old\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -283,8 +285,8 @@ func TestGenerateOverwriteOffATerminalNamesNoPrompt(t *testing.T) {
 // A new file asks nothing, and a symbolic link is refused before any question and not written through.
 func TestGenerateOutputNewFileAsksNothingAndLinkIsRefused(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 	var out, errw bytes.Buffer
 	a := appOver(&out, &errw)
 	q := withPrompter(&a, true, "")
@@ -317,9 +319,9 @@ func TestPlatformMenuBadReplyNamesThePlatformFlag(t *testing.T) {
 	a := appOver(&out, &errw)
 	withPrompter(&a, true, "9\n")
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
-	if code := dispatch([]string{"deploy", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(useFakeRunner(t))); code != 2 {
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
+	if code := dispatch([]string{"deploy", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(newFake())); code != 2 {
 		t.Errorf("exit = %d, want 2:\n%s", code, errw.String())
 	}
 	if !strings.Contains(errw.String(), "pass --platform instead") {
@@ -365,10 +367,10 @@ func TestWarnIfPVUnchangedIsAWarnRowForAConfiguredVolume(t *testing.T) {
 func TestValidateSkipsThePodmanHostCheckOfAFileThatDoesNotGenerate(t *testing.T) {
 	var out, errw bytes.Buffer
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+podmanEnv())
-	write(t, dir, "10.yaml", invalidWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+podmanEnv())
+	filetest.Write(t, dir, "10.yaml", invalidWF)
 	a := appOver(&out, &errw)
-	if code := dispatch([]string{"validate", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(useFakeRunner(t))); code != 2 {
+	if code := dispatch([]string{"validate", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(newFake())); code != 2 {
 		t.Fatalf("exit = %d, want 2:\n%s%s", code, out.String(), errw.String())
 	}
 	if !strings.Contains(out.String(), "[skip] podman host : not checked until the file above is valid") {
@@ -382,9 +384,9 @@ func TestPlatformMenuWithNoReplyNamesThePlatformFlag(t *testing.T) {
 	a := appOver(&out, &errw)
 	withPrompter(&a, true, "")
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
-	if code := dispatch([]string{"deploy", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(useFakeRunner(t))); code != 2 ||
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
+	if code := dispatch([]string{"deploy", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(newFake())); code != 2 ||
 		!strings.Contains(errw.String(), "pass --platform instead") {
 		t.Errorf("exit = %d, stderr %q", code, errw.String())
 	}
@@ -396,8 +398,8 @@ func TestPlatformMenuWithNoReplyNamesThePlatformFlag(t *testing.T) {
 func TestEveryFailureLineNamesItsCommand(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "absent.yaml")
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	write(t, dir, "10.yaml", invalidWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", invalidWF)
 	for _, c := range []struct {
 		name     string
 		args     []string
@@ -419,7 +421,7 @@ func TestEveryFailureLineNamesItsCommand(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			var out, errw bytes.Buffer
 			a := appOver(&out, &errw)
-			if code := dispatch(c.args, a.withRunner(useFakeRunner(t))); code != c.wantCode {
+			if code := dispatch(c.args, a.withRunner(newFake())); code != c.wantCode {
 				t.Errorf("exit = %d, want %d:\n%s", code, c.wantCode, errw.String())
 			}
 			if !strings.Contains(errw.String(), c.want) || strings.Count(errw.String(), "[fail]") != 1 {

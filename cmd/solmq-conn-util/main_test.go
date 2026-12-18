@@ -22,17 +22,20 @@ import (
 
 	pkcs12 "software.sslmate.com/src/go-pkcs12"
 
+	"github.com/hafio/go-deploy-utility/capturetest"
 	"github.com/hafio/go-deploy-utility/confirm"
 	"github.com/hafio/go-deploy-utility/containerart/compose"
 	"github.com/hafio/go-deploy-utility/containerart/quadlet"
 	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/exitcode"
+	"github.com/hafio/go-deploy-utility/filetest"
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/kubetest"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"github.com/hafio/go-deploy-utility/notice"
 	"github.com/hafio/go-deploy-utility/output"
+	"github.com/hafio/go-deploy-utility/podman/podmantest"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 	"github.com/hafio/go-deploy-utility/runner/runnertest"
 	"github.com/hafio/go-deploy-utility/systemd/systemdtest"
@@ -158,20 +161,13 @@ kubernetes:
 
 // ---- generic fixture helpers ---------------------------------------------------
 
-func write(t *testing.T, dir, name, body string) {
-	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // workflowDir writes a bare env.yaml plus wf as the sole workflow file (10.yaml)
 // into a fresh temp dir (workflows.dir default "." picks it up alongside env.yaml).
 func workflowDir(t *testing.T, wf string) string {
 	t.Helper()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", bareEnv)
-	write(t, dir, "10.yaml", wf)
+	filetest.Write(t, dir, "env.yaml", bareEnv)
+	filetest.Write(t, dir, "10.yaml", wf)
 	return dir
 }
 
@@ -184,9 +180,9 @@ func workflowDir(t *testing.T, wf string) string {
 func manyWorkflowsDir(t *testing.T, n int) string {
 	t.Helper()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", "image:\n  name: img\n  tag: 3.1.0\n"+bareEnv)
+	filetest.Write(t, dir, "env.yaml", "image:\n  name: img\n  tag: 3.1.0\n"+bareEnv)
 	for i := 0; i < n; i++ {
-		write(t, dir, fmt.Sprintf("wf-%02d.yaml", i), fmt.Sprintf(`
+		filetest.Write(t, dir, fmt.Sprintf("wf-%02d.yaml", i), fmt.Sprintf(`
 source:
   solace:
     host: tcp://b:55555
@@ -207,50 +203,6 @@ target:
 	return dir
 }
 
-// captureStdout redirects os.Stdout for the duration of f and returns everything
-// written. The drain runs concurrently: os.Pipe has a small buffer, so output
-// larger than it (e.g. a config with many workflows) would block the writer if
-// we read only after f() returns.
-func captureStdout(t *testing.T, f func()) string {
-	t.Helper()
-	old := os.Stdout
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stdout = w
-	done := make(chan string, 1)
-	go func() {
-		b, _ := io.ReadAll(r)
-		done <- string(b)
-	}()
-	f()
-	_ = w.Close()
-	os.Stdout = old
-	return <-done
-}
-
-// captureStderr redirects os.Stderr for the duration of f and returns everything
-// written (see captureStdout for why the drain runs concurrently).
-func captureStderr(t *testing.T, f func()) string {
-	t.Helper()
-	old := os.Stderr
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stderr = w
-	done := make(chan string, 1)
-	go func() {
-		b, _ := io.ReadAll(r)
-		done <- string(b)
-	}()
-	f()
-	_ = w.Close()
-	os.Stderr = old
-	return <-done
-}
-
 // ordinaryHost is the host a test runs on unless it sets one up for itself: an
 // ordinary user with no session, never the euid of the machine the suite is on.
 func ordinaryHost() hostFacts {
@@ -260,22 +212,14 @@ func ordinaryHost() hostFacts {
 	return h
 }
 
-// unitExecStart is what `systemctl show -p ExecStart` prints for the deployed unit: the
-// first command's program is the podman the quadlet generator wrote.
-const unitExecStart = "ExecStart={ path=/usr/bin/podman ; argv[]=/usr/bin/podman run --name x ; ignore_errors=no }\n"
-
 // fakeResolve is the program resolver of a test host: podman and the link
 // /opt/bin/podman-remote are the one real file /usr/bin/podman; "missing" does not
 // resolve; anything else is itself.
-func fakeResolve(program string) (string, error) {
-	switch program {
-	case "podman", "/opt/bin/podman-remote":
-		return "/usr/bin/podman", nil
-	case "missing":
-		return "", fmt.Errorf("executable file not found in $PATH")
-	}
-	return program, nil
-}
+var fakeResolve = podmantest.Resolver(map[string]string{
+	"podman":                 "/usr/bin/podman",
+	"/opt/bin/podman-remote": "/usr/bin/podman",
+	"missing":                "",
+})
 
 // testApp is the app a test dispatches with: r as the runner, an ordinary host,
 // a prompter over the real stdin (which go test never makes a terminal), the
@@ -326,8 +270,9 @@ func withPrompter(a *app, terminal bool, input string) *bytes.Buffer {
 // ---- deploy/remove seam helpers -------------------------------------------------
 
 // The deploy/remove seam's fake is M's runnertest.Fake. The scripts below are what a test
-// gives it: defaultScript is the answer to a command nothing else scripted, failFromScript
-// fails every call from an index on, and queueScript answers each call in turn from a queue.
+// gives it: defaultScript is the answer to a command nothing else scripted, failingFake
+// fails every call from an index on (runnertest.FailFrom), and queueScript answers each
+// call in turn from a queue.
 
 // scriptOut writes a fake's scripted output to the stream a caller handed it. A nil
 // writer discards the stream, as the shared runner's does.
@@ -335,29 +280,6 @@ func scriptOut(w io.Writer, s string) {
 	if w != nil && s != "" {
 		fmt.Fprint(w, s)
 	}
-}
-
-// exitCoded is the error of a command that ran and exited with status 1: what the
-// module's clients classify (a refusal, a missing object, a timeout) by the exit
-// status and the stderr. A plain error from a fake would read as a command that never
-// started, which the module reports otherwise.
-type exitCoded struct{ err error }
-
-func (e exitCoded) Error() string { return e.err.Error() }
-func (e exitCoded) Unwrap() error { return e.err }
-func (e exitCoded) ExitCode() int { return 1 }
-
-// asExit is err as the failure of a command that ran: err itself when it already
-// carries a status, an exitCoded one otherwise, nil for nil.
-func asExit(err error) error {
-	if err == nil {
-		return nil
-	}
-	var st interface{ ExitCode() int }
-	if errors.As(err, &st) {
-		return err
-	}
-	return exitCoded{err}
 }
 
 // defaultScript is what a fake says to a command a test did not script, in front of rest
@@ -372,29 +294,6 @@ func defaultScript(rest runnertest.Script) runnertest.Script {
 // outScript answers "out" on stdout to every call it is handed.
 func outScript(int, runnertest.Call) runnertest.Reply { return runnertest.Reply{Stdout: "out"} }
 
-// failReply is the reply of a call that failed with err: a command that ran and exited 1
-// (asExit) unless err already carries a status, and the stdout the call would have had on
-// both streams, so a scripted "Error from server (Forbidden)" is a refusal
-// and a scripted "no" is a verdict, as on a real cluster.
-func failReply(out string, err error) runnertest.Reply {
-	return runnertest.Reply{Stdout: out, Stderr: out, Err: asExit(err)}
-}
-
-// failFromScript answers as defaultScript (and "out" otherwise), except that every call from
-// index from onward fails with err (the failure of a command that ran and exited 1). A test
-// that needs the preflight probe to succeed but the real deploy/remove call to fail sets
-// from to the index of that call; with 0 it fails from the very first call.
-func failFromScript(err error, from int) runnertest.Script {
-	def := defaultScript(outScript)
-	return func(n int, c runnertest.Call) runnertest.Reply {
-		r := def(n, c)
-		if err != nil && n >= from {
-			return failReply(r.Stdout, err)
-		}
-		return r
-	}
-}
-
 // newFake is a fake that records every call and answers by defaultScript, "out" otherwise.
 // Pass it to dispatch (not run, which always uses the production gdurunner.Exec{}) so it
 // reaches the deploy/remove seam as an explicit argument rather than through mutable
@@ -403,15 +302,10 @@ func newFake() *runnertest.Fake {
 	return &runnertest.Fake{Script: defaultScript(outScript), NoAttach: true}
 }
 
-// failingFake is newFake failing every call from index from onward with err.
+// failingFake is newFake failing every call from index from onward with err (the failure
+// of a command that ran and exited 1, its text on both streams: runnertest.FailFrom).
 func failingFake(err error, from int) *runnertest.Fake {
-	return &runnertest.Fake{Script: failFromScript(err, from), NoAttach: true}
-}
-
-// useFakeRunner returns newFake for a test that reads better with the t in hand.
-func useFakeRunner(t *testing.T) *runnertest.Fake {
-	t.Helper()
-	return newFake()
+	return &runnertest.Fake{Script: runnertest.FailFrom(defaultScript(outScript), from, err), NoAttach: true}
 }
 
 // queuedResp is one (out, err) pair a queued call returns.
@@ -421,18 +315,18 @@ type queuedResp struct {
 }
 
 // queueScript answers each call in turn from resp (e.g. probe-absent, then
-// install-succeeds, then run-standby) rather than failFromScript's uniform "fail from index
+// install-succeeds, then run-standby) rather than failingFake's uniform "fail from index
 // N onward". Calls beyond len(resp) succeed with no output, except that a kubectl auth
 // can-i still answers "yes" and the namespace read still finds the namespace
 // (defaultScript).
 //
-// An err is a command that ran and exited 1 (asExit) unless it already carries a status,
-// and its out reaches both streams (failReply).
+// An err is a command that ran and exited 1 unless it already carries a status, and its
+// out reaches both streams (runnertest.Fail).
 func queueScript(resp []queuedResp) runnertest.Script {
 	replies := make([]runnertest.Reply, len(resp))
 	for i, r := range resp {
 		if r.err != nil {
-			replies[i] = failReply(r.out, r.err)
+			replies[i] = runnertest.Fail(r.out, r.err)
 		} else {
 			replies[i] = runnertest.Reply{Stdout: r.out}
 		}
@@ -544,7 +438,7 @@ func TestFailFastPrintsEverySharedProblemOrTheFirst(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			code := -1
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				a := testApp(nil)
 				code = a.failUsage("generate", issueErr(c.errs))
 			})
@@ -580,7 +474,7 @@ func TestUsageExitEachPrintsEveryJoinedProblem(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			code := -1
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				a := testApp(nil)
 				code = a.failUsage("remove kubernetes", c.err)
 			})
@@ -600,7 +494,7 @@ func TestAutoCompleteDispatchPrintsScript(t *testing.T) {
 		t.Run(shell, func(t *testing.T) {
 			f := newFake()
 			code := -1
-			out := captureStdout(t, func() { code = dispatch([]string{"auto-complete", shell}, testApp(f)) })
+			out := capturetest.Stdout(t, func() { code = dispatch([]string{"auto-complete", shell}, testApp(f)) })
 			if code != 0 {
 				t.Errorf("dispatch(auto-complete %s) = %d, want 0", shell, code)
 			}
@@ -656,13 +550,13 @@ func TestVerbAliasesDispatchLikeCanonical(t *testing.T) {
 			fCanon, fAlias := newFake(), newFake()
 			var canonCode, aliasCode int
 			var canonErrOut, aliasErrOut string
-			canonOut := captureStdout(t, func() {
-				canonErrOut = captureStderr(t, func() {
+			canonOut := capturetest.Stdout(t, func() {
+				canonErrOut = capturetest.Stderr(t, func() {
 					canonCode = dispatch(append([]string{c.canonical}, c.rest...), testApp(fCanon))
 				})
 			})
-			aliasOut := captureStdout(t, func() {
-				aliasErrOut = captureStderr(t, func() {
+			aliasOut := capturetest.Stdout(t, func() {
+				aliasErrOut = capturetest.Stderr(t, func() {
 					aliasCode = dispatch(append([]string{c.alias}, c.rest...), testApp(fAlias))
 				})
 			})
@@ -675,25 +569,11 @@ func TestVerbAliasesDispatchLikeCanonical(t *testing.T) {
 			if aliasErrOut != canonErrOut {
 				t.Errorf("dispatch(%s %v) stderr = %q, want %q (canonical %s)", c.alias, c.rest, aliasErrOut, canonErrOut, c.canonical)
 			}
-			if !sameCommands(fAlias.Calls(), fCanon.Calls()) {
+			if !runnertest.SameCalls(fAlias.Calls(), fCanon.Calls()) {
 				t.Errorf("dispatch(%s %v) runner calls = %v, want %v (canonical %s)", c.alias, c.rest, fAlias.Calls(), fCanon.Calls(), c.canonical)
 			}
 		})
 	}
-}
-
-// sameCommands reports whether two runs made the same calls: the same argv, stdin and env
-// in the same order (the writers and flags of a call are not part of what it asked for).
-func sameCommands(a, b []runnertest.Call) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !reflect.DeepEqual(a[i].Argv, b[i].Argv) || !bytes.Equal(a[i].Stdin, b[i].Stdin) || !reflect.DeepEqual(a[i].Env, b[i].Env) {
-			return false
-		}
-	}
-	return true
 }
 
 // ---- a2) command-model / dispatch drift guard ------------------------------------
@@ -772,7 +652,7 @@ func TestGenerateConfigStdoutAndFileMatch(t *testing.T) {
 	envPath := filepath.Join(dir, "env.yaml")
 
 	var code int
-	stdout := captureStdout(t, func() { code = run([]string{"generate", "config", "-e", envPath}) })
+	stdout := capturetest.Stdout(t, func() { code = run([]string{"generate", "config", "-e", envPath}) })
 	if code != 0 {
 		t.Fatalf("stdout run exit=%d", code)
 	}
@@ -809,7 +689,7 @@ func TestGenerateConfigTargetAliasResolves(t *testing.T) {
 
 	envPath := filepath.Join(workflowDir(t, validWF), "env.yaml")
 	var code int
-	stdout := captureStdout(t, func() { code = run([]string{"gen", "cfg", "-e", envPath}) })
+	stdout := capturetest.Stdout(t, func() { code = run([]string{"gen", "cfg", "-e", envPath}) })
 	if code != 0 {
 		t.Fatalf("`gen cfg` exit=%d, want 0", code)
 	}
@@ -830,7 +710,7 @@ func TestGenerateConfigWorkflowCapExceeded(t *testing.T) {
 	out := filepath.Join(outDir, "out.yml")
 
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = run([]string{"generate", "config", "-e", filepath.Join(dir, "env.yaml"), "-o", out})
 	})
 	if code != 2 {
@@ -890,15 +770,15 @@ func TestLoadEnvWorkflowsDirRelativeToEnvFile(t *testing.T) {
 	if err := os.MkdirAll(wfDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	write(t, envDir, "env.yaml", "workflows:\n  dir: workflows\n")
-	write(t, wfDir, "10.yaml", validWF)
+	filetest.Write(t, envDir, "env.yaml", "workflows:\n  dir: workflows\n")
+	filetest.Write(t, wfDir, "10.yaml", validWF)
 
 	// cwd differs from envDir, so a cwd-relative (rather than env-file-relative)
 	// resolution of workflows.dir would miss the folder entirely.
 	t.Chdir(t.TempDir())
 
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = run([]string{"generate", "config", "-e", filepath.Join(envDir, "env.yaml")})
 	})
 	if code != 0 {
@@ -911,8 +791,8 @@ func TestLoadEnvWorkflowsDirRelativeToEnvFile(t *testing.T) {
 
 func TestLoadEnvExcludesEnvFileFromWorkflowSet(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", bareEnv) // workflows.dir "." + file_pattern "*" also matches env.yaml itself
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", bareEnv) // workflows.dir "." + file_pattern "*" also matches env.yaml itself
+	filetest.Write(t, dir, "10.yaml", validWF)
 	// If scan.Scan did not exclude the env file, it would be parsed as a malformed
 	// workflow (no source:/target:) and validation would fail.
 	if code := run([]string{"generate", "config", "-e", filepath.Join(dir, "env.yaml")}); code != 0 {
@@ -926,10 +806,10 @@ func TestLoadEnvExcludesEnvFileFromWorkflowSet(t *testing.T) {
 // explicitly instead of mutating package-level state.
 
 func TestDeployKubernetesSeamHappyPath(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 
 	if code := dispatch([]string{"deploy", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, testApp(f)); code != 0 {
 		t.Fatalf("exit=%d", code)
@@ -972,8 +852,8 @@ func TestRemoveKubernetesSeamHappyPath(t *testing.T) {
 	a := testApp(nil)
 	withPrompter(&a, true, "y\ny\n"+kubeNS+"\n")
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 
 	if code := dispatch([]string{"remove", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 0 {
 		t.Fatalf("exit=%d", code)
@@ -1075,10 +955,10 @@ func TestDeployKubernetesProbesOperatorSecrets(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			f := queueFake(append(yesProbes(kubeProbes), c.reply))
 			dir := t.TempDir()
-			write(t, dir, "env.yaml", env)
-			write(t, dir, "10.yaml", tlsWF)
+			filetest.Write(t, dir, "env.yaml", env)
+			filetest.Write(t, dir, "10.yaml", tlsWF)
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch([]string{"deploy", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 			})
 			if code != c.wantCode {
@@ -1110,10 +990,10 @@ func TestDeployKubernetesProbesOperatorSecrets(t *testing.T) {
 // internal/runner/runner_test.go's TestKubernetesRejectsUnsafeCommand: an unsafe
 // command must fail before anything reaches the runner.
 func TestDeployKubernetesSeamRejectsUnsafeCommand(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnvUnsafeCommand)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnvUnsafeCommand)
+	filetest.Write(t, dir, "10.yaml", validWF)
 
 	if code := dispatch([]string{"deploy", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, testApp(f)); code != 2 {
 		t.Fatalf("unsafe kubernetes.cli should exit 2, got %d", code)
@@ -1129,10 +1009,10 @@ func TestDeployKubernetesSeamRejectsUnsafeCommand(t *testing.T) {
 // and generate refuse it too, and a docker deploy from the same file is not
 // affected.
 func TestDeployKubernetesRefusesAnExistingKeyOnASecretItWrites(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv+"  secrets:\n    credentials:\n      existing: solmq-connector-config\n"+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv+"  secrets:\n    credentials:\n      existing: solmq-connector-config\n"+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 	env := filepath.Join(dir, "env.yaml")
 	const msg = `kubernetes.secrets.credentials.existing names the Secret "solmq-connector-config", but deploy writes a Secret of that name itself: copy your Secret under another name, remove the old one from the namespace, name the new one in this key, then run again`
 
@@ -1146,14 +1026,14 @@ func TestDeployKubernetesRefusesAnExistingKeyOnASecretItWrites(t *testing.T) {
 	for _, args := range [][]string{{"validate", "-e", env}, {"generate", "--platform", "kubernetes", "-e", env}} {
 		var c int
 		var se string
-		so := captureStdout(t, func() { se = captureStderr(t, func() { c = dispatch(args, testApp(f)) }) })
+		so := capturetest.Stdout(t, func() { se = capturetest.Stderr(t, func() { c = dispatch(args, testApp(f)) }) })
 		se += so
 		if c != 2 || !strings.Contains(se, msg) {
 			t.Errorf("%v exit=%d, want 2 with the message\n%s", args, c, se)
 		}
 	}
 	var c int
-	se := captureStderr(t, func() {
+	se := capturetest.Stderr(t, func() {
 		c = dispatch([]string{"generate", "--platform", "docker", "-e", env}, testApp(f))
 	})
 	if strings.Contains(se, "deploy writes a Secret of that name itself") {
@@ -1171,8 +1051,8 @@ func TestRemoveKubernetesSeamPromptsBeforeTearingDown(t *testing.T) {
 			a := testApp(nil)
 			withPrompter(&a, true, answer+"\n"+answer+"\n"+kubeNS+"\n")
 			dir := t.TempDir()
-			write(t, dir, "env.yaml", sharedEnv+kubeEnv)
-			write(t, dir, "10.yaml", validWF)
+			filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv)
+			filetest.Write(t, dir, "10.yaml", validWF)
 
 			if code := dispatch([]string{"remove", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 0 {
 				t.Fatalf("exit=%d, want 0", code)
@@ -1194,15 +1074,15 @@ func TestRemoveKubernetesSeamPromptsBeforeTearingDown(t *testing.T) {
 func TestRemoveDeclinedTouchesNothing(t *testing.T) {
 	for _, answer := range []string{"n", "no", "", "  ", "anything else"} {
 		t.Run("answer="+answer, func(t *testing.T) {
-			f := useFakeRunner(t)
+			f := newFake()
 			a := testApp(nil)
 			withPrompter(&a, true, answer+"\n")
 			dir := t.TempDir()
-			write(t, dir, "env.yaml", sharedEnv+kubeEnv)
-			write(t, dir, "10.yaml", validWF)
+			filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv)
+			filetest.Write(t, dir, "10.yaml", validWF)
 
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch([]string{"remove", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
 			})
 			if code != 0 {
@@ -1227,11 +1107,11 @@ func TestRemoveNoPromptSkipsThePromptEntirely(t *testing.T) {
 	out := withPrompter(&a, true, "n\nn\n")
 
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"remove", "--platform", "kubernetes", noPromptFlagName, "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
 	})
 	if code != 0 {
@@ -1280,16 +1160,16 @@ func TestRemoveNoPromptDeleteNamespaceRemovesAnEmptyNamespace(t *testing.T) {
 // that skips it -- the same shape the platform menu and the status install
 // confirmation use.
 func TestRemoveNonTTYFailsFastNamingTheFlag(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	a := testApp(nil)
 	out := withPrompter(&a, false, "y\ny\n")
 
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"remove", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
 	})
 	if code != 1 {
@@ -1322,15 +1202,15 @@ func TestRemovePromptNamesWhatItWillDestroy(t *testing.T) {
 		{"podman", podmanEnv(), []string{"container", ".service"}},
 	} {
 		t.Run(c.platform, func(t *testing.T) {
-			f := useFakeRunner(t)
+			f := newFake()
 			a := testApp(nil)
 			out := withPrompter(&a, true, "n\n")
 
 			dir := t.TempDir()
-			write(t, dir, "env.yaml", sharedEnv+c.env)
-			write(t, dir, "10.yaml", validWF)
+			filetest.Write(t, dir, "env.yaml", sharedEnv+c.env)
+			filetest.Write(t, dir, "10.yaml", validWF)
 
-			captureStderr(t, func() {
+			capturetest.Stderr(t, func() {
 				dispatch([]string{"remove", "--platform", c.platform, "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
 			})
 			asked := out.String()
@@ -1412,8 +1292,8 @@ func nsOwned(kind, name, ownerKind, ownerName string) string {
 func kubeFixture(t *testing.T, kube string) string {
 	t.Helper()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kube)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kube)
+	filetest.Write(t, dir, "10.yaml", validWF)
 	return filepath.Join(dir, "env.yaml")
 }
 
@@ -1422,13 +1302,15 @@ func kubeFixture(t *testing.T, kube string) string {
 func runKube(t *testing.T, a app, envPath string, args ...string) (int, string) {
 	t.Helper()
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch(append(append([]string(nil), args...), "--platform", "kubernetes", "-e", envPath), a)
 	})
 	return code, stderr
 }
 
-// canIAsked lists the permission questions among calls, as "verb resource [flags]".
+// canIAsked lists the permission questions among calls, as "verb resource [flags]": every
+// token after `auth can-i` as written, so an extra, missing or reordered flag shows (an A
+// helper: kubetest.AskedBy keeps only the fields it parses).
 func canIAsked(calls []runnertest.Call) []string {
 	var out []string
 	for _, c := range calls {
@@ -1461,7 +1343,7 @@ func TestRemoveTeardownManifestOmitsTheNamespace(t *testing.T) {
 	}
 	// The namespace goes by its own `delete namespace`, not by a document piped
 	// in, and only after the occupancy check and the permission probe passed.
-	last := f.Calls()[len(f.Calls())-1]
+	last := f.Last()
 	if want := []string{"kubectl", "delete", "namespace", "solace-connectors", "--ignore-not-found", "--timeout=300s"}; !reflect.DeepEqual(last.Argv, want) || string(last.Stdin) != "" {
 		t.Errorf("the namespace step = %v with stdin %q, want %v with none", last.Argv, string(last.Stdin), want)
 	}
@@ -1475,7 +1357,7 @@ func TestRemoveTeardownManifestOmitsTheNamespace(t *testing.T) {
 // The Namespace deploy creates stays kube.NamespaceManifest (TestDeployNamespaceFlow).
 func TestDeployManifestOmitsTheNamespace(t *testing.T) {
 	env := kubeFixture(t, kubeEnv)
-	f := useFakeRunner(t)
+	f := newFake()
 	if code, stderr := runKube(t, testApp(f), env, "deploy"); code != 0 {
 		t.Fatalf("deploy exit=%d\n%s", code, stderr)
 	}
@@ -1483,7 +1365,7 @@ func TestDeployManifestOmitsTheNamespace(t *testing.T) {
 		t.Errorf("the deploy manifest must carry no Namespace:\n%s", string(f.Calls()[kubeProbes+1].Stdin))
 	}
 	var code int
-	out := captureStdout(t, func() { code = run([]string{"generate", "--platform", "kubernetes", "-e", env}) })
+	out := capturetest.Stdout(t, func() { code = run([]string{"generate", "--platform", "kubernetes", "-e", env}) })
 	nsDoc := "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: \"solace-connectors\"\n  labels:\n" +
 		"    \"app.kubernetes.io/managed-by\": \"solmq-conn-util\"\n" +
 		"    \"services.solace.com/product\": \"solmq-conn-util\"\n" +
@@ -1573,24 +1455,14 @@ func TestDeployNamespaceFlow(t *testing.T) {
 			}
 			if c.wantNSApply && c.wantManif {
 				// The Namespace is its own apply, before the manifest's.
-				ns := indexOfCall(q.Calls(), func(fc runnertest.Call) bool { return string(fc.Stdin) == nsDoc })
-				man := indexOfCall(q.Calls(), func(fc runnertest.Call) bool { return strings.Contains(string(fc.Stdin), "kind: Deployment") })
+				ns := slices.IndexFunc(q.Calls(), func(fc runnertest.Call) bool { return string(fc.Stdin) == nsDoc })
+				man := slices.IndexFunc(q.Calls(), func(fc runnertest.Call) bool { return strings.Contains(string(fc.Stdin), "kind: Deployment") })
 				if ns < 0 || man < 0 || ns > man {
 					t.Errorf("the Namespace apply (call %d) must come before the manifest (call %d)", ns, man)
 				}
 			}
 		})
 	}
-}
-
-// indexOfCall is the index of the first call match accepts, or -1.
-func indexOfCall(calls []runnertest.Call, match func(runnertest.Call) bool) int {
-	for i, c := range calls {
-		if match(c) {
-			return i
-		}
-	}
-	return -1
 }
 
 // TestDeployWaitsForTheRollout: after a successful apply the deploy waits for the
@@ -1699,12 +1571,12 @@ kubernetes:
 			in("delete", "deployments", "secrets")},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			f := useFakeRunner(t)
+			f := newFake()
 			runKube(t, testApp(f), kubeFixture(t, c.env), "deploy")
 			if got := canIAsked(f.Calls()); !reflect.DeepEqual(got, c.deploy) {
 				t.Errorf("deploy asked %v, want %v", got, c.deploy)
 			}
-			f = useFakeRunner(t)
+			f = newFake()
 			a := testApp(nil)
 			withPrompter(&a, true, "n\ny\n")
 			runKube(t, a.withRunner(f), kubeFixture(t, c.env), "remove", noPromptFlagName)
@@ -1978,7 +1850,7 @@ func TestRemoveFailedTeardownSkipsTheNamespace(t *testing.T) {
 // command built, so a program the module refuses (kube.New) fails the remove as a usage
 // error before anything reaches the runner -- there is no second path around it.
 func TestRemoveKubernetesSeamRejectsUnsafeCommand(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	code, stderr := runKube(t, testApp(f), kubeFixture(t, kubeEnvUnsafeCommand), "remove", noPromptFlagName)
 	if code != 2 {
 		t.Fatalf("exit=%d, want 2\n%s", code, stderr)
@@ -2035,7 +1907,7 @@ func TestRemoveNamespaceDiscountsWhatTheReleaseOwnsByKind(t *testing.T) {
 	}
 	q := queueFake(nsReads(items...))
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = removeNamespace(gateClient(t, q), gateBoth, gateKube("prod"), gateOwned)
 	})
 	if code != 0 || len(q.Calls()) != 2 {
@@ -2047,7 +1919,7 @@ func TestRemoveNamespaceDiscountsWhatTheReleaseOwnsByKind(t *testing.T) {
 	}
 
 	q = queueFake(nsReads(items...))
-	stderr = captureStderr(t, func() {
+	stderr = capturetest.Stderr(t, func() {
 		removeNamespace(gateClient(t, q), gateBoth, gateKube("prod"), gateOwned[:1])
 	})
 	if !strings.Contains(stderr, "still holds 3 resource(s)") || !strings.Contains(stderr, "secret/solmq-connector-credentials") ||
@@ -2145,10 +2017,10 @@ kubernetes:
 // section carrying no namespace: there is nothing to remove, and that is worth
 // saying rather than deleting something named "".
 func TestRemoveNamespaceWithoutANamespaceSaysSo(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = removeNamespace(gateClient(t, f), actionOpts{action: "remove"}, gateKube(""), gateOwned)
 	})
 	if code != 0 {
@@ -2180,7 +2052,7 @@ func TestRemoveNamespaceUnreadableProbeLeavesItAlone(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			q := queueFake(c.reads)
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = removeNamespace(gateClient(t, q), gateBoth, gateKube("prod"), gateOwned)
 			})
 			if code != 0 {
@@ -2206,7 +2078,7 @@ func TestRemoveNamespaceNonTTYKeepsItNamingTheFlag(t *testing.T) {
 	withPrompter(&a, false, "y\n")
 
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = removeNamespace(gateClient(t, q), actionOpts{action: "remove", prompter: a.prompter}, gateKube("prod"), gateOwned)
 	})
 	if code != 0 {
@@ -2238,7 +2110,7 @@ func TestRemoveNamespaceAsksThePermissionBeforeTheQuestion(t *testing.T) {
 			a := testApp(nil)
 			out := withPrompter(&a, true, "y\n")
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = removeNamespace(gateClient(t, q), actionOpts{action: "remove", prompter: a.prompter}, gateKube("prod"), gateOwned)
 			})
 			if code != 0 {
@@ -2268,7 +2140,7 @@ func TestRemoveNamespaceAsksThePermissionBeforeTheQuestion(t *testing.T) {
 func TestRemoveNamespaceDeleteOutcome(t *testing.T) {
 	q := queueFake(append(gateResp()[:3], queuedResp{"namespace \"prod\" deleted", nil}))
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = removeNamespace(gateClient(t, q), gateBoth, gateKube("prod"), gateOwned)
 	})
 	if code != 0 || !strings.Contains(stderr, "[ ok ] namespace prod removed") {
@@ -2276,7 +2148,7 @@ func TestRemoveNamespaceDeleteOutcome(t *testing.T) {
 	}
 
 	q = queueFake(append(gateResp()[:3], queuedResp{"Error from server (Forbidden): namespaces \"prod\" is forbidden", errors.New("exit status 1")}))
-	stderr = captureStderr(t, func() {
+	stderr = capturetest.Stderr(t, func() {
 		code = removeNamespace(gateClient(t, q), gateBoth, gateKube("prod"), gateOwned)
 	})
 	if code != 0 {
@@ -2299,7 +2171,7 @@ func TestRemoveNamespaceDeleteOutcome(t *testing.T) {
 func TestRemoveNamespaceProbeArgvIsReadOnlyAndNamesOnly(t *testing.T) {
 	q := queueFake(nsReads(nsEntry("Deployment", "other")))
 
-	captureStderr(t, func() {
+	capturetest.Stderr(t, func() {
 		removeNamespace(gateClient(t, q), gateBoth, gateKube("prod"), gateOwned)
 	})
 	if len(q.Calls()) != 2 {
@@ -2343,7 +2215,7 @@ func TestRemoveNamespaceGateDecisions(t *testing.T) {
 			a := testApp(nil)
 			out := withPrompter(&a, c.terminal, c.input)
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = removeNamespace(gateClient(t, q), actionOpts{action: "remove", noPrompt: c.noPrompt, deleteNamespace: c.deleteNS,
 					prompter: a.prompter}, gateKube("prod"), gateOwned)
 			})
@@ -2388,7 +2260,7 @@ func TestRemoveNamespaceQuestionsHaveTheirOwnWayOut(t *testing.T) {
 			a := testApp(nil)
 			withPrompter(&a, true, c.input)
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = removeNamespace(gateClient(t, q), actionOpts{action: "remove", prompter: a.prompter}, gateKube("prod"), gateOwned)
 			})
 			if code != 0 {
@@ -2421,17 +2293,17 @@ func TestValidateOKAndErrors(t *testing.T) {
 // bind-mounted store that is missing, or a directory where its PKCS12 belongs,
 // is an error, every one reported in the same run, and nothing is executed.
 func TestValidateChecksDockerHost(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "certs", "ks.p12"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	stores := "\ntls:\n  stores:\n    ts:\n      password: ts\n      existing:\n        pkcs12: ./certs/missing.p12\n" +
 		"    ks:\n      password: ks\n      existing:\n        pkcs12: ./certs/ks.p12\n"
-	write(t, dir, "env.yaml", sharedEnv+stores+dockerEnv)
-	write(t, dir, "10.yaml", strings.Replace(tlsWF, "    truststore: ts\n", "    truststore: ts\n    keystore: ks\n", 1))
+	filetest.Write(t, dir, "env.yaml", sharedEnv+stores+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", strings.Replace(tlsWF, "    truststore: ts\n", "    truststore: ts\n    keystore: ks\n", 1))
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"validate", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 	})
 	for _, want := range []string{
@@ -2459,7 +2331,7 @@ func TestValidateWarnsAboutHostMountsTheConnectorCannotRead(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the mount check runs on Linux only")
 	}
-	f := useFakeRunner(t)
+	f := newFake()
 	a := testApp(nil)
 	podmanQuadletHome(t, &a) // podman is rootless, as an ordinary user
 	dir := t.TempDir()
@@ -2469,7 +2341,7 @@ func TestValidateWarnsAboutHostMountsTheConnectorCannotRead(t *testing.T) {
 	truststore := filepath.Join(dir, "certs", "truststore.p12")
 	// A real store its password opens: validate opens every store podman
 	// loads, and this test is about the mode, not the content.
-	write(t, filepath.Join(dir, "certs"), "truststore.p12", string(certfixture.TrustStorePKCS12(t, "ts", certfixture.CA(t, "Root"))))
+	filetest.Write(t, filepath.Join(dir, "certs"), "truststore.p12", string(certfixture.TrustStorePKCS12(t, "ts", certfixture.CA(t, "Root"))))
 	if err := os.Chmod(truststore, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -2478,11 +2350,11 @@ func TestValidateWarnsAboutHostMountsTheConnectorCannotRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	runAs := fmt.Sprintf("%d:%d", os.Getuid()+1, os.Getgid()+1)
-	write(t, dir, "env.yaml", sharedEnv+"\ntls:\n  stores:\n    ts:\n      password: ts\n      existing:\n        pkcs12: ./certs/truststore.p12\n"+
+	filetest.Write(t, dir, "env.yaml", sharedEnv+"\ntls:\n  stores:\n    ts:\n      password: ts\n      existing:\n        pkcs12: ./certs/truststore.p12\n"+
 		dockerEnv+"  runAs: \""+runAs+"\"\n"+podmanEnv()+"  libs:\n    dir: ./libs\n")
-	write(t, dir, "10.yaml", tlsWF)
+	filetest.Write(t, dir, "10.yaml", tlsWF)
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"validate", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
 	})
 	if code != 0 {
@@ -2598,7 +2470,7 @@ func TestDownloadMissingAndUnknownWordsRejected(t *testing.T) {
 			useFakeDownload(&a, f)
 			r := newFake()
 			var code int
-			stderr := captureStderr(t, func() { code = dispatch(c.args, a.withRunner(r)) })
+			stderr := capturetest.Stderr(t, func() { code = dispatch(c.args, a.withRunner(r)) })
 			if code != 2 {
 				t.Errorf("dispatch(%v) = %d, want 2", c.args, code)
 			}
@@ -2829,7 +2701,7 @@ func TestDownloadReportExitCode(t *testing.T) {
 			a := testApp(nil)
 			useFakeDownload(&a, f)
 			var code int
-			stderr := captureStderr(t, func() { code = dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
+			stderr := capturetest.Stderr(t, func() { code = dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
 			if code != c.want {
 				t.Errorf("dispatch = %d, want %d\nstderr:\n%s", code, c.want, stderr)
 			}
@@ -2851,7 +2723,7 @@ func TestDownloadReportPrintsWrittenSkippedFailedAndFallback(t *testing.T) {
 	a := testApp(nil)
 	useFakeDownload(&a, f)
 	var code int
-	stderr := captureStderr(t, func() { code = dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
+	stderr := capturetest.Stderr(t, func() { code = dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
 	if code != 1 {
 		t.Errorf("dispatch = %d, want 1 (Report.Failed non-empty)", code)
 	}
@@ -2886,7 +2758,7 @@ func TestDownloadReportPrintsOmittedBlockDistinctFromFallback(t *testing.T) {
 	a := testApp(nil)
 	useFakeDownload(&a, f)
 	var code int
-	stderr := captureStderr(t, func() { code = dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
+	stderr := capturetest.Stderr(t, func() { code = dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
 	if code != 0 {
 		t.Errorf("dispatch = %d, want 0 (no Failed entries)", code)
 	}
@@ -2926,7 +2798,7 @@ func TestDownloadReportExitZeroWhenEverythingOmitted(t *testing.T) {
 	a := testApp(nil)
 	useFakeDownload(&a, f)
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"download", "jar", "mq", "--version", "9.4.2.0"}, a.withRunner(newFake()))
 	})
 	if code != 0 {
@@ -2957,7 +2829,7 @@ func TestDownloadReportNextHint(t *testing.T) {
 		f := &fakeDownload{resp: libs.Report{Written: []string{"libs/a.jar"}}}
 		a := testApp(nil)
 		useFakeDownload(&a, f)
-		stderr := captureStderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
+		stderr := capturetest.Stderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
 		if !strings.Contains(stderr, base) {
 			t.Errorf("stderr missing base next: hint, got:\n%s", stderr)
 		}
@@ -2973,7 +2845,7 @@ func TestDownloadReportNextHint(t *testing.T) {
 		}}
 		a := testApp(nil)
 		useFakeDownload(&a, f)
-		stderr := captureStderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
+		stderr := capturetest.Stderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
 		if !strings.Contains(stderr, base) {
 			t.Errorf("stderr missing base next: hint, got:\n%s", stderr)
 		}
@@ -3002,7 +2874,7 @@ func TestDownloadReportPrintsOmitListProvenance(t *testing.T) {
 		}}
 		a := testApp(nil)
 		useFakeDownload(&a, f)
-		stderr := captureStderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
+		stderr := capturetest.Stderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
 		want := "omit list: solace-pubsub-connector-ibmmq-2.13.0 (built in; describes 2.10.0 and later, before 3.0.0)"
 		if !strings.Contains(stderr, want) {
 			t.Errorf("stderr missing %q, got:\n%s", want, stderr)
@@ -3019,7 +2891,7 @@ func TestDownloadReportPrintsOmitListProvenance(t *testing.T) {
 		a := testApp(nil)
 		useFakeDownload(&a, f)
 		args := []string{"download", "jar", "mq", "--omit-lib-file", "./my-image-libs.txt"}
-		stderr := captureStderr(t, func() { dispatch(args, a.withRunner(newFake())) })
+		stderr := capturetest.Stderr(t, func() { dispatch(args, a.withRunner(newFake())) })
 		if !strings.Contains(stderr, "omit list: ./my-image-libs.txt") {
 			t.Errorf("stderr missing the explicit-file provenance line, got:\n%s", stderr)
 		}
@@ -3043,13 +2915,13 @@ func TestDownloadReportPrintsSeedChoice(t *testing.T) {
 	const why = "logstash-logback-encoder 8.1, the newest 8.x: connector 2.14.1 ships Jackson 2"
 	a := testApp(nil)
 	useFakeDownload(&a, &fakeDownload{resp: libs.Report{Written: []string{"libs/a.jar"}, SeedChoice: why}})
-	stderr := captureStderr(t, func() { dispatch([]string{"download", "jar", "syslog"}, a.withRunner(newFake())) })
+	stderr := capturetest.Stderr(t, func() { dispatch([]string{"download", "jar", "syslog"}, a.withRunner(newFake())) })
 	if !strings.Contains(stderr, "seed: "+why+"\n") {
 		t.Errorf("stderr missing the seed line, got:\n%s", stderr)
 	}
 
 	useFakeDownload(&a, &fakeDownload{resp: libs.Report{Written: []string{"libs/a.jar"}}})
-	stderr = captureStderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
+	stderr = capturetest.Stderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
 	if strings.Contains(stderr, "seed:") {
 		t.Errorf("a report with no SeedChoice printed a seed line:\n%s", stderr)
 	}
@@ -3099,7 +2971,7 @@ func TestDownloadJMSFlagIsGone(t *testing.T) {
 func downloadEnvWithImage(t *testing.T, dir, tag string) string {
 	t.Helper()
 	body := "image:\n  name: solace/solace-pubsub-connector-ibmmq\n  tag: " + tag + "\n"
-	write(t, dir, "env.yaml", body)
+	filetest.Write(t, dir, "env.yaml", body)
 	return filepath.Join(dir, "env.yaml")
 }
 
@@ -3158,7 +3030,7 @@ func TestDownloadReadsDeployedImageFromEnv(t *testing.T) {
 
 	t.Run("defaulted env.yaml that is malformed does not stop the download", func(t *testing.T) {
 		dir := t.TempDir()
-		write(t, dir, "env.yaml", "image: [this is not a mapping\n")
+		filetest.Write(t, dir, "env.yaml", "image: [this is not a mapping\n")
 		f := &fakeDownload{}
 		a := testApp(nil)
 		useFakeDownload(&a, f)
@@ -3173,7 +3045,7 @@ func TestDownloadReadsDeployedImageFromEnv(t *testing.T) {
 
 	t.Run("env.yaml with no image block", func(t *testing.T) {
 		dir := t.TempDir()
-		write(t, dir, "env.yaml", "workflows:\n  dir: .\n")
+		filetest.Write(t, dir, "env.yaml", "workflows:\n  dir: .\n")
 		f := &fakeDownload{}
 		a := testApp(nil)
 		useFakeDownload(&a, f)
@@ -3260,10 +3132,10 @@ podman:
 
 func TestGenerateKubernetesStdout(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = run([]string{"generate", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")})
 	})
 	if code != 0 {
@@ -3276,8 +3148,8 @@ func TestGenerateKubernetesStdout(t *testing.T) {
 
 func TestGenerateDockerToFile(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 	out := filepath.Join(t.TempDir(), "compose.yml")
 	if code := run([]string{"generate", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml"), "-o", out}); code != 0 {
 		t.Fatalf("exit=%d", code)
@@ -3303,10 +3175,10 @@ func TestGenerateDockerToFile(t *testing.T) {
 // there is only ever one instance).
 func TestGeneratePodmanQuadletStdout(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+podmanEnv())
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+podmanEnv())
+	filetest.Write(t, dir, "10.yaml", validWF)
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = run([]string{"generate", "--platform", "podman", "-e", filepath.Join(dir, "env.yaml")})
 	})
 	if code != 0 {
@@ -3334,7 +3206,7 @@ func TestGeneratePodmanQuadletStdout(t *testing.T) {
 // podman's secret store.
 func TestGeneratePodmanOnlyLibsIsAHostPath(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+`
+	filetest.Write(t, dir, "env.yaml", sharedEnv+`
 tls:
   stores:
     ts:
@@ -3342,11 +3214,11 @@ tls:
         pkcs12: ./certs/truststore.jks
       password: ts
 `+podmanEnv()+"  libs:\n    dir: ./libs\n")
-	write(t, dir, "10.yaml", tlsWF)
+	filetest.Write(t, dir, "10.yaml", tlsWF)
 	t.Chdir(dir)
 
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = run([]string{"generate", "--platform", "podman", "-e", "env.yaml"})
 	})
 	if code != 0 {
@@ -3397,15 +3269,15 @@ tls:
 			// variable is absent for the deploy, whatever the shell exported.
 			t.Setenv(unsetVar, "")
 			os.Unsetenv(unsetVar)
-			f := useFakeRunner(t)
+			f := newFake()
 			dir := t.TempDir()
 			a := testApp(nil)
 			quadletDir := podmanQuadletHome(t, &a)
-			write(t, dir, "env.yaml", c.env)
-			write(t, dir, "10.yaml", c.wf)
+			filetest.Write(t, dir, "env.yaml", c.env)
+			filetest.Write(t, dir, "10.yaml", c.wf)
 
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch([]string{"deploy", "--platform", "podman", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
 			})
 			if code != 2 {
@@ -3437,16 +3309,16 @@ tls:
 func TestDeployPodmanSetButEmptyCredentialFailsBeforeAnyWrite(t *testing.T) {
 	const emptyVar = "SOLMQ_TEST_PODMAN_EMPTY_PW"
 	t.Setenv(emptyVar, "")
-	f := useFakeRunner(t)
+	f := newFake()
 	dir := t.TempDir()
 	a := testApp(nil)
 	quadletDir := podmanQuadletHome(t, &a)
-	write(t, dir, "env.yaml", sharedEnv+podmanEnv())
-	write(t, dir, "10.yaml", strings.Replace(validWF, "    password: pw\n", "    password-env: "+emptyVar+"\n", 1))
+	filetest.Write(t, dir, "env.yaml", sharedEnv+podmanEnv())
+	filetest.Write(t, dir, "10.yaml", strings.Replace(validWF, "    password: pw\n", "    password-env: "+emptyVar+"\n", 1))
 	envPath := filepath.Join(dir, "env.yaml")
 
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"deploy", "--platform", "podman", "-e", envPath}, a.withRunner(f))
 	})
 	if code != 2 {
@@ -3464,7 +3336,7 @@ func TestDeployPodmanSetButEmptyCredentialFailsBeforeAnyWrite(t *testing.T) {
 		t.Errorf("no file should be written on a rejected deploy, got %d", len(ents))
 	}
 
-	vstderr := captureStdout(t, func() { run([]string{"validate", "-e", envPath}) })
+	vstderr := capturetest.Stdout(t, func() { run([]string{"validate", "-e", envPath}) })
 	if want := "environment variable " + emptyVar + ", which is set but empty; export it before running"; !strings.Contains(vstderr, want) {
 		t.Errorf("validate should warn %q, got %q", want, vstderr)
 	}
@@ -3497,7 +3369,7 @@ func TestDeployPodmanFailureStopsBeforeSystemctl(t *testing.T) {
 		{"unit write", -1, true, "writing the quadlet unit ", 3},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			f := useFakeRunner(t)
+			f := newFake()
 			if c.failFrom >= 0 {
 				f = failingFake(fmt.Errorf("boom"), c.failFrom)
 			}
@@ -3513,11 +3385,11 @@ func TestDeployPodmanFailureStopsBeforeSystemctl(t *testing.T) {
 				want += quadletDir
 			}
 			dir := t.TempDir()
-			write(t, dir, "env.yaml", sharedEnv+podmanEnv())
-			write(t, dir, "10.yaml", validWF)
+			filetest.Write(t, dir, "env.yaml", sharedEnv+podmanEnv())
+			filetest.Write(t, dir, "10.yaml", validWF)
 
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch([]string{"deploy", "--platform", "podman", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
 			})
 			if code != 1 {
@@ -3532,7 +3404,7 @@ func TestDeployPodmanFailureStopsBeforeSystemctl(t *testing.T) {
 			for _, call := range f.Calls() {
 				// The state probe and, once the unit is written, the reload and the
 				// program read run; nothing is ever started after a failed step.
-				if call.Argv[0] == "systemctl" && (containsToken(call.Argv, "start") || containsToken(call.Argv, "restart")) {
+				if call.Name() == "systemctl" && (slices.Contains(call.Argv, "start") || slices.Contains(call.Argv, "restart")) {
 					t.Errorf("systemctl must not start after a failed step, got %v", call.Argv)
 				}
 			}
@@ -3553,10 +3425,10 @@ func TestDeployPodmanFailureStopsBeforeSystemctl(t *testing.T) {
 // whenever compose failed, where the next run read it as a workflow (the
 // default workflows.dir is env.yaml's own).
 func TestDeployDockerSeamPipesComposeAndRuns(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 
 	if code := dispatch([]string{"deploy", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(f)); code != 0 {
 		t.Fatalf("exit=%d", code)
@@ -3610,8 +3482,8 @@ func TestDeployDockerSeamPipesComposeAndRuns(t *testing.T) {
 func TestDeployDockerSeamFailedRunLeavesNoComposeFile(t *testing.T) {
 	f := failingFake(fmt.Errorf("boom"), 2)
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 
 	if code := dispatch([]string{"deploy", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(f)); code != 1 {
 		t.Fatalf("exit=%d, want 1 for a failed deploy", code)
@@ -3636,10 +3508,10 @@ func TestDeployDockerSeamFailedRunLeavesNoComposeFile(t *testing.T) {
 func TestDeployDockerSeamChildEnvCarriesCredentials(t *testing.T) {
 	t.Setenv("SOLACE_USER", "envuser")
 	t.Setenv("SOLACE_PASS", "envpass")
-	f := useFakeRunner(t)
+	f := newFake()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	write(t, dir, "10.yaml", envCredWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", envCredWF)
 
 	if code := dispatch([]string{"deploy", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(f)); code != 0 {
 		t.Fatalf("exit=%d", code)
@@ -3683,12 +3555,12 @@ func envKeys(env []string) []string {
 // the line `runner.Echo` prints for that very command, not the deploy's own
 // output -- and it is in the deploy digest's input, so a changed file is noticed.
 func TestDeployDockerSeamKeepsFileTextOutOfEveryPrintedPlace(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 	var code int
-	out := captureStderr(t, func() {
+	out := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"deploy", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 	})
 	if code != 0 || len(f.Calls()) != 3 {
@@ -3744,7 +3616,7 @@ func TestDeployDockerWarnsAboutMountsTheConnectorCannotRead(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the mount check runs on Linux only")
 	}
-	f := useFakeRunner(t)
+	f := newFake()
 	dir := t.TempDir()
 	libs := filepath.Join(dir, "libs")
 	for _, d := range []string{filepath.Join(dir, "certs"), libs} {
@@ -3758,14 +3630,14 @@ func TestDeployDockerWarnsAboutMountsTheConnectorCannotRead(t *testing.T) {
 	truststore := filepath.Join(dir, "certs", "truststore.jks")
 	// A real store its password opens, since deploy opens it before the
 	// digest; the mode is what this test is about.
-	write(t, filepath.Join(dir, "certs"), "truststore.jks", string(certfixture.TrustStorePKCS12(t, "ts", certfixture.CA(t, "Root"))))
+	filetest.Write(t, filepath.Join(dir, "certs"), "truststore.jks", string(certfixture.TrustStorePKCS12(t, "ts", certfixture.CA(t, "Root"))))
 	if err := os.Chmod(truststore, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	jar := filepath.Join(libs, "com.ibm.mq.jakarta.client.jar")
 	writeMode(t, jar, 0o600)
 	runAs := fmt.Sprintf("%d:%d", os.Getuid()+1, os.Getgid()+1)
-	write(t, dir, "env.yaml", sharedEnv+`
+	filetest.Write(t, dir, "env.yaml", sharedEnv+`
 tls:
   stores:
     ts:
@@ -3773,10 +3645,10 @@ tls:
         pkcs12: `+filepath.ToSlash(truststore)+`
       password: ts
 `+dockerEnv+"  libs:\n    dir: "+filepath.ToSlash(libs)+"\n  runAs: \""+runAs+"\"\n")
-	write(t, dir, "10.yaml", tlsWF)
+	filetest.Write(t, dir, "10.yaml", tlsWF)
 
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"deploy", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 	})
 	if code != 0 {
@@ -3796,14 +3668,14 @@ tls:
 }
 
 func TestRemoveDockerSeam(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	// remove asks before it tears down; this test is about the argv that
 	// follows, so it answers yes. The prompt itself is covered in section g.
 	a := testApp(nil)
 	withPrompter(&a, true, "y\n")
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 
 	if code := dispatch([]string{"remove", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 0 {
 		t.Fatalf("exit=%d", code)
@@ -3838,7 +3710,7 @@ func TestRemoveDockerSeam(t *testing.T) {
 }
 
 func TestDeployPodmanSeamWritesUnitsAndStarts(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	a := testApp(nil)
 	quadletDir := podmanQuadletHome(t, &a)
 	dir := t.TempDir()
@@ -3848,8 +3720,8 @@ func TestDeployPodmanSeamWritesUnitsAndStarts(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "certs"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(dir, "certs"), "truststore.p12", truststore)
-	write(t, dir, "env.yaml", sharedEnv+`
+	filetest.Write(t, filepath.Join(dir, "certs"), "truststore.p12", truststore)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+`
 tls:
   stores:
     ts:
@@ -3857,14 +3729,14 @@ tls:
         pkcs12: ./certs/truststore.p12
       password: ts
 `+podmanEnv())
-	write(t, dir, "10.yaml", tlsWF)
+	filetest.Write(t, dir, "10.yaml", tlsWF)
 	// The unit an earlier deploy left, mounting a store this spec no longer
 	// selects: deploy reads it before replacing it and deletes that secret.
 	if err := os.MkdirAll(quadletDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// An older deploy left it 0644; the install replaces it by rename, so the new unit is 0600.
-	write(t, quadletDir, "solmq-conn.container", "[Container]\nSecret=solmq-conn-tls-old-ca,type=mount,target=/app/external/classpath/truststores/old-ca\n")
+	filetest.Write(t, quadletDir, "solmq-conn.container", "[Container]\nSecret=solmq-conn-tls-old-ca,type=mount,target=/app/external/classpath/truststores/old-ca\n")
 	if err := os.Chmod(filepath.Join(quadletDir, "solmq-conn.container"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -3874,14 +3746,12 @@ tls:
 	}
 	// The unit is the one file deploy writes, to the quadlet dir the invoking
 	// user resolves to, at quadlet.FileMode (0600) over the 0644 unit that was there.
-	info, err := os.Stat(filepath.Join(quadletDir, "solmq-conn.container"))
-	if err != nil {
+	unit := filepath.Join(quadletDir, "solmq-conn.container")
+	if _, err := os.Stat(unit); err != nil {
 		t.Fatalf("unit not written to %s: %v", quadletDir, err)
 	}
-	// Unix perms are not faithfully reproduced on the windows-2025 CI runner.
-	if runtime.GOOS != "windows" && info.Mode().Perm() != quadlet.FileMode {
-		t.Errorf("unit mode = %v, want 0600", info.Mode().Perm())
-	}
+	// AssertMode skips Windows, where perms are not faithfully reproduced on the CI runner.
+	filetest.AssertMode(t, unit, quadlet.FileMode)
 	if ents, _ := os.ReadDir(quadletDir); len(ents) != 1 {
 		t.Errorf("the quadlet dir should hold only the unit, got %d entries", len(ents))
 	}
@@ -3948,16 +3818,16 @@ tls:
 // removes every secret the previous unit mounted and the new one does not, a
 // credential's included (the store-prefix filter of earlier releases missed it).
 func TestDeployPodmanRemovesACredentialSecretTheNewUnitDropped(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	a := testApp(nil)
 	quadletDir := podmanQuadletHome(t, &a)
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+podmanEnv())
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+podmanEnv())
+	filetest.Write(t, dir, "10.yaml", validWF)
 	if err := os.MkdirAll(quadletDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	write(t, quadletDir, "solmq-conn.container", "[Container]\n"+
+	filetest.Write(t, quadletDir, "solmq-conn.container", "[Container]\n"+
 		"Secret=solmq-conn-_GEN_MQ_CONN_9_PASSWORD,type=mount,target=/run/secrets/x\n")
 	if code := dispatch([]string{"deploy", "--platform", "podman", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 0 {
 		t.Fatalf("exit=%d", code)
@@ -3983,7 +3853,7 @@ func TestDeployPodmanRootlessWarnsAboutAnUnlistableLibsDir(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the mount check runs on Linux only")
 	}
-	f := useFakeRunner(t)
+	f := newFake()
 	a := testApp(nil)
 	podmanQuadletHome(t, &a) // an ordinary user, so this deploy is rootless
 	dir := t.TempDir()
@@ -3991,11 +3861,11 @@ func TestDeployPodmanRootlessWarnsAboutAnUnlistableLibsDir(t *testing.T) {
 	if err := os.Mkdir(libs, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	write(t, dir, "env.yaml", sharedEnv+podmanEnv()+"  libs:\n    dir: "+filepath.ToSlash(libs)+"\n")
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+podmanEnv()+"  libs:\n    dir: "+filepath.ToSlash(libs)+"\n")
+	filetest.Write(t, dir, "10.yaml", validWF)
 
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"deploy", "--platform", "podman", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
 	})
 	if code != 0 {
@@ -4008,17 +3878,17 @@ func TestDeployPodmanRootlessWarnsAboutAnUnlistableLibsDir(t *testing.T) {
 }
 
 func TestRemovePodmanSeamStopsRemovesReloads(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	a := testApp(nil)
 	quadletDir := podmanQuadletHome(t, &a)
 	dir := t.TempDir()
 	// remove asks before it tears down; this test is about the argv that
 	// follows, so it answers yes. The prompt itself is covered in section g.
 	withPrompter(&a, true, "y\n")
-	write(t, dir, "env.yaml", sharedEnv+podmanEnv())
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+podmanEnv())
+	filetest.Write(t, dir, "10.yaml", validWF)
 	// Pre-seed the unit a deploy would have written. The quadlet dir is under a
-	// redirected HOME that does not exist yet, and write() does not create
+	// redirected HOME that does not exist yet, and filetest.Write does not create
 	// parents -- deploy gets that for free from atomicfile.Install's MkdirAll. It
 	// mounts the credentials of an earlier config, a store this spec no longer
 	// names, a secret not named after the container and one name that is not a
@@ -4026,7 +3896,7 @@ func TestRemovePodmanSeamStopsRemovesReloads(t *testing.T) {
 	if err := os.MkdirAll(quadletDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	write(t, quadletDir, "solmq-conn.container", `[Container]
+	filetest.Write(t, quadletDir, "solmq-conn.container", `[Container]
 Secret=solmq-conn-_GEN_MQ_CONN_1_USER,type=mount,target=/app/external/var/secrets/_GEN_MQ_CONN_1_USER
 Secret=solmq-conn-_GEN_MQ_CONN_1_PASSWORD,type=mount,target=/app/external/var/secrets/_GEN_MQ_CONN_1_PASSWORD
 Secret=solmq-conn-_GEN_SOL_CONN_1_CLIENT_USERNAME,type=mount,target=/app/external/var/secrets/_GEN_SOL_CONN_1_CLIENT_USERNAME
@@ -4083,8 +3953,8 @@ Secret=solmq-conn-bad;rm,type=mount,target=/app/external/var/secrets/bad
 // read or run.
 func TestCommandFlagsAreGone(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 	envPath := filepath.Join(dir, "env.yaml")
 
 	for _, verb := range [][]string{
@@ -4096,7 +3966,7 @@ func TestCommandFlagsAreGone(t *testing.T) {
 			t.Run(strings.Join(verb, " ")+" "+flagName, func(t *testing.T) {
 				f := newFake()
 				var code int
-				stderr := captureStderr(t, func() { code = dispatch(args, testApp(f)) })
+				stderr := capturetest.Stderr(t, func() { code = dispatch(args, testApp(f)) })
 				if code != 2 {
 					t.Errorf("%v: exit=%d, want 2 (the flag is not defined on any verb)", args, code)
 				}
@@ -4130,12 +4000,12 @@ func TestCliKeysRefuseEscalatorsAndMultiWordCommands(t *testing.T) {
 	} {
 		t.Run(c.verb+" "+c.cli, func(t *testing.T) {
 			dir := t.TempDir()
-			write(t, dir, "env.yaml", sharedEnv+strings.Replace(dockerEnv, "cli: docker", "cli: "+c.cli, 1))
-			write(t, dir, "10.yaml", validWF)
-			f := useFakeRunner(t)
+			filetest.Write(t, dir, "env.yaml", sharedEnv+strings.Replace(dockerEnv, "cli: docker", "cli: "+c.cli, 1))
+			filetest.Write(t, dir, "10.yaml", validWF)
+			f := newFake()
 			args := []string{c.verb, "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}
 			var code int
-			stderr := captureStderr(t, func() { code = dispatch(args, testApp(f)) })
+			stderr := capturetest.Stderr(t, func() { code = dispatch(args, testApp(f)) })
 			if code != 2 {
 				t.Errorf("%v: exit=%d, want 2", args, code)
 			}
@@ -4180,12 +4050,12 @@ func TestCliKeysTakeAnyProgramAndSayWhich(t *testing.T) {
 			if c.platform == "podman" {
 				podmanQuadletHome(t, &a)
 			}
-			f := useFakeRunner(t)
+			f := newFake()
 			dir := t.TempDir()
-			write(t, dir, "env.yaml", sharedEnv+section)
-			write(t, dir, "10.yaml", validWF)
+			filetest.Write(t, dir, "env.yaml", sharedEnv+section)
+			filetest.Write(t, dir, "10.yaml", validWF)
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch([]string{"deploy", "--platform", c.platform, "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
 			})
 			if code != 0 {
@@ -4194,7 +4064,7 @@ func TestCliKeysTakeAnyProgramAndSayWhich(t *testing.T) {
 			if n := strings.Count(stderr, "[info] "); c.note == "" && n != 0 || c.note != "" && strings.Count(stderr, c.note+"\n") != 1 {
 				t.Errorf("want %q said once (none when empty), got:\n%s", c.note, stderr)
 			}
-			if len(f.Calls()) == 0 || f.Calls()[0].Argv[0] != c.cli {
+			if len(f.Calls()) == 0 || f.Calls()[0].Name() != c.cli {
 				t.Errorf("the first command should run %q, got %+v", c.cli, f.Calls())
 			}
 		})
@@ -4239,8 +4109,8 @@ func TestClientNoticesNameEachKeyOfThePlatform(t *testing.T) {
 func TestDeployKubernetesPreflightFailureStopsBeforeApply(t *testing.T) {
 	f := failingFake(fmt.Errorf("not logged in"), 0)
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 
 	if code := dispatch([]string{"deploy", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, testApp(f)); code != 1 {
 		t.Fatalf("exit=%d, want 1", code)
@@ -4257,8 +4127,8 @@ func TestDeployKubernetesPreflightFailureStopsBeforeApply(t *testing.T) {
 func TestDeployDockerPreflightFailureStopsBeforeWrite(t *testing.T) {
 	f := failingFake(fmt.Errorf("daemon unreachable"), 0)
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 
 	if code := dispatch([]string{"deploy", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(f)); code != 1 {
 		t.Fatalf("exit=%d, want 1", code)
@@ -4280,8 +4150,8 @@ func TestDeployPodmanPreflightFailureStopsBeforeWrite(t *testing.T) {
 	a := testApp(nil)
 	quadletDir := podmanQuadletHome(t, &a)
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+podmanEnv())
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+podmanEnv())
+	filetest.Write(t, dir, "10.yaml", validWF)
 
 	if code := dispatch([]string{"deploy", "--platform", "podman", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 1 {
 		t.Fatalf("exit=%d, want 1", code)
@@ -4309,10 +4179,10 @@ func TestDeployPodmanPreflightFailureStopsBeforeWrite(t *testing.T) {
 // TestPlatformFlagHitOverridesInference asserts --platform wins even when a
 // different section could have been inferred (kubernetes is also present).
 func TestPlatformFlagHitOverridesInference(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 
 	if code := dispatch([]string{"deploy", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(f)); code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
@@ -4342,10 +4212,10 @@ func TestPlatformAliasesResolveToCanonical(t *testing.T) {
 				// test -- or this one would install a fixture unit for real.
 				podmanQuadletHome(t, &a)
 			}
-			f := useFakeRunner(t)
+			f := newFake()
 			dir := t.TempDir()
-			write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv+podmanEnv())
-			write(t, dir, "10.yaml", validWF)
+			filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv+podmanEnv())
+			filetest.Write(t, dir, "10.yaml", validWF)
 
 			if code := dispatch([]string{"deploy", "--platform", c.alias, "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 0 {
 				t.Fatalf("--platform %s: exit=%d, want 0", c.alias, code)
@@ -4353,7 +4223,7 @@ func TestPlatformAliasesResolveToCanonical(t *testing.T) {
 			if len(f.Calls()) == 0 {
 				t.Fatalf("--platform %s reached no command", c.alias)
 			}
-			if got := f.Calls()[0].Argv[0]; got != c.wantBinary {
+			if got := f.Calls()[0].Name(); got != c.wantBinary {
 				t.Errorf("--platform %s reached %q, want %q", c.alias, got, c.wantBinary)
 			}
 		})
@@ -4365,9 +4235,9 @@ func TestPlatformAliasesResolveToCanonical(t *testing.T) {
 // section: key to add rather than echoing the alias they typed.
 func TestPlatformAliasMissingSectionNamesCanonicalSection(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
 	f := newFake()
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code := dispatch([]string{"deploy", "--platform", "kube", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 		if code != 2 {
 			t.Fatalf("exit=%d, want 2", code)
@@ -4386,9 +4256,9 @@ func TestPlatformAliasMissingSectionNamesCanonicalSection(t *testing.T) {
 // can see the alias set without reaching for the docs.
 func TestPlatformUnknownValueListsEverySpelling(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
 	f := newFake()
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code := dispatch([]string{"deploy", "--platform", "k8s", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 		if code != 2 {
 			t.Fatalf("exit=%d, want 2", code)
@@ -4496,9 +4366,9 @@ func TestAliasDeclarationsFollowTheSharedRules(t *testing.T) {
 // present, before anything reaches the runner.
 func TestPlatformFlagMissingSectionIsLoudError(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
 	f := newFake()
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code := dispatch([]string{"deploy", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 		if code != 2 {
 			t.Fatalf("exit=%d, want 2", code)
@@ -4515,12 +4385,12 @@ func TestPlatformFlagMissingSectionIsLoudError(t *testing.T) {
 // TestPlatformSingleSectionInferred asserts that with no --platform and
 // exactly one section present, that section is used and echoed to stderr.
 func TestPlatformSingleSectionInferred(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code := dispatch([]string{"deploy", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 		if code != 0 {
 			t.Fatalf("exit=%d, want 0", code)
@@ -4540,10 +4410,10 @@ func TestPlatformSingleSectionInferred(t *testing.T) {
 func TestPlatformMenuOnMultipleSections(t *testing.T) {
 	a := testApp(nil)
 	withPrompter(&a, true, "2\n") // present order is [kubernetes, docker]; 2 = docker
-	f := useFakeRunner(t)
+	f := newFake()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 
 	if code := dispatch([]string{"deploy", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
@@ -4561,13 +4431,13 @@ func TestPlatformMenuOnMultipleSections(t *testing.T) {
 // regardless of how the tests are invoked.
 func TestPlatformMenuNonTTYRefusesWithPlatformHint(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv)
 
 	a := testApp(nil)
 	withPrompter(&a, false, "")
 
 	f := newFake()
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code := dispatch([]string{"deploy", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
 		if code != 2 {
 			t.Fatalf("exit=%d, want 2", code)
@@ -4585,9 +4455,9 @@ func TestPlatformMenuNonTTYRefusesWithPlatformHint(t *testing.T) {
 // section present at all, the error names all three section keys.
 func TestPlatformZeroSectionsIsLoudError(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", bareEnv)
+	filetest.Write(t, dir, "env.yaml", bareEnv)
 	f := newFake()
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code := dispatch([]string{"deploy", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 		if code != 2 {
 			t.Fatalf("exit=%d, want 2", code)
@@ -4615,7 +4485,7 @@ func TestOldPositionalFormsRejectedWithPlatformHint(t *testing.T) {
 	for _, args := range cases {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			f := newFake()
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code := dispatch(args, testApp(f))
 				if code != 2 {
 					t.Errorf("%v: exit=%d, want 2", args, code)
@@ -4687,7 +4557,7 @@ const appReport = "leader-election mode: active_standby\nleader-election state: 
 func TestStatusTargetWordIsRequired(t *testing.T) {
 	f := newFake()
 	var code int
-	stderr := captureStderr(t, func() { code = dispatch([]string{"status"}, testApp(f)) })
+	stderr := capturetest.Stderr(t, func() { code = dispatch([]string{"status"}, testApp(f)) })
 	if code != 2 {
 		t.Errorf("exit=%d, want 2", code)
 	}
@@ -4723,7 +4593,7 @@ func TestStatusUnknownAndExtraTargetWords(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFake()
 			var code int
-			stderr := captureStderr(t, func() { code = dispatch(c.args, testApp(f)) })
+			stderr := capturetest.Stderr(t, func() { code = dispatch(c.args, testApp(f)) })
 			if code != 2 {
 				t.Errorf("exit=%d, want 2", code)
 			}
@@ -4776,7 +4646,7 @@ func TestStatusTargetAliasesResolve(t *testing.T) {
 	// never execs into anything.
 	q := queueFake([]queuedResp{{podsJSON, nil}})
 	var code int
-	captureStdout(t, func() {
+	capturetest.Stdout(t, func() {
 		code = dispatch([]string{"sts", "cnt", "--platform", "kubernetes", "--pod", "pod-a", "--pod", "pod-b"}, testApp(q))
 	})
 	if code != 1 {
@@ -4810,7 +4680,7 @@ func TestStatusRejectsImpossibleFlagCombinations(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFake()
 			var code int
-			stderr := captureStderr(t, func() { code = dispatch(c.args, testApp(f)) })
+			stderr := capturetest.Stderr(t, func() { code = dispatch(c.args, testApp(f)) })
 			if code != 2 {
 				t.Errorf("exit=%d, want 2", code)
 			}
@@ -4959,7 +4829,7 @@ func TestWatchStatusReportsAFailedCollectionOnceAndCarriesOn(t *testing.T) {
 	r := newInspect(errors.New("engine down"), nil)
 	c, o := watchTestCollector(r, statusreport.ViewContainer)
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = watchStatus(ctx, o, c, watchIO{out: io.Discard, sleep: sleep})
 	})
 	if code != 0 {
@@ -5053,7 +4923,7 @@ func TestWatchStatusRejectsAnIntervalTheLoopCannotUse(t *testing.T) {
 	c, o := watchTestCollector(r, statusreport.ViewContainer)
 	o.watch.interval = 0
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = watchStatus(context.Background(), o, c, watchIO{out: io.Discard})
 	})
 	if code == 0 || !strings.Contains(stderr, "[fail] status docker: ") || len(r.Calls()) != 0 {
@@ -5094,7 +4964,7 @@ func TestStatusContainerViewReadsEngineFactsWithoutExecing(t *testing.T) {
 		{podsJSON, nil}, // get pods -o json: discovery and facts together; no permission probe first
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "kubernetes", "--pod", "pod-a", "--pod", "pod-b"}, testApp(q))
 	})
 	// pod-b is a crash loop: a [fail] row, so the run exits 1.
@@ -5146,7 +5016,7 @@ func TestStatusContainerDetailsSamplesAndChecksComponents(t *testing.T) {
 		{`{"kind":"ConfigMap","metadata":{"name":"solmq-connector-config"}}`, nil}, // get configmap (pod-a's only reference)
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "container", "-d", "--platform", "kubernetes", "--pod", "pod-a", "--pod", "pod-b"}, testApp(q))
 	})
 	if code != 1 {
@@ -5166,7 +5036,7 @@ func TestStatusContainerDetailsSamplesAndChecksComponents(t *testing.T) {
 	if len(q.Calls()) != 3 {
 		t.Fatalf("want 3 calls (get pods, top, one component check), got %d: %+v", len(q.Calls()), q.Calls())
 	}
-	if !containsToken(q.Calls()[1].Argv, "--containers") {
+	if !slices.Contains(q.Calls()[1].Argv, "--containers") {
 		t.Errorf("the sample must be per container, got %v", q.Calls()[1].Argv)
 	}
 }
@@ -5180,15 +5050,15 @@ func TestStatusContainerDetailsSamplesAndChecksComponents(t *testing.T) {
 func TestStatusContainerDetailsWithoutMetricsServerDegradesToANote(t *testing.T) {
 	pod := strings.Replace(onePodJSON, `"name":"pod-a"`, `"name":"pod-a","namespace":"prod"`, 1)
 	f := funcFake(func(c gdurunner.Cmd, stdout, stderr io.Writer) error {
-		if containsToken(c.Argv, "top") {
+		if slices.Contains(c.Argv, "top") {
 			scriptOut(stderr, "error: Metrics API not available\n")
-			return exitCodeErr(1)
+			return runnertest.Exit("exit status 1", 1)
 		}
 		scriptOut(stdout, pod)
 		return nil
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "container", "-d", "--platform", "kubernetes", "--pod", "pod-a"}, testApp(f))
 	})
 	if code != 0 {
@@ -5211,15 +5081,15 @@ func TestStatusContainerDetailsWithoutMetricsServerDegradesToANote(t *testing.T)
 func TestStatusContainerDetailsTopFailureNamesTheNamespace(t *testing.T) {
 	pod := strings.Replace(onePodJSON, `"name":"pod-a"`, `"name":"pod-a","namespace":"prod"`, 1)
 	f := funcFake(func(c gdurunner.Cmd, stdout, stderr io.Writer) error {
-		if containsToken(c.Argv, "top") {
+		if slices.Contains(c.Argv, "top") {
 			scriptOut(stderr, "error: the server is currently unable to handle the request\n")
-			return exitCodeErr(1)
+			return runnertest.Exit("exit status 1", 1)
 		}
 		scriptOut(stdout, pod)
 		return nil
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "container", "-d", "--platform", "kubernetes", "--pod", "pod-a"}, testApp(f))
 	})
 	if code != 0 {
@@ -5242,9 +5112,9 @@ func TestStatusTopIsReadOneNamespaceAtATime(t *testing.T) {
 	}
 	f := funcFake(func(c gdurunner.Cmd, stdout, _ io.Writer) error {
 		switch {
-		case containsToken(c.Argv, "top") && containsToken(c.Argv, "prod"):
+		case slices.Contains(c.Argv, "top") && slices.Contains(c.Argv, "prod"):
 			scriptOut(stdout, "pod-a   connector   120m   512Mi\n")
-		case containsToken(c.Argv, "top") && containsToken(c.Argv, "dev"):
+		case slices.Contains(c.Argv, "top") && slices.Contains(c.Argv, "dev"):
 			scriptOut(stdout, "pod-a   connector   7m   64Mi\n")
 		default:
 			scriptOut(stdout, `{"items":[`+pod("prod")+`,`+pod("dev")+`]}`)
@@ -5252,7 +5122,7 @@ func TestStatusTopIsReadOneNamespaceAtATime(t *testing.T) {
 		return nil
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "container", "-d", "--all", "--platform", "kubernetes"}, testApp(f))
 	})
 	if code != 0 {
@@ -5265,7 +5135,7 @@ func TestStatusTopIsReadOneNamespaceAtATime(t *testing.T) {
 	for _, ns := range []string{"prod", "dev"} {
 		found := false
 		for _, c := range tops {
-			found = found || containsToken(c.Argv, ns)
+			found = found || slices.Contains(c.Argv, ns)
 		}
 		if !found {
 			t.Errorf("no top call for namespace %s: %+v", ns, tops)
@@ -5290,9 +5160,9 @@ func TestStatusComponentSecretsAreReadAsNamesOnly(t *testing.T) {
 	  "status":{"phase":"Running","containerStatuses":[{"name":"connector","ready":true,"state":{"running":{"startedAt":"2026-08-18T04:12:07Z"}}}]}}]}`
 	f := funcFake(func(c gdurunner.Cmd, stdout, _ io.Writer) error {
 		switch {
-		case containsToken(c.Argv, "secret") && containsToken(c.Argv, "solmq-connector-credentials"):
+		case slices.Contains(c.Argv, "secret") && slices.Contains(c.Argv, "solmq-connector-credentials"):
 			scriptOut(stdout, "secret/solmq-connector-credentials\n")
-		case containsToken(c.Argv, "secret"):
+		case slices.Contains(c.Argv, "secret"):
 			// --ignore-not-found: an absent Secret is an empty answer.
 		default:
 			scriptOut(stdout, pod)
@@ -5300,7 +5170,7 @@ func TestStatusComponentSecretsAreReadAsNamesOnly(t *testing.T) {
 		return nil
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "container", "-d", "--platform", "kubernetes", "--pod", "pod-a"}, testApp(f))
 	})
 	if code != 0 {
@@ -5311,11 +5181,11 @@ func TestStatusComponentSecretsAreReadAsNamesOnly(t *testing.T) {
 		t.Fatalf("want one presence read per distinct Secret (2), got %d: %+v", len(secrets), secrets)
 	}
 	for _, c := range secrets {
-		if containsToken(c.Argv, "json") || containsToken(c.Argv, "yaml") {
+		if slices.Contains(c.Argv, "json") || slices.Contains(c.Argv, "yaml") {
 			t.Errorf("a Secret must never be read as a document, got %v", c.Argv)
 		}
 		for _, want := range []string{"--ignore-not-found", "name"} {
-			if !containsToken(c.Argv, want) {
+			if !slices.Contains(c.Argv, want) {
 				t.Errorf("the Secret read should carry %q, got %v", want, c.Argv)
 			}
 		}
@@ -5334,7 +5204,7 @@ func TestStatusDockerContainerViewIsOneInspect(t *testing.T) {
 		{dockerInspect, nil}, // inspect
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "docker", "--container", "solmq-connector"}, testApp(q))
 	})
 	if code != 0 {
@@ -5367,7 +5237,7 @@ func TestStatusPodmanRestartCountComesFromSystemd(t *testing.T) {
 		{"LoadState=loaded\nNRestarts=7\n", nil}, // systemctl show ... LoadState NRestarts
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "podman", "--container", "solmq-connector"}, testApp(q))
 	})
 	if code != 0 {
@@ -5382,8 +5252,8 @@ func TestStatusPodmanRestartCountComesFromSystemd(t *testing.T) {
 	if !strings.Contains(stdout, "healthy") {
 		t.Errorf("the podman healthcheck verdict should reach the HEALTH column, got:\n%s", stdout)
 	}
-	last := q.Calls()[len(q.Calls())-1].Argv
-	if last[0] != "systemctl" || !containsToken(last, "NRestarts") {
+	last := q.Last().Argv
+	if last[0] != "systemctl" || !slices.Contains(last, "NRestarts") {
 		t.Errorf("last call = %v, want a systemctl NRestarts read", last)
 	}
 }
@@ -5404,7 +5274,7 @@ func TestStatusPodmanRestartCountIsUnknownWhenSystemdCannotAnswer(t *testing.T) 
 			{"", nil},
 		})
 		var code int
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			code = dispatch(append([]string{"status", "container", "--platform", "podman", "--container", "solmq-connector"}, extra...), testApp(q))
 		})
 		return code, stdout
@@ -5496,13 +5366,13 @@ func TestStatusAllSearchesByImage(t *testing.T) {
 		   "status":{"phase":"Running"}}]}`
 		q := queueFake([]queuedResp{{pods, nil}})
 		var code int
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			code = dispatch([]string{"status", "container", "--platform", "kubernetes", "--all"}, testApp(q))
 		})
 		if code != 0 {
 			t.Fatalf("exit=%d, want 0", code)
 		}
-		if !containsToken(q.Calls()[0].Argv, "--all-namespaces") {
+		if !slices.Contains(q.Calls()[0].Argv, "--all-namespaces") {
 			t.Errorf("--all must search the whole cluster, got %v", q.Calls()[0].Argv)
 		}
 		for _, want := range []string{"ours", "another-teams"} {
@@ -5532,7 +5402,7 @@ func TestStatusAllSearchesByImage(t *testing.T) {
 		// preflight, the name and image listing, the label listing (nothing more), inspect
 		q := queueFake([]queuedResp{{"", nil}, {list, nil}, {"", nil}, {inspect, nil}})
 		var code int
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			code = dispatch([]string{"status", "container", "--platform", "docker", "--all"}, testApp(q))
 		})
 		if code != 0 {
@@ -5541,11 +5411,11 @@ func TestStatusAllSearchesByImage(t *testing.T) {
 		if len(q.Calls()) != 4 {
 			t.Fatalf("want 4 calls (preflight, two listings, inspect), got %d: %+v", len(q.Calls()), q.Calls())
 		}
-		if !containsToken(q.Calls()[1].Argv, "ps") || !containsToken(q.Calls()[1].Argv, "--all") {
+		if !slices.Contains(q.Calls()[1].Argv, "ps") || !slices.Contains(q.Calls()[1].Argv, "--all") {
 			t.Errorf("discovery should list every container, got %v", q.Calls()[1].Argv)
 		}
 		// Only the matching name reaches the inspect argv.
-		if !containsToken(q.Calls()[3].Argv, "solmq-connector") || containsToken(q.Calls()[3].Argv, "redis") {
+		if !slices.Contains(q.Calls()[3].Argv, "solmq-connector") || slices.Contains(q.Calls()[3].Argv, "redis") {
 			t.Errorf("only matches should be inspected, got %v", q.Calls()[3].Argv)
 		}
 		if !strings.Contains(stdout, "solmq-connector") {
@@ -5559,7 +5429,7 @@ func TestStatusAllSearchesByImage(t *testing.T) {
 func TestStatusAllWithNoMatchIsActionable(t *testing.T) {
 	q := queueFake([]queuedResp{{`{"items":[]}`, nil}})
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "kubernetes", "--all"}, testApp(q))
 	})
 	if code != 1 {
@@ -5585,9 +5455,9 @@ func TestStatusAllAndNamedReadsFailActionably(t *testing.T) {
 	}{
 		{"the docker find cannot list", []string{"--platform", "docker", "--all"},
 			func(c gdurunner.Cmd, stdout, stderr io.Writer) error {
-				if containsToken(c.Argv, "ps") {
+				if slices.Contains(c.Argv, "ps") {
 					scriptOut(stderr, "Cannot connect to the Docker daemon\n")
-					return exitCodeErr(1)
+					return runnertest.Exit("exit status 1", 1)
 				}
 				return nil
 			}, "listing containers:"},
@@ -5596,9 +5466,9 @@ func TestStatusAllAndNamedReadsFailActionably(t *testing.T) {
 			"no container on this host matched the " + allLabel},
 		{"the named pods cannot be read", []string{"--platform", "kubernetes", "--namespace", "prod", "--pod", "pod-a"},
 			func(c gdurunner.Cmd, stdout, stderr io.Writer) error {
-				if containsToken(c.Argv, "get") {
+				if slices.Contains(c.Argv, "get") {
 					scriptOut(stderr, "Error from server (Forbidden): pods is forbidden\n")
-					return exitCodeErr(1)
+					return runnertest.Exit("exit status 1", 1)
 				}
 				return nil
 			}, "listing pods:"},
@@ -5606,7 +5476,7 @@ func TestStatusAllAndNamedReadsFailActionably(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			f := funcFake(c.fn)
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch(append([]string{"status", "container"}, c.args...), testApp(f))
 			})
 			if code != 1 || !strings.Contains(stderr, c.want) {
@@ -5629,13 +5499,13 @@ func TestLifecycleRefusesUnsafeNamesBeforeAnyCommand(t *testing.T) {
 		{"podman.name", "podman", strings.Replace(podmanEnv(), "name: solmq-conn", "name: Bad_Name", 1)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			f := useFakeRunner(t)
+			f := newFake()
 			a := testApp(nil)
 			podmanQuadletHome(t, &a)
 			dir := t.TempDir()
-			write(t, dir, "env.yaml", sharedEnv+c.section)
+			filetest.Write(t, dir, "env.yaml", sharedEnv+c.section)
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch([]string{"start", "--platform", c.platform, "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
 			})
 			if code != 2 || !strings.Contains(stderr, c.name) || len(f.Calls()) != 0 {
@@ -5650,23 +5520,23 @@ func TestLifecycleRefusesUnsafeNamesBeforeAnyCommand(t *testing.T) {
 // nothing.
 func TestIndexNeedsTheListOfInstances(t *testing.T) {
 	f := funcFake(func(c gdurunner.Cmd, stdout, stderr io.Writer) error {
-		if containsToken(c.Argv, "get") {
+		if slices.Contains(c.Argv, "get") {
 			scriptOut(stderr, "Error from server (Forbidden): pods is forbidden\n")
-			return exitCodeErr(1)
+			return runnertest.Exit("exit status 1", 1)
 		}
 		return nil
 	})
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv)
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"logs", "--platform", "kubernetes", "--pod", "0", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 	})
 	if code != 1 || !strings.Contains(stderr, "--pod was given an index, which needs the list of instances to index into: listing pods:") {
 		t.Errorf("exit=%d, want 1 naming the index and the failed listing, got:\n%s", code, stderr)
 	}
 	// status resolves the same index before it reads anything else.
-	stderr = captureStderr(t, func() {
+	stderr = capturetest.Stderr(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "kubernetes", "--pod", "0", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 	})
 	if code != 1 || !strings.Contains(stderr, "--pod was given an index, which needs the list of instances to index into: listing pods:") {
@@ -5675,15 +5545,6 @@ func TestIndexNeedsTheListOfInstances(t *testing.T) {
 }
 
 // ---- the test fakes of the client era --------------------------------------------
-
-// exitCodeErr is the error a runner returns for a command that ran and exited with
-// that code. The clients read it as the command failing (so their rules read the
-// kept stderr and a refusal is named), where a plain error reads as a command that
-// never started.
-type exitCodeErr int
-
-func (e exitCodeErr) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
-func (e exitCodeErr) ExitCode() int { return int(e) }
 
 // funcScript answers each call from fn, which writes to the two streams the call was given
 // and returns the command's error. What fn wrote becomes the reply's Stdout and Stderr, and
@@ -5732,7 +5593,7 @@ func TestStatusAllFindsByAnyOfThreeKeys(t *testing.T) {
 		return nil
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "kubernetes", "--all"}, testApp(f))
 	})
 	if code != 0 {
@@ -5751,7 +5612,7 @@ func TestStatusAllFindsByAnyOfThreeKeys(t *testing.T) {
 	}
 	argv := f.Calls()[0].Argv
 	for _, want := range []string{"get", "pod", "--all-namespaces", "json"} {
-		if !containsToken(argv, want) {
+		if !slices.Contains(argv, want) {
 			t.Errorf("the find should be `get pod --all-namespaces -o json`, got %v", argv)
 		}
 	}
@@ -5773,18 +5634,18 @@ func TestStatusAllFindsContainersByAnyOfThreeKeys(t *testing.T) {
 	}
 	f := funcFake(func(c gdurunner.Cmd, stdout, _ io.Writer) error {
 		switch {
-		case containsToken(c.Argv, "info"):
-		case containsToken(c.Argv, "inspect"):
+		case slices.Contains(c.Argv, "info"):
+		case slices.Contains(c.Argv, "inspect"):
 			scriptOut(stdout, "["+inspected("by-image")+","+inspected("by-label")+","+inspected("my-connector-x")+"]")
-		case containsToken(c.Argv, "--filter") && containsToken(c.Argv, "label="+allLabel):
+		case slices.Contains(c.Argv, "--filter") && slices.Contains(c.Argv, "label="+allLabel):
 			scriptOut(stdout, "by-label\tother/img:1\tUp 3 days\n")
-		case containsToken(c.Argv, "ps"):
+		case slices.Contains(c.Argv, "ps"):
 			scriptOut(stdout, "my-connector-x\tother/img:1\tUp 3 days\nby-image\t"+img+"\tUp 3 days\nunrelated\tnginx:1.27\tUp 3 days\n")
 		}
 		return nil
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "docker", "--all"}, testApp(f))
 	})
 	if code != 0 {
@@ -5801,11 +5662,11 @@ func TestStatusAllFindsContainersByAnyOfThreeKeys(t *testing.T) {
 		t.Fatalf("want one inspect of everything found, got %d: %+v", len(ins), ins)
 	}
 	for _, want := range []string{"by-image", "by-label", "my-connector-x"} {
-		if !containsToken(ins[0].Argv, want) {
+		if !slices.Contains(ins[0].Argv, want) {
 			t.Errorf("%s was found by a key and should be inspected, got %v", want, ins[0].Argv)
 		}
 	}
-	if containsToken(ins[0].Argv, "unrelated") {
+	if slices.Contains(ins[0].Argv, "unrelated") {
 		t.Errorf("a container that matches no key must not be inspected, got %v", ins[0].Argv)
 	}
 	if strings.Contains(stdout, "unrelated") {
@@ -5820,9 +5681,9 @@ func TestStatusAllFindsContainersByAnyOfThreeKeys(t *testing.T) {
 func TestStatusAllFallsBackToTheNamespaceWhenEveryNamespaceIsRefused(t *testing.T) {
 	newRunner := func() *runnertest.Fake {
 		return funcFake(func(c gdurunner.Cmd, stdout, stderr io.Writer) error {
-			if containsToken(c.Argv, "--all-namespaces") {
+			if slices.Contains(c.Argv, "--all-namespaces") {
 				scriptOut(stderr, forbiddenRead)
-				return exitCodeErr(1)
+				return runnertest.Exit("exit status 1", 1)
 			}
 			scriptOut(stdout, `{"items":[`+podOf("pod-a", "prod", "reg/"+statusreport.ImageMatch+":2.14.1", "")+`]}`)
 			return nil
@@ -5832,14 +5693,14 @@ func TestStatusAllFallsBackToTheNamespaceWhenEveryNamespaceIsRefused(t *testing.
 	t.Run("a namespace to look in", func(t *testing.T) {
 		f := newRunner()
 		var code int
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			code = dispatch([]string{"status", "container", "--platform", "kubernetes", "--all", "--namespace", "prod"}, testApp(f))
 		})
 		if code != 0 {
 			t.Fatalf("exit=%d, want 0", code)
 		}
-		if len(f.Calls()) != 2 || !containsToken(f.Calls()[0].Argv, "--all-namespaces") ||
-			containsToken(f.Calls()[1].Argv, "--all-namespaces") || !containsToken(f.Calls()[1].Argv, "-n") || !containsToken(f.Calls()[1].Argv, "prod") {
+		if len(f.Calls()) != 2 || !slices.Contains(f.Calls()[0].Argv, "--all-namespaces") ||
+			slices.Contains(f.Calls()[1].Argv, "--all-namespaces") || !slices.Contains(f.Calls()[1].Argv, "-n") || !slices.Contains(f.Calls()[1].Argv, "prod") {
 			t.Fatalf("want the every-namespace read, then one in prod, got %+v", f.Calls())
 		}
 		if !strings.Contains(stdout, `[warn] listing pods in every namespace is refused; looking in namespace "prod" only`) {
@@ -5853,7 +5714,7 @@ func TestStatusAllFallsBackToTheNamespaceWhenEveryNamespaceIsRefused(t *testing.
 	t.Run("no namespace is a failed read", func(t *testing.T) {
 		f := newRunner()
 		var code int
-		stderr := captureStderr(t, func() {
+		stderr := capturetest.Stderr(t, func() {
 			code = dispatch([]string{"status", "container", "--platform", "kubernetes", "--all"}, testApp(f))
 		})
 		if code != 1 {
@@ -5870,10 +5731,10 @@ func TestStatusAllFallsBackToTheNamespaceWhenEveryNamespaceIsRefused(t *testing.
 	t.Run("another failure is not a refusal", func(t *testing.T) {
 		f := funcFake(func(_ gdurunner.Cmd, _, stderr io.Writer) error {
 			scriptOut(stderr, "Unable to connect to the server: dial tcp: i/o timeout\n")
-			return exitCodeErr(1)
+			return runnertest.Exit("exit status 1", 1)
 		})
 		var code int
-		captureStderr(t, func() {
+		capturetest.Stderr(t, func() {
 			code = dispatch([]string{"status", "container", "--platform", "kubernetes", "--all", "--namespace", "prod"}, testApp(f))
 		})
 		if code != 1 {
@@ -5890,11 +5751,11 @@ func TestStatusAllFallsBackToTheNamespaceWhenEveryNamespaceIsRefused(t *testing.
 // naming convention (a listing of names, no selector), and only those are read.
 func TestStatusPodsComeFromTheDeploymentNameNotASelector(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 	envPath := filepath.Join(dir, "env.yaml")
 	const mine = "solmq-connector-6f7d8b9c5-x2n4q"
 	f := funcFake(func(c gdurunner.Cmd, stdout, _ io.Writer) error {
-		if containsToken(c.Argv, "name") {
+		if slices.Contains(c.Argv, "name") {
 			scriptOut(stdout, "pod/"+mine+"\npod/other-app-6f7d8b9c5-abcde\npod/solmq-connector-extra\n")
 			return nil
 		}
@@ -5902,7 +5763,7 @@ func TestStatusPodsComeFromTheDeploymentNameNotASelector(t *testing.T) {
 		return nil
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "container", "-e", envPath, "--platform", "kubernetes"}, testApp(f))
 	})
 	if code != 0 {
@@ -5913,11 +5774,11 @@ func TestStatusPodsComeFromTheDeploymentNameNotASelector(t *testing.T) {
 	}
 	list, read := f.Calls()[0].Argv, f.Calls()[1].Argv
 	for _, want := range []string{"get", "pods", "-n", "prod", "name"} {
-		if !containsToken(list, want) {
+		if !slices.Contains(list, want) {
 			t.Errorf("the first call should list pod names in prod, got %v", list)
 		}
 	}
-	if !containsToken(read, mine) || containsToken(read, "other-app-6f7d8b9c5-abcde") || containsToken(read, "solmq-connector-extra") {
+	if !slices.Contains(read, mine) || slices.Contains(read, "other-app-6f7d8b9c5-abcde") || slices.Contains(read, "solmq-connector-extra") {
 		t.Errorf("only the pods that fit the deployment's name are read, got %v", read)
 	}
 	for _, c := range f.Calls() {
@@ -5938,7 +5799,7 @@ func TestStatusPodsComeFromTheDeploymentNameNotASelector(t *testing.T) {
 // told which namespace to list in.
 func TestStatusPodsByNameEmptyAndRefused(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 	envPath := filepath.Join(dir, "env.yaml")
 
 	t.Run("no pod fits the name", func(t *testing.T) {
@@ -5947,7 +5808,7 @@ func TestStatusPodsByNameEmptyAndRefused(t *testing.T) {
 			return nil
 		})
 		var code int
-		stderr := captureStderr(t, func() {
+		stderr := capturetest.Stderr(t, func() {
 			code = dispatch([]string{"status", "container", "-e", envPath, "--platform", "kubernetes"}, testApp(f))
 		})
 		if code != 1 {
@@ -5969,10 +5830,10 @@ func TestStatusPodsByNameEmptyAndRefused(t *testing.T) {
 	t.Run("the read is refused", func(t *testing.T) {
 		f := funcFake(func(_ gdurunner.Cmd, _, stderr io.Writer) error {
 			scriptOut(stderr, forbiddenRead)
-			return exitCodeErr(1)
+			return runnertest.Exit("exit status 1", 1)
 		})
 		var code int
-		stderr := captureStderr(t, func() {
+		stderr := capturetest.Stderr(t, func() {
 			code = dispatch([]string{"status", "container", "-e", envPath, "--platform", "kubernetes"}, testApp(f))
 		})
 		if code != 1 {
@@ -5985,10 +5846,10 @@ func TestStatusPodsByNameEmptyAndRefused(t *testing.T) {
 
 	t.Run("no namespace to list in", func(t *testing.T) {
 		bare := t.TempDir()
-		write(t, bare, "env.yaml", sharedEnv+"\nkubernetes:\n  name: solmq-connector\n")
+		filetest.Write(t, bare, "env.yaml", sharedEnv+"\nkubernetes:\n  name: solmq-connector\n")
 		f := funcFake(func(_ gdurunner.Cmd, _, _ io.Writer) error { return nil })
 		var code int
-		stderr := captureStderr(t, func() {
+		stderr := capturetest.Stderr(t, func() {
 			code = dispatch([]string{"status", "container", "-e", filepath.Join(bare, "env.yaml"), "--platform", "kubernetes"}, testApp(f))
 		})
 		if code != 2 {
@@ -6014,7 +5875,7 @@ func TestStatusApplicationViewRunsTheScriptAndRendersItsFacts(t *testing.T) {
 		{appReport + "workflows:\n   0: running\n  10: stopped\n", nil}, // run
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "application", "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q))
 	})
 	if code != 0 {
@@ -6052,12 +5913,12 @@ func TestStatusApplicationDetailsAddsTheEnrichmentLines(t *testing.T) {
 	// report returns what was printed and the argv the script was run with.
 	report := func(args ...string) (string, []string) {
 		q := queueFake([]queuedResp{{onePodJSON, nil}, {full, nil}})
-		out := captureStdout(t, func() {
+		out := capturetest.Stdout(t, func() {
 			if code := dispatch(args, testApp(q)); code != 0 {
 				t.Fatalf("%v: exit=%d, want 0", args, code)
 			}
 		})
-		return out, q.Calls()[len(q.Calls())-1].Argv
+		return out, q.Last().Argv
 	}
 
 	details, argv := report("status", "app", "-d", "--platform", "kubernetes", "--pod", "pod-a")
@@ -6107,7 +5968,7 @@ func TestStatusFailedScriptRunStillGetsItsOwnBlock(t *testing.T) {
 		{"command terminated with exit code 126\n", fmt.Errorf("exit status 126")}, // pod-b run
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "all", "--platform", "kubernetes", "--pod", "pod-a", "--pod", "pod-b"}, a.withRunner(q))
 	})
 	if code != 1 {
@@ -6139,7 +6000,7 @@ func TestStatusInstallPaths(t *testing.T) {
 
 	t.Run("--install installs without asking", func(t *testing.T) {
 		q := base(queuedResp{"", nil}, queuedResp{appReport, nil})
-		captureStdout(t, func() {
+		capturetest.Stdout(t, func() {
 			if code := dispatch([]string{"status", "app", "--install", "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q)); code != 0 {
 				t.Fatalf("exit=%d, want 0", code)
 			}
@@ -6153,7 +6014,7 @@ func TestStatusInstallPaths(t *testing.T) {
 		a := testApp(nil)
 		withPrompter(&a, true, "y\n")
 		q := base(queuedResp{"", nil}, queuedResp{appReport, nil})
-		captureStdout(t, func() {
+		capturetest.Stdout(t, func() {
 			if code := dispatch([]string{"status", "app", "--platform", "kubernetes", "--pod", "pod-a"}, a.withRunner(q)); code != 0 {
 				t.Fatalf("exit=%d, want 0", code)
 			}
@@ -6168,7 +6029,7 @@ func TestStatusInstallPaths(t *testing.T) {
 		withPrompter(&a, true, "n\n")
 		q := base()
 		var code int
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			code = dispatch([]string{"status", "app", "--platform", "kubernetes", "--pod", "pod-a"}, a.withRunner(q))
 		})
 		if code != 0 {
@@ -6198,7 +6059,7 @@ func TestStatusInstallPromptNonTTYRefusesWithInstallHint(t *testing.T) {
 		{runner.ScriptAbsentMarker + "\n", nil},
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "app", "--platform", "kubernetes", "--pod", "pod-a"}, a.withRunner(q))
 	})
 	if code != 1 {
@@ -6283,7 +6144,7 @@ func TestStatusScriptStillMissingAfterInstallFails(t *testing.T) {
 		{runner.ScriptAbsentMarker + "\n", nil}, // run: still absent
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "app", "--install", "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q))
 	})
 	if code != 1 {
@@ -6309,7 +6170,7 @@ func TestStatusStandbyIsAnAnswerNotAFailure(t *testing.T) {
 		{"leader-election mode: active_standby\nleader-election state: active\n", nil},
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "app", "--platform", "kubernetes", "--pod", "pod-a", "--pod", "pod-b"}, a.withRunner(q))
 	})
 	if code != 0 {
@@ -6344,7 +6205,7 @@ func TestStatusRunningWorkflowNotConnectedFailsTheRun(t *testing.T) {
 		t.Helper()
 		q := queueFake([]queuedResp{{onePodJSON, nil}, {reconnectingReport(leState, wfState), nil}})
 		var code int
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			code = dispatch([]string{"status", "app", "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q))
 		})
 		return stdout, code
@@ -6386,7 +6247,7 @@ func TestStatusRawPrintsTheHealthDocumentInFull(t *testing.T) {
 		t.Helper()
 		q := queueFake([]queuedResp{{onePodJSON, nil}, {report, nil}})
 		var code int
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			code = dispatch(append([]string{"status", "app", "--platform", "kubernetes", "--pod", "pod-a"}, args...), testApp(q))
 		})
 		return stdout, code
@@ -6520,7 +6381,7 @@ func TestStatusRunsTheScriptsConcurrently(t *testing.T) {
 		args = append(args, "--pod", n)
 	}
 	var code int
-	stdout := captureStdout(t, func() { code = dispatch(args, a.withRunner(r)) })
+	stdout := capturetest.Stdout(t, func() { code = dispatch(args, a.withRunner(r)) })
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
@@ -6579,7 +6440,7 @@ func TestStatusContainerFailRowsExitOne(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			q := queueFake([]queuedResp{{"", nil}, {dockerInspectWith(c.state, c.health), nil}})
 			var code int
-			stdout := captureStdout(t, func() {
+			stdout := capturetest.Stdout(t, func() {
 				code = dispatch([]string{"status", "container", "--platform", "docker", "--container", "solmq-connector"}, testApp(q))
 			})
 			if code != c.wantCode {
@@ -6598,7 +6459,7 @@ func TestStatusContainerFailRowsExitOne(t *testing.T) {
 func TestStatusJSONCountsTheRowsButPrintsNoneOfThem(t *testing.T) {
 	q := queueFake([]queuedResp{{podsJSON, nil}})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "container", "--output", "json", "--platform", "kubernetes", "--pod", "pod-a", "--pod", "pod-b"}, testApp(q))
 	})
 	if code != 1 {
@@ -6703,7 +6564,7 @@ func TestStatusJSONOutputIsOneDocument(t *testing.T) {
 		{appReport, nil},
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "all", "--output", "json", "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q))
 	})
 	if code != 0 {
@@ -6748,7 +6609,7 @@ func TestStatusImageMismatchIsReportedAtBothLevels(t *testing.T) {
 	t.Run("basic reports it as a note", func(t *testing.T) {
 		q := queueFake([]queuedResp{{onePodJSON, nil}, {deployment, nil}})
 		var code int
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			code = dispatch([]string{"status", "container", "-e", envPath, "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q))
 		})
 		if code != 0 {
@@ -6767,7 +6628,7 @@ func TestStatusImageMismatchIsReportedAtBothLevels(t *testing.T) {
 			{"pod-a   connector   120m   512Mi\n", nil}, // top
 		})
 		var code int
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			code = dispatch([]string{"status", "container", "-d", "-e", envPath, "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q))
 		})
 		if code != 0 {
@@ -6790,7 +6651,7 @@ func TestStatusImageMismatchIsReportedAtBothLevels(t *testing.T) {
 		}
 		q := queueFake([]queuedResp{{onePodJSON, nil}, {deployment, nil}})
 		var code int
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			code = dispatch([]string{"status", "container", "-e", matchPath, "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q))
 		})
 		if code != 0 {
@@ -6826,7 +6687,7 @@ func TestStatusDockerProjectMismatchIsReported(t *testing.T) {
 		envPath := writeEnv(t, "other.yaml", "solace-ibmmq-connectors")
 		q := queueFake([]queuedResp{{"", nil}, {dockerInspect, nil}})
 		var code int
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			code = dispatch([]string{"status", "container", "-e", envPath, "--platform", "docker", "--container", "solmq-connector"}, testApp(q))
 		})
 		if code != 0 {
@@ -6845,7 +6706,7 @@ func TestStatusDockerProjectMismatchIsReported(t *testing.T) {
 		envPath := writeEnv(t, "match.yaml", "eg")
 		q := queueFake([]queuedResp{{"", nil}, {dockerInspect, nil}})
 		var code int
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			code = dispatch([]string{"status", "container", "-e", envPath, "--platform", "docker", "--container", "solmq-connector"}, testApp(q))
 		})
 		if code != 0 {
@@ -6865,7 +6726,7 @@ func TestStatusDockerProjectMismatchIsReported(t *testing.T) {
 		  "RestartCount":0,"Config":{"Image":"solace/x:2.14.1"},"HostConfig":{}}]`
 		q := queueFake([]queuedResp{{"", nil}, {bare, nil}})
 		var code int
-		stdout := captureStdout(t, func() {
+		stdout := capturetest.Stdout(t, func() {
 			code = dispatch([]string{"status", "container", "-e", envPath, "--platform", "docker", "--container", "solmq-connector"}, testApp(q))
 		})
 		if code != 0 {
@@ -6890,7 +6751,7 @@ func TestStatusDockerDetailsAddsDigestAndStats(t *testing.T) {
 		{stats, nil},         // stats --no-stream
 	})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "container", "-d", "--platform", "docker", "--container", "solmq-connector"}, testApp(q))
 	})
 	if code != 0 {
@@ -6904,7 +6765,7 @@ func TestStatusDockerDetailsAddsDigestAndStats(t *testing.T) {
 	if len(q.Calls()) != 4 {
 		t.Fatalf("want 4 calls (preflight, inspect, image inspect, stats), got %d: %+v", len(q.Calls()), q.Calls())
 	}
-	if !containsToken(q.Calls()[3].Argv, "--no-stream") {
+	if !slices.Contains(q.Calls()[3].Argv, "--no-stream") {
 		t.Errorf("the sample must not stream, got %v", q.Calls()[3].Argv)
 	}
 }
@@ -6982,7 +6843,7 @@ func TestStatusNoPodsFoundNamesTheSelector(t *testing.T) {
 	}
 	q := queueFake([]queuedResp{{"", nil}}) // the name listing: no pod
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "kubernetes", "-e", envPath}, testApp(q))
 	})
 	if code != 1 {
@@ -6993,17 +6854,6 @@ func TestStatusNoPodsFoundNamesTheSelector(t *testing.T) {
 			t.Errorf("the error should carry %q, got:\n%s", want, stderr)
 		}
 	}
-}
-
-// containsToken reports whether argv carries the exact token, so a case can
-// assert one flag without pinning the whole slice.
-func containsToken(argv []string, want string) bool {
-	for _, a := range argv {
-		if a == want {
-			return true
-		}
-	}
-	return false
 }
 
 // TestStatusAllSkipsAnUnsafeNameOutLoud covers the re-validation on the way back
@@ -7023,7 +6873,7 @@ func TestStatusAllSkipsAnUnsafeNameOutLoud(t *testing.T) {
 	// preflight, the name and image listing, the label listing (nothing more), inspect
 	q := queueFake([]queuedResp{{"", nil}, {list, nil}, {"", nil}, {inspect, nil}})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "docker", "--all"}, testApp(q))
 	})
 	if code != 0 {
@@ -7035,7 +6885,7 @@ func TestStatusAllSkipsAnUnsafeNameOutLoud(t *testing.T) {
 		}
 	}
 	for _, c := range q.Calls() {
-		if containsToken(c.Argv, "bad;name") || containsToken(c.Argv, "ev\x1b[2Jil") {
+		if slices.Contains(c.Argv, "bad;name") || slices.Contains(c.Argv, "ev\x1b[2Jil") {
 			t.Errorf("an unsafe name must never reach an argv: %v", c.Argv)
 		}
 	}
@@ -7062,7 +6912,7 @@ func TestStatusAllSortsRowsAlphabetically(t *testing.T) {
 	  "RestartCount":0,"Config":{"Image":"` + img + `"},"HostConfig":{}}]`
 	q := queueFake([]queuedResp{{"", nil}, {list, nil}, {"", nil}, {inspect, nil}})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "docker", "--all"}, testApp(q))
 	})
 	if code != 0 {
@@ -7125,7 +6975,7 @@ func withScriptWorkers(a *app, n int) {
 func progressErase(n int) string { return "\r" + strings.Repeat(" ", n) + "\r" }
 
 // pipeReader is an os.Pipe with an incremental drain, for the one case
-// captureStderr cannot serve: the spinner's goroutine writes while the call
+// capturetest.Stderr cannot serve: the spinner's goroutine writes while the call
 // under test is still running, so the test has to see what has been written so
 // far rather than only the total.
 type pipeReader struct {
@@ -7212,7 +7062,7 @@ func TestNewProgressPicksOneRendering(t *testing.T) {
 // rewritten line out of `2>steps.log`.
 func TestStderrIsTerminalReportsAPipe(t *testing.T) {
 	var got bool
-	captureStderr(t, func() { got = testApp(nil).stderrIsTerminal() })
+	capturetest.Stderr(t, func() { got = testApp(nil).stderrIsTerminal() })
 	if got {
 		t.Error("a pipe is not a terminal")
 	}
@@ -7224,7 +7074,7 @@ func TestStderrIsTerminalReportsAPipe(t *testing.T) {
 func TestProgressOffAndNilWriteNothing(t *testing.T) {
 	var nilp *progress
 	paused := 0
-	out := captureStderr(t, func() {
+	out := capturetest.Stderr(t, func() {
 		nilp.step("preflight")
 		nilp.pause(func() { paused++ })
 		nilp.stop()
@@ -7250,8 +7100,8 @@ func TestProgressSpinnerRewritesOneLineAndErases(t *testing.T) {
 	withProgressFrameRate(&a, time.Hour) // only the draws step and stop make themselves
 	withProgressClock(&a, 0)             // a pinned clock: no seconds counter in this case
 	var p *progress
-	stdout := captureStdout(t, func() {
-		stderr := captureStderr(t, func() {
+	stdout := capturetest.Stdout(t, func() {
+		stderr := capturetest.Stderr(t, func() {
 			p = progressOn(a, os.Stderr, progressSpinner)
 			p.step("list pods")
 			p.step("read service solmq-connector")
@@ -7278,7 +7128,7 @@ func TestProgressSpinnerRewritesOneLineAndErases(t *testing.T) {
 
 // TestProgressSpinnerGoroutineAdvancesAndCountsSeconds is the one case that has
 // to watch the live line while it is still live, so it writes to its own pipe:
-// captureStderr only hands back what was written in total.
+// capturetest.Stderr only hands back what was written in total.
 func TestProgressSpinnerGoroutineAdvancesAndCountsSeconds(t *testing.T) {
 	a := testApp(nil)
 	withProgressFrameRate(&a, time.Millisecond)
@@ -7314,7 +7164,7 @@ func TestProgressPauseHandsBackTheStream(t *testing.T) {
 	const runs = "- status script on 1 instance(s)"
 	const installs = "- install script pod-a 1/1"
 	const question = "install the status script on pod-a? [y/N] "
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		p := progressOn(a, os.Stderr, progressSpinner)
 		p.step("status script on 1 instance(s)")
 		p.pause(func() { fmt.Fprint(os.Stderr, question) })
@@ -7334,7 +7184,7 @@ func TestProgressStepsPauseFinishesTheStepFirst(t *testing.T) {
 	a := testApp(nil)
 	withProgressClock(&a, 600*time.Millisecond)
 	const question = "install the status script on pod-a? [y/N] "
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		p := progressOn(a, os.Stderr, progressSteps)
 		p.step("status script on 1 instance(s)")
 		p.pause(func() { fmt.Fprint(os.Stderr, question) })
@@ -7354,7 +7204,7 @@ func TestProgressDoneLinesCarryTheirOwnTime(t *testing.T) {
 	a := testApp(nil)
 	withProgressFrameRate(&a, time.Hour)
 	withProgressClock(&a, 600*time.Millisecond)
-	steps := captureStderr(t, func() {
+	steps := capturetest.Stderr(t, func() {
 		p := progressOn(a, os.Stderr, progressSteps)
 		p.step("status script on 2 instance(s)")
 		p.done(2100*time.Millisecond, "status script %s %d/%d", "pod-b", 1, 2)
@@ -7369,7 +7219,7 @@ func TestProgressDoneLinesCarryTheirOwnTime(t *testing.T) {
 	}
 
 	for _, mode := range []progressMode{progressSpinner, progressOff} {
-		got := captureStderr(t, func() {
+		got := capturetest.Stderr(t, func() {
 			p := progressOn(a, os.Stderr, mode)
 			p.step("status script on 1 instance(s)")
 			p.done(time.Second, "status script %s %d/%d", "pod-a", 1, 1)
@@ -7448,7 +7298,7 @@ func TestProgressSpinnerNeverExceedsOneRow(t *testing.T) {
 	withProgressFrameRate(&a, time.Hour)
 	withProgressClock(&a, 0)
 	label := "status script " + strings.Repeat("a", 100) + " 12/34"
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		p := progressOn(a, os.Stderr, progressSpinner)
 		p.step("%s", label) // step is printf-like, and this label is built, not constant
 		p.stop()
@@ -7478,8 +7328,8 @@ func TestStatusVerboseNamesEverySlowCall(t *testing.T) {
 	})
 	var code int
 	var stderr string
-	stdout := captureStdout(t, func() {
-		stderr = captureStderr(t, func() {
+	stdout := capturetest.Stdout(t, func() {
+		stderr = capturetest.Stderr(t, func() {
 			code = dispatch([]string{"status", "app", "-v", "--platform", "kubernetes", "--pod", "pod-a", "--pod", "pod-b"}, a.withRunner(q))
 		})
 	})
@@ -7520,7 +7370,7 @@ func TestStatusVerboseUnderWatchIsAUsageError(t *testing.T) {
 		t.Run(spelling, func(t *testing.T) {
 			f := failingFake(fmt.Errorf("no engine"), 0)
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch([]string{"status", "container", "-w", spelling, "--platform", "docker", "--container", "solmq-connector"}, testApp(f))
 			})
 			if code != 2 {
@@ -7551,8 +7401,8 @@ func TestStatusStdoutIsIdenticalWithAndWithoutTheSpinner(t *testing.T) {
 			{appReport, nil},
 		})
 		var out string
-		errs := captureStderr(t, func() {
-			out = captureStdout(t, func() {
+		errs := capturetest.Stderr(t, func() {
+			out = capturetest.Stdout(t, func() {
 				if code := dispatch([]string{"status", "app", "--output", "json", "--platform", "kubernetes", "--pod", "pod-a"}, a.withRunner(q)); code != 0 {
 					t.Fatalf("exit=%d, want 0", code)
 				}
@@ -7638,7 +7488,7 @@ func streamFake(resp []queuedResp, streams []streamed) *runnertest.Fake {
 			}
 			select {
 			case <-ctx.Done():
-				rep.Err = fmt.Errorf("%s: stopped: %w", c.Argv[0], ctx.Err())
+				rep.Err = fmt.Errorf("%s: stopped: %w", c.Name(), ctx.Err())
 			case <-time.After(5 * time.Second):
 				rep.Err = errors.New("the interrupt never ended the follow")
 			}
@@ -7672,7 +7522,7 @@ var logsImage = "registry.example/solace/" + statusreport.ImageMatch + ":2.14.1"
 func TestLogsDockerArgvShape(t *testing.T) {
 	q := streamFake([]queuedResp{{"", nil}}, []streamed{{stdout: "one line\n"}})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"logs", "--platform", "docker", "--container", "solmq-conn",
 			"--tail", "100", "--since", "10m", "--timestamps"}, testApp(q))
 	})
@@ -7751,7 +7601,7 @@ func TestLogsPreviousIsKubernetesOnly(t *testing.T) {
 		t.Run(platform, func(t *testing.T) {
 			q := streamFake(nil, nil)
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch([]string{"logs", "--platform", platform, "--container", "solmq-conn", "--previous"}, testApp(q))
 			})
 			if code != 2 {
@@ -7777,7 +7627,7 @@ func TestLogsPreviousReachesTheKubernetesArgv(t *testing.T) {
 	if code := dispatch([]string{"logs", "--platform", "kubernetes", "--pod", "pod-a", "--previous"}, testApp(q)); code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if !containsToken(q.Calls()[0].Argv, "-p") {
+	if !slices.Contains(q.Calls()[0].Argv, "-p") {
 		t.Errorf("--previous should reach the argv as -p, got %v", q.Calls()[0].Argv)
 	}
 }
@@ -7787,7 +7637,7 @@ func TestLogsPreviousReachesTheKubernetesArgv(t *testing.T) {
 func TestLogsFollowReadsTheOneInstance(t *testing.T) {
 	q := streamFake([]queuedResp{{"", nil}}, []streamed{{stdout: "tailing\n"}})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"logs", "--platform", "docker", "--container", "solmq-conn", "--follow"}, testApp(q))
 	})
 	if code != 0 {
@@ -7812,7 +7662,7 @@ func TestLogsFollowCancelledByTheOperatorEndsClean(t *testing.T) {
 	}
 	q := streamFake([]queuedResp{{"", nil}}, []streamed{{interrupt: true}})
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"logs", "--platform", "docker", "--container", "solmq-conn", "--follow"}, testApp(q))
 	})
 	if code != 0 {
@@ -7841,7 +7691,7 @@ func TestLogsFollowFailureIsNotACleanEnd(t *testing.T) {
 			q := streamFake([]queuedResp{{"", nil}}, []streamed{{stderr: "daemon said no\n", err: c.err}})
 			args := append([]string{"logs", "--platform", "docker", "--container", "solmq-conn"}, c.args...)
 			var code int
-			stderr := captureStderr(t, func() { code = dispatch(args, testApp(q)) })
+			stderr := capturetest.Stderr(t, func() { code = dispatch(args, testApp(q)) })
 			if code != 1 {
 				t.Fatalf("exit=%d, want 1", code)
 			}
@@ -7869,7 +7719,7 @@ func TestLogsRejectsUnsafeNamesBeforeAnyCall(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			q := streamFake(nil, nil)
 			var code int
-			stderr := captureStderr(t, func() { code = dispatch(c.args, testApp(q)) })
+			stderr := capturetest.Stderr(t, func() { code = dispatch(c.args, testApp(q)) })
 			if code != 2 {
 				t.Fatalf("exit=%d, want 2", code)
 			}
@@ -7899,7 +7749,7 @@ func TestLogsSinceAndTailAreValidatedAtParse(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			q := streamFake(nil, nil)
 			var code int
-			captureStderr(t, func() {
+			capturetest.Stderr(t, func() {
 				code = dispatch([]string{"logs", "--platform", "docker", "--container", "solmq-conn", c.flag, c.value}, testApp(q))
 			})
 			if code != 2 {
@@ -7920,7 +7770,7 @@ func TestLogsSinceAndTailAreValidatedAtParse(t *testing.T) {
 func TestLogsUnexpectedPositionalArgument(t *testing.T) {
 	q := streamFake(nil, nil)
 	var code int
-	stderr := captureStderr(t, func() { code = dispatch([]string{"logs", "pod-a"}, testApp(q)) })
+	stderr := capturetest.Stderr(t, func() { code = dispatch([]string{"logs", "pod-a"}, testApp(q)) })
 	if code != 2 {
 		t.Fatalf("exit=%d, want 2", code)
 	}
@@ -7942,29 +7792,29 @@ func TestLogsUnexpectedPositionalArgument(t *testing.T) {
 // reaches for and which instances it discovers.
 func TestLogsPlatformMenuWhenSeveralSectionsArePresent(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv)
 	a := testApp(nil)
 	withPrompter(&a, true, "1\n") // kubernetes, the first section present
 
 	q := streamFake([]queuedResp{{deployPodNames, nil}, {onePodJSON, nil}}, nil)
 	var code int
-	captureStdout(t, func() {
-		captureStderr(t, func() {
+	capturetest.Stdout(t, func() {
+		capturetest.Stderr(t, func() {
 			code = dispatch([]string{"logs", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(q))
 		})
 	})
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if got := q.Calls()[0].Argv[0]; got != "kubectl" {
+	if got := q.Calls()[0].Name(); got != "kubectl" {
 		t.Errorf("the menu answer should select kubernetes, got %q", got)
 	}
 	// Discovery came from the deployment in env.yaml, not from a guess: a listing
 	// of pod names in its namespace, and no selector.
-	if !containsToken(q.Calls()[0].Argv, "pods") || !containsToken(q.Calls()[0].Argv, "name") {
+	if !slices.Contains(q.Calls()[0].Argv, "pods") || !slices.Contains(q.Calls()[0].Argv, "name") {
 		t.Errorf("discovery should list the pod names, got %v", q.Calls()[0].Argv)
 	}
-	if !containsToken(q.Calls()[0].Argv, "solace-connectors") {
+	if !slices.Contains(q.Calls()[0].Argv, "solace-connectors") {
 		t.Errorf("discovery should use the deployment namespace, got %v", q.Calls()[0].Argv)
 	}
 	for _, tok := range q.Calls()[0].Argv {
@@ -7978,7 +7828,7 @@ func TestLogsPlatformMenuWhenSeveralSectionsArePresent(t *testing.T) {
 // flag is the first step of the resolution order, so nothing is asked.
 func TestLogsPlatformFlagSkipsTheMenu(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv+dockerEnv)
 	// Answering the menu with kubernetes would be wrong; the flag must win
 	// before the prompter is ever consulted.
 	a := testApp(nil)
@@ -7986,13 +7836,13 @@ func TestLogsPlatformFlagSkipsTheMenu(t *testing.T) {
 
 	q := streamFake([]queuedResp{{"", nil}}, nil)
 	var code int
-	captureStdout(t, func() {
+	capturetest.Stdout(t, func() {
 		code = dispatch([]string{"logs", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(q))
 	})
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if got := q.Calls()[0].Argv[0]; got != "docker" {
+	if got := q.Calls()[0].Name(); got != "docker" {
 		t.Errorf("--platform docker should win over the menu, got %q", got)
 	}
 	// The container name still comes from the docker: section.
@@ -8020,7 +7870,7 @@ func TestLogsWithoutEnvFileNeedsAnExplicitPlatform(t *testing.T) {
 	// is reported rather than shrugged off.
 	q2 := streamFake(nil, nil)
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"logs", "--container", "foreign", "-e", missing}, testApp(q2))
 	})
 	if code != 2 {
@@ -8039,11 +7889,11 @@ func TestLogsWithoutEnvFileNeedsAnExplicitPlatform(t *testing.T) {
 // the operator would change.
 func TestLogsNoInstancesFoundNamesTheFix(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv)
 
 	q := streamFake([]queuedResp{{"", nil}}, nil) // the name listing: no pod
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"logs", "-e", filepath.Join(dir, "env.yaml")}, testApp(q))
 	})
 	if code != 1 {
@@ -8061,11 +7911,11 @@ func TestLogsNoInstancesFoundNamesTheFix(t *testing.T) {
 // says so before discovery is even attempted.
 func TestLogsPlatformWithNoSectionAtAllIsLoud(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv)
+	filetest.Write(t, dir, "env.yaml", sharedEnv)
 
 	q := streamFake(nil, nil)
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"logs", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(q))
 	})
 	if code != 2 {
@@ -8088,7 +7938,7 @@ func TestLogsPlatformWithNoSectionAtAllIsLoud(t *testing.T) {
 // words.
 func TestReadVerbsAskKubernetesNoPermissionFirst(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv)
 	t.Chdir(dir)
 	forbidden := `Error from server (Forbidden): pods is forbidden: User "u" cannot list resource "pods" in namespace "prod"`
 	refused := fmt.Errorf("exit status 1")
@@ -8108,12 +7958,12 @@ func TestReadVerbsAskKubernetesNoPermissionFirst(t *testing.T) {
 		{[]string{"cli", "--platform", "kubernetes", "--pod", "p", "--namespace", "prod"}, cli, cli.Calls, []string{"exec"}},
 	} {
 		var code int
-		captureStderr(t, func() { code = dispatch(c.args, a.withRunner(c.r)) })
+		capturetest.Stderr(t, func() { code = dispatch(c.args, a.withRunner(c.r)) })
 		if code == 0 {
 			t.Errorf("%s: a refused read must not exit 0", c.args[0])
 		}
 		calls := c.calls()
-		if len(calls) == 0 || !containsToken(calls[0].Argv, c.want[0]) || (len(c.want) > 1 && !containsToken(calls[0].Argv, c.want[1])) {
+		if len(calls) == 0 || !slices.Contains(calls[0].Argv, c.want[0]) || (len(c.want) > 1 && !slices.Contains(calls[0].Argv, c.want[1])) {
 			t.Errorf("%s: the first call should be the read itself (%v), got %+v", c.args[0], c.want, calls)
 		}
 		if asked := canIAsked(calls); len(asked) != 0 {
@@ -8131,7 +7981,7 @@ func TestReadVerbsAskKubernetesNoPermissionFirst(t *testing.T) {
 func TestLogsNamedPodIsNotPreChecked(t *testing.T) {
 	q := streamFake(nil, []streamed{{stderr: "Error from server (NotFound): pods \"ghost\" not found\n", err: fmt.Errorf("exit status 1")}})
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"logs", "--platform", "kubernetes", "--pod", "ghost", "--namespace", "prod"}, testApp(q))
 	})
 	if code != 1 {
@@ -8142,7 +7992,7 @@ func TestLogsNamedPodIsNotPreChecked(t *testing.T) {
 		t.Fatalf("want 1 call (the read), got %d: %+v", len(q.Calls()), q.Calls())
 	}
 	for _, c := range q.Calls() {
-		if containsToken(c.Argv, "get") {
+		if slices.Contains(c.Argv, "get") {
 			t.Errorf("a named pod must not cost a discovery query, got %v", c.Argv)
 		}
 	}
@@ -8156,12 +8006,12 @@ func TestLogsNamedPodIsNotPreChecked(t *testing.T) {
 // every read verb builds from the section (newKube).
 func TestLogsUsesTheSectionCommandOverride(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+"\nkubernetes:\n  cli: oc\n  name: solmq-connector\n  namespace: prod\n")
+	filetest.Write(t, dir, "env.yaml", sharedEnv+"\nkubernetes:\n  cli: oc\n  name: solmq-connector\n  namespace: prod\n")
 
 	q := streamFake([]queuedResp{{deployPodNames, nil}, {onePodJSON, nil}}, nil)
 	var code int
-	captureStdout(t, func() {
-		captureStderr(t, func() {
+	capturetest.Stdout(t, func() {
+		capturetest.Stderr(t, func() {
 			code = dispatch([]string{"logs", "-e", filepath.Join(dir, "env.yaml")}, testApp(q))
 		})
 	})
@@ -8169,7 +8019,7 @@ func TestLogsUsesTheSectionCommandOverride(t *testing.T) {
 		t.Fatalf("exit=%d, want 0", code)
 	}
 	for i, c := range q.Calls() {
-		if c.Argv[0] != "oc" {
+		if c.Name() != "oc" {
 			t.Errorf("call %d should use the section cli oc, got %v", i, c.Argv)
 		}
 	}
@@ -8189,7 +8039,7 @@ func TestRemovedCommandFlagsAreUnknownFlags(t *testing.T) {
 			t.Run(verb[0]+" "+flagArgs[0], func(t *testing.T) {
 				q := attachFake(nil, nil)
 				var code int
-				stderr := captureStderr(t, func() {
+				stderr := capturetest.Stderr(t, func() {
 					code = dispatch(append(slices.Clone(verb), flagArgs...), testApp(q))
 				})
 				if code != 2 {
@@ -8212,12 +8062,12 @@ func TestRemovedCommandFlagsAreUnknownFlags(t *testing.T) {
 // is the one run.
 func TestReadVerbsPrintTheClientNoticeOnce(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+"\nkubernetes:\n  cli: /opt/bin/kubectl\n  name: solmq-connector\n  namespace: prod\n")
+	filetest.Write(t, dir, "env.yaml", sharedEnv+"\nkubernetes:\n  cli: /opt/bin/kubectl\n  name: solmq-connector\n  namespace: prod\n")
 	q := streamFake(nil, []streamed{{stdout: "x\n"}})
 	var code int
 	var stderr string
-	captureStdout(t, func() {
-		stderr = captureStderr(t, func() {
+	capturetest.Stdout(t, func() {
+		stderr = capturetest.Stderr(t, func() {
 			code = dispatch([]string{"logs", "-e", filepath.Join(dir, "env.yaml"), "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q))
 		})
 	})
@@ -8228,7 +8078,7 @@ func TestReadVerbsPrintTheClientNoticeOnce(t *testing.T) {
 	if n := strings.Count(stderr, want); n != 1 {
 		t.Errorf("want the notice once, got %d in:\n%s", n, stderr)
 	}
-	if q.Calls()[0].Argv[0] != "/opt/bin/kubectl" {
+	if q.Calls()[0].Name() != "/opt/bin/kubectl" {
 		t.Errorf("the program named should be the one run, got %v", q.Calls()[0].Argv)
 	}
 }
@@ -8242,7 +8092,7 @@ func TestReadVerbsPrintTheClientNoticeOnce(t *testing.T) {
 func TestLogsKubernetesArgvShape(t *testing.T) {
 	q := streamFake(nil, []streamed{{stdout: "line-a\n"}})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"logs", "--platform", "kubernetes", "--namespace", "prod", "--pod", "pod-a"}, testApp(q))
 	})
 	if code != 0 {
@@ -8289,7 +8139,7 @@ func TestLogsRejectsImpossibleFlagCombinations(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			q := streamFake(nil, nil)
 			var code int
-			stderr := captureStderr(t, func() { code = dispatch(c.args, testApp(q)) })
+			stderr := capturetest.Stderr(t, func() { code = dispatch(c.args, testApp(q)) })
 			if code != 2 {
 				t.Fatalf("exit=%d, want 2", code)
 			}
@@ -8311,7 +8161,7 @@ func TestLogsRejectsImpossibleFlagCombinations(t *testing.T) {
 func TestLogsAllIsNotALogsFlag(t *testing.T) {
 	q := streamFake(nil, nil)
 	var code int
-	captureStderr(t, func() {
+	capturetest.Stderr(t, func() {
 		code = dispatch([]string{"logs", "--platform", "kubernetes", "--all"}, testApp(q))
 	})
 	if code != 2 {
@@ -8342,7 +8192,7 @@ func TestLogsWithoutASectionToDiscoverFrom(t *testing.T) {
 		t.Run(c.platform, func(t *testing.T) {
 			q := streamFake([]queuedResp{{"", nil}}, nil)
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch([]string{"logs", "--platform", c.platform, c.wrongFlag, c.wrongVal, "-e", missing}, testApp(q))
 			})
 			if code != 2 {
@@ -8391,12 +8241,12 @@ kubernetes:
 // the operator is handed exactly what to type next.
 func TestLogsPickerListsPasteableCommands(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 	envPath := filepath.Join(dir, "env.yaml")
 
 	q := streamFake([]queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}, nil)
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"logs", "-e", envPath, "--tail", "50", "--follow"}, testApp(q))
 	})
 	// The request was ambiguous: a usage error that answers with what to type next.
@@ -8429,11 +8279,11 @@ func TestLogsPickerListsPasteableCommands(t *testing.T) {
 // only: a single match needs no choosing, so it is read directly.
 func TestLogsOneDiscoveredInstanceIsJustRead(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 
 	q := streamFake([]queuedResp{{deployPodNames, nil}, {onePodJSON, nil}}, []streamed{{stdout: "only-line\n"}})
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"logs", "-e", filepath.Join(dir, "env.yaml")}, testApp(q))
 	})
 	if code != 0 {
@@ -8449,7 +8299,7 @@ func TestLogsOneDiscoveredInstanceIsJustRead(t *testing.T) {
 // operator counts to in the picker and in the status table.
 func TestLogsIndexSelectsFromTheSortedList(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 
 	for _, c := range []struct{ index, want string }{
 		{"0", "pod-a"},
@@ -8461,8 +8311,8 @@ func TestLogsIndexSelectsFromTheSortedList(t *testing.T) {
 			if code := dispatch([]string{"logs", "-e", filepath.Join(dir, "env.yaml"), "--pod", c.index}, testApp(q)); code != 0 {
 				t.Fatalf("exit=%d, want 0", code)
 			}
-			read := q.Calls()[len(q.Calls())-1].Argv
-			if !containsToken(read, c.want) {
+			read := q.Last().Argv
+			if !slices.Contains(read, c.want) {
 				t.Errorf("--pod %s should read %s, got %v", c.index, c.want, read)
 			}
 		})
@@ -8474,7 +8324,7 @@ func TestLogsIndexSelectsFromTheSortedList(t *testing.T) {
 // index reading only applies when nothing is actually named that.
 func TestLogsNameWinsOverIndex(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 
 	// Two pods, the second literally named "0".
 	podsNamedZero := `{"items":[
@@ -8487,8 +8337,8 @@ func TestLogsNameWinsOverIndex(t *testing.T) {
 	}
 	// Sorted, "0" is index 0 anyway -- so assert the name matched rather than
 	// the position: the read must be for the pod called "0".
-	read := q.Calls()[len(q.Calls())-1].Argv
-	if !containsToken(read, "0") {
+	read := q.Last().Argv
+	if !slices.Contains(read, "0") {
 		t.Errorf("the pod named 0 should be read, got %v", read)
 	}
 }
@@ -8497,11 +8347,11 @@ func TestLogsNameWinsOverIndex(t *testing.T) {
 // needs to know how many there were, not just that the number was wrong.
 func TestLogsIndexOutOfRangeNamesTheRange(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 
 	q := streamFake([]queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}, nil)
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"logs", "-e", filepath.Join(dir, "env.yaml"), "--pod", "3"}, testApp(q))
 	})
 	if code != 1 {
@@ -8525,7 +8375,7 @@ func TestLogsIndexWithNothingToIndexInto(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "no-such-env.yaml")
 	q := streamFake(nil, nil)
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"logs", "--platform", "kubernetes", "-e", missing, "--pod", "0"}, testApp(q))
 	})
 	if code != 2 {
@@ -8544,7 +8394,7 @@ func TestLogsIndexWithNothingToIndexInto(t *testing.T) {
 // queries anything.
 func TestStatusAcceptsAnIndexToo(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 
 	q := queueFake([]queuedResp{
 		{deployPodNames, nil},   // the name listing for the index
@@ -8558,10 +8408,10 @@ func TestStatusAcceptsAnIndexToo(t *testing.T) {
 	// report query. Later calls are the workload summary, which is not what this
 	// pins.
 	report := q.Calls()[2].Argv
-	if !containsToken(report, "pod-b") {
+	if !slices.Contains(report, "pod-b") {
 		t.Errorf("--pod 1 should resolve to pod-b, got %v", report)
 	}
-	if containsToken(report, "1") {
+	if slices.Contains(report, "1") {
 		t.Errorf("the index must not reach the argv, got %v", report)
 	}
 }
@@ -8575,7 +8425,7 @@ func TestStatusKeepsPodRepeatable(t *testing.T) {
 	}
 	argv := q.Calls()[0].Argv
 	for _, want := range []string{"pod-a", "pod-b"} {
-		if !containsToken(argv, want) {
+		if !slices.Contains(argv, want) {
 			t.Errorf("both pods should be queried, got %v", argv)
 		}
 	}
@@ -8708,12 +8558,12 @@ func TestNamingHintIsVerbAware(t *testing.T) {
 // one silently drops what the operator asked for.
 func TestLogsPickerCarriesEveryFlagBack(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 	envPath := filepath.Join(dir, "env.yaml")
 
 	q := streamFake([]queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}, nil)
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{
 			"logs", "-e", envPath,
 			"--namespace", "prod",
@@ -8914,7 +8764,7 @@ func TestNoPodsFoundExplainsTheBranchItCameFrom(t *testing.T) {
 // notice follows it (after one blank line) rather than changing it.
 func TestVersionOutputShape(t *testing.T) {
 	var code int
-	stdout := captureStdout(t, func() { code = run([]string{"version"}) })
+	stdout := capturetest.Stdout(t, func() { code = run([]string{"version"}) })
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
@@ -8987,7 +8837,7 @@ func TestCliRefusesAShellWithoutATerminal(t *testing.T) {
 	withPrompter(&a, false, "")
 	q := attachFake(nil, nil)
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"cli", "--platform", "docker", "--container", "solmq-conn"}, a.withRunner(q))
 	})
 	if code != 1 {
@@ -9100,7 +8950,7 @@ func TestCliSessionThatCouldNotStartIsAnError(t *testing.T) {
 	withPrompter(&a, true, "")
 	q := attachFake(nil, []attached{{err: fmt.Errorf("docker: not found")}})
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"cli", "--platform", "docker", "--container", "solmq-conn"}, a.withRunner(q))
 	})
 	if code != 1 {
@@ -9166,7 +9016,7 @@ func TestCliRejectsWhatCannotMeanAnything(t *testing.T) {
 			withPrompter(&a, true, "")
 			q := attachFake(nil, nil)
 			var code int
-			stderr := captureStderr(t, func() { code = dispatch(c.args, a.withRunner(q)) })
+			stderr := capturetest.Stderr(t, func() { code = dispatch(c.args, a.withRunner(q)) })
 			if code != c.code {
 				t.Fatalf("exit=%d, want %d; stderr:\n%s", code, c.code, stderr)
 			}
@@ -9190,12 +9040,12 @@ func TestCliPickerCarriesTheCommandBehindTheSeparator(t *testing.T) {
 	a := testApp(nil)
 	withPrompter(&a, true, "")
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 	envPath := filepath.Join(dir, "env.yaml")
 
 	q := attachFake([]queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}, nil)
 	var code int
-	stdout := captureStdout(t, func() {
+	stdout := capturetest.Stdout(t, func() {
 		code = dispatch([]string{"cli", "-e", envPath, "--", "ls", "-la"}, a.withRunner(q))
 	})
 	// An ambiguous request answered with what to type next is a usage error.
@@ -9225,7 +9075,7 @@ func TestCliIndexSelectsFromTheSortedList(t *testing.T) {
 	a := testApp(nil)
 	withPrompter(&a, true, "")
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 
 	q := attachFake([]queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}, nil)
 	if code := dispatch([]string{"cli", "-e", filepath.Join(dir, "env.yaml"), "--pod", "1"}, a.withRunner(q)); code != 0 {
@@ -9235,7 +9085,7 @@ func TestCliIndexSelectsFromTheSortedList(t *testing.T) {
 		t.Fatalf("want 3 calls (the name listing, get pods, the attach), got %d: %+v", len(q.Calls()), q.Calls())
 	}
 	// pod-b: the middle of the sorted list, not the middle of the JSON.
-	if !containsToken(q.Calls()[2].Argv, "pod-b") {
+	if !slices.Contains(q.Calls()[2].Argv, "pod-b") {
 		t.Errorf("index 1 should select pod-b from the sorted list, got %v", q.Calls()[2].Argv)
 	}
 }
@@ -9248,7 +9098,7 @@ func TestCliPreflightFailureOpensNothing(t *testing.T) {
 	withPrompter(&a, true, "")
 	q := attachFake([]queuedResp{{"cannot connect to the docker daemon", fmt.Errorf("exit status 1")}}, nil)
 	var code int
-	captureStderr(t, func() {
+	capturetest.Stderr(t, func() {
 		code = dispatch([]string{"cli", "--platform", "docker", "--container", "solmq-conn"}, a.withRunner(q))
 	})
 	if code == 0 {
@@ -9266,8 +9116,8 @@ func TestCliPreflightFailureOpensNothing(t *testing.T) {
 // SOLMQ_TEST_TS_PW, and tlsWF selecting it.
 func createdStoreDockerSpec(t *testing.T, dir string) {
 	t.Helper()
-	write(t, dir, "ca.pem", string(certfixture.PEM(certfixture.CA(t, "Root"))))
-	write(t, dir, "env.yaml", sharedEnv+`
+	filetest.Write(t, dir, "ca.pem", string(certfixture.PEM(certfixture.CA(t, "Root"))))
+	filetest.Write(t, dir, "env.yaml", sharedEnv+`
 tls:
   stores:
     ts:
@@ -9276,7 +9126,7 @@ tls:
         certs:
           - ./ca.pem
 `+dockerEnv)
-	write(t, dir, "10.yaml", tlsWF)
+	filetest.Write(t, dir, "10.yaml", tlsWF)
 }
 
 // envValue is the value of key in a child environment, as KEY=VALUE pairs.
@@ -9364,7 +9214,7 @@ func TestDeployDockerPullsAnImageItCannotInspect(t *testing.T) {
 			createdStoreDockerSpec(t, dir)
 			t.Setenv("SOLMQ_TEST_TS_PW", "store-pass-123")
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch([]string{"deploy", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(q))
 			})
 			if code != c.code {
@@ -9394,7 +9244,7 @@ func TestDeployDockerRefusesAnImageStartingOtherwise(t *testing.T) {
 	createdStoreDockerSpec(t, dir)
 	t.Setenv("SOLMQ_TEST_TS_PW", "store-pass-123")
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"deploy", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(q))
 	})
 	if code == 0 || !strings.Contains(stderr, `the image img:1 starts with entrypoint ["java" "-jar" "/app.jar"] and command []`) {
@@ -9413,7 +9263,7 @@ func TestDeployDockerRefusesAnImageStartingOtherwise(t *testing.T) {
 // store's certificate may be gone and its password-env unset, and the child gets
 // no environment at all.
 func TestRemoveDockerNeedsNoCreatedStoreSources(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	a := testApp(nil)
 	withPrompter(&a, true, "y\n")
 	dir := t.TempDir()
@@ -9424,8 +9274,8 @@ func TestRemoveDockerNeedsNoCreatedStoreSources(t *testing.T) {
 	if code := dispatch([]string{"remove", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 0 {
 		t.Fatalf("exit=%d", code)
 	}
-	down := f.Calls()[len(f.Calls())-1]
-	if down.Argv[len(down.Argv)-1] != "down" || !containsToken(down.Argv, "compose") || !containsToken(down.Argv, "-p") {
+	down := f.Last()
+	if down.Argv[len(down.Argv)-1] != "down" || !slices.Contains(down.Argv, "compose") || !slices.Contains(down.Argv, "-p") {
 		t.Errorf("the last call should be `docker compose ... -p <project> down`, got %v", down.Argv)
 	}
 	if len(down.Env) != 0 {
@@ -9445,12 +9295,12 @@ func TestRemoveDockerNeedsNoCreatedStoreSources(t *testing.T) {
 // from the tls.stores key. With no unit to read, the names are env.yaml's
 // alone: the store password's secret, the two document secrets and the store's.
 func TestRemovePodmanDeletesACreatedStoreSecretWithoutTheUnit(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	a := testApp(nil)
 	podmanQuadletHome(t, &a) // no unit written: the fallback is what is tested
 	withPrompter(&a, true, "y\n")
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+`
+	filetest.Write(t, dir, "env.yaml", sharedEnv+`
 tls:
   stores:
     ts:
@@ -9459,11 +9309,11 @@ tls:
         certs:
           - ./gone.pem
 `+podmanEnv())
-	write(t, dir, "10.yaml", tlsWF)
+	filetest.Write(t, dir, "10.yaml", tlsWF)
 	if code := dispatch([]string{"remove", "--platform", "podman", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 0 {
 		t.Fatalf("exit=%d", code)
 	}
-	rm := f.Calls()[len(f.Calls())-1].Argv
+	rm := f.Last().Argv
 	want := []string{"podman", "secret", "rm", "--ignore",
 		"solmq-conn-SOLMQ_TEST_TS_PW", "solmq-conn-application.yml", "solmq-conn-status-script", "solmq-conn-tls-ts"}
 	if !reflect.DeepEqual(rm, want) {
@@ -9475,12 +9325,12 @@ tls:
 // -- docker would otherwise create an empty directory in its place -- while
 // remove, which mounts nothing, still tears down.
 func TestDeployDockerRefusesAMissingStoreFile(t *testing.T) {
-	f := useFakeRunner(t)
+	f := newFake()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+"\ntls:\n  stores:\n    ts:\n      password: ts\n      existing:\n        pkcs12: ./certs/missing.p12\n"+dockerEnv)
-	write(t, dir, "10.yaml", tlsWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+"\ntls:\n  stores:\n    ts:\n      password: ts\n      existing:\n        pkcs12: ./certs/missing.p12\n"+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", tlsWF)
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"deploy", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 	})
 	if code != 1 || !strings.Contains(stderr, "docker mounts tls.stores.ts.existing.pkcs12 "+filepath.Join(dir, "certs", "missing.p12")+", which does not exist") {
@@ -9491,7 +9341,7 @@ func TestDeployDockerRefusesAMissingStoreFile(t *testing.T) {
 	}
 	a := testApp(nil)
 	withPrompter(&a, true, "y\n")
-	if code := dispatch([]string{"remove", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(useFakeRunner(t))); code != 0 {
+	if code := dispatch([]string{"remove", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(newFake())); code != 0 {
 		t.Errorf("remove must not need the store: exit=%d", code)
 	}
 }

@@ -11,6 +11,8 @@ import (
 	"testing"
 	"text/template"
 
+	"github.com/hafio/go-deploy-utility/capturetest"
+	"github.com/hafio/go-deploy-utility/filetest"
 	"github.com/hafio/go-deploy-utility/runner/runnertest"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
@@ -93,7 +95,7 @@ func occupiedFake(items ...string) *runnertest.Fake {
 				return runnertest.Reply{Stdout: out, Err: err}
 			}
 		}
-		if containsToken(c.Argv, "api-resources") {
+		if slices.Contains(c.Argv, "api-resources") {
 			return runnertest.Reply{Stdout: "configmaps\ndeployments.apps\npersistentvolumeclaims\nsecrets\nservices\n"}
 		}
 		return rest(n, c)
@@ -118,13 +120,6 @@ func listItems(items []string, tpl string) (string, error) {
 	return sb.String(), nil
 }
 
-// ranPrefix reports whether any call began with prefix.
-func ranPrefix(calls []runnertest.Call, prefix ...string) bool {
-	return slices.ContainsFunc(calls, func(c runnertest.Call) bool {
-		return len(c.Argv) >= len(prefix) && reflect.DeepEqual(c.Argv[:len(prefix)], prefix)
-	})
-}
-
 // occupant is one object of the namespace occupiedFake lists: a core (v1) object of
 // kind with name, as `kubectl get -o json` would show it.
 func occupant(kind, name string) string {
@@ -139,13 +134,13 @@ func occupant(kind, name string) string {
 func runMinimalEnvVerbs(t *testing.T, a app, platform, section string) {
 	t.Helper()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", section)
+	filetest.Write(t, dir, "env.yaml", section)
 	env := filepath.Join(dir, "env.yaml")
 	for _, args := range [][]string{{"remove", noPromptFlagName}, {"start"}, {"stop"}, {"restart"}} {
 		t.Run(args[0], func(t *testing.T) {
-			f := useFakeRunner(t)
+			f := newFake()
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch(append(append([]string(nil), args...), "--platform", platform, "-e", env), a.withRunner(f))
 			})
 			if code != 0 {
@@ -158,7 +153,7 @@ func runMinimalEnvVerbs(t *testing.T, a app, platform, section string) {
 	}
 	for _, verb := range []string{verbStatus, verbLogs, verbShell} {
 		t.Run(verb, func(t *testing.T) {
-			s, err := resolveInstanceSession(instanceRequest{verb: verb, envPath: env, platform: platform}, a.withRunner(useFakeRunner(t)))
+			s, err := resolveInstanceSession(instanceRequest{verb: verb, envPath: env, platform: platform}, a.withRunner(newFake()))
 			if err != nil {
 				t.Fatalf("%s cannot start from a minimal env.yaml: %v", verb, err)
 			}
@@ -190,7 +185,7 @@ func TestMinimalEnvPodmanVerbs(t *testing.T) {
 // claim. Without the key neither appears (TestRemoveKubernetesSeamHappyPath).
 func TestRemoveKubernetesDeletesTheLibsVolumeAfterItsClaim(t *testing.T) {
 	env := kubeEnv + "  libs:\n    pvc:\n      create:\n        nfs:\n          server: nfs1\n          path: /libs\n"
-	f := useFakeRunner(t)
+	f := newFake()
 	if code, stderr := runKube(t, testApp(f), kubeFixture(t, env), "remove", noPromptFlagName); code != 0 {
 		t.Fatalf("exit=%d, want 0\n%s", code, stderr)
 	}
@@ -236,7 +231,7 @@ func TestRemoveKubernetesSparesAnOperatorSecretWithADerivedName(t *testing.T) {
 	} {
 		t.Run(c.key, func(t *testing.T) {
 			dir := t.TempDir()
-			write(t, dir, "env.yaml", c.material+kubeEnv+"  secrets:\n    "+c.key+":\n      existing: "+c.existing+"\n")
+			filetest.Write(t, dir, "env.yaml", c.material+kubeEnv+"  secrets:\n    "+c.key+":\n      existing: "+c.existing+"\n")
 			q := occupiedFake(occupant("Secret", c.existing))
 			code, stderr := runKube(t, testApp(q), filepath.Join(dir, "env.yaml"), "remove", noPromptFlagName, deleteNamespaceFlagName)
 			if code != 0 {
@@ -266,7 +261,7 @@ func TestRemoveKubernetesSparesAnOperatorSecretWithADerivedName(t *testing.T) {
 // alone, asks no delete of secrets, and keeps the namespace for it.
 func TestRemoveKubernetesSparesAnOperatorSecretOnTheConfigName(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", kubeEnv+"  secrets:\n    credentials:\n      existing: solmq-connector-config\n")
+	filetest.Write(t, dir, "env.yaml", kubeEnv+"  secrets:\n    credentials:\n      existing: solmq-connector-config\n")
 	q := occupiedFake(occupant("Secret", "solmq-connector-config"))
 	code, stderr := runKube(t, testApp(q), filepath.Join(dir, "env.yaml"), "remove", noPromptFlagName, deleteNamespaceFlagName)
 	if code != 0 {
@@ -290,10 +285,10 @@ func TestRemoveKubernetesSparesAnOperatorSecretOnTheConfigName(t *testing.T) {
 // yes then fails. --no-prompt is refused the same way.
 func TestRemoveKubernetesNeedsTheNamespace(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", "kubernetes:\n  name: solmq-connector\n")
+	filetest.Write(t, dir, "env.yaml", "kubernetes:\n  name: solmq-connector\n")
 	for _, args := range [][]string{{"remove"}, {"remove", noPromptFlagName}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
-			f := useFakeRunner(t)
+			f := newFake()
 			a := testApp(nil)
 			asked := withPrompter(&a, true, "y\n")
 			code, stderr := runKube(t, a.withRunner(f), filepath.Join(dir, "env.yaml"), args...)
@@ -318,9 +313,9 @@ func TestRemoveKubernetesNeedsTheNamespace(t *testing.T) {
 // gen.KubernetesRemoval.Manifest, held in checkRemoveNames).
 func TestRemoveKubernetesRefusesANameTheManifestCannotHold(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", "kubernetes:\n  name: 9conn\n  namespace: solace-connectors\n  service:\n    ports:\n    - port: 8090\n")
+	filetest.Write(t, dir, "env.yaml", "kubernetes:\n  name: 9conn\n  namespace: solace-connectors\n  service:\n    ports:\n    - port: 8090\n")
 	for _, args := range [][]string{{"remove", noPromptFlagName}, {"remove"}} {
-		f := useFakeRunner(t)
+		f := newFake()
 		a := testApp(f)
 		asked := withPrompter(&a, true, "y\ny\n")
 		code, stderr := runKube(t, a, filepath.Join(dir, "env.yaml"), args...)
@@ -357,13 +352,13 @@ func TestRemoveRefusesAnUnsafeInstanceName(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(outside), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			write(t, filepath.Dir(outside), "solmq-conn.container", "[Container]\n")
+			filetest.Write(t, filepath.Dir(outside), "solmq-conn.container", "[Container]\n")
 			dir := t.TempDir()
-			write(t, dir, "env.yaml", c.section)
+			filetest.Write(t, dir, "env.yaml", c.section)
 
-			f := useFakeRunner(t)
+			f := newFake()
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch([]string{"remove", "--platform", c.platform, noPromptFlagName, "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
 			})
 			if code != 2 || !strings.Contains(stderr, c.want+" is not a valid DNS-1123 label") {
@@ -385,12 +380,12 @@ func TestRemoveDockerRefusesAnUnsafeProjectName(t *testing.T) {
 	for _, project := range []string{"--all", "Solace_Connectors"} {
 		t.Run(project, func(t *testing.T) {
 			dir := t.TempDir()
-			write(t, dir, "env.yaml", "docker:\n  name: solmq-conn\n  projectName: \""+project+"\"\n")
-			f := useFakeRunner(t)
+			filetest.Write(t, dir, "env.yaml", "docker:\n  name: solmq-conn\n  projectName: \""+project+"\"\n")
+			f := newFake()
 			a := testApp(nil)
 			asked := withPrompter(&a, true, "y\n")
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch([]string{"remove", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
 			})
 			if want := "docker.projectName \"" + project + "\" is not a compose project name"; code != 2 || !strings.Contains(stderr, want) {
@@ -415,15 +410,15 @@ func TestInstanceVerbsRefuseAFlagShapedName(t *testing.T) {
 		{"kubernetes", "kubernetes:\n  name: solmq-connector\n  namespace: --all-namespaces\n", `kubernetes.namespace "--all-namespaces"`},
 	} {
 		dir := t.TempDir()
-		write(t, dir, "env.yaml", c.section)
+		filetest.Write(t, dir, "env.yaml", c.section)
 		// Each verb with what it needs past the names to reach them: status its
 		// view, cli its one-shot command.
 		for _, verb := range [][]string{{"status", "container"}, {"logs"}, {"cli", "--", "true"}} {
 			t.Run(c.platform+"/"+verb[0], func(t *testing.T) {
-				f := useFakeRunner(t)
+				f := newFake()
 				args := append([]string{verb[0], "--platform", c.platform, "-e", filepath.Join(dir, "env.yaml")}, verb[1:]...)
 				var code int
-				stderr := captureStderr(t, func() {
+				stderr := capturetest.Stderr(t, func() {
 					code = dispatch(args, testApp(f))
 				})
 				if code != 2 || !strings.Contains(stderr, c.want+" is not a valid DNS-1123 label") {
@@ -479,7 +474,7 @@ func TestRemoveNamespaceGate(t *testing.T) {
 			if len(q.Calls()) != c.wantCalls {
 				t.Errorf("want %d calls, got %d: %+v", c.wantCalls, len(q.Calls()), q.Calls())
 			}
-			if got := ranPrefix(q.Calls(), deleteNS...); got != c.wantGone {
+			if got := slices.ContainsFunc(q.Calls(), func(c runnertest.Call) bool { return c.HasPrefix(deleteNS...) }); got != c.wantGone {
 				t.Errorf("namespace delete ran = %v, want %v: %+v", got, c.wantGone, q.Calls())
 			}
 			for _, w := range c.want {
@@ -499,10 +494,10 @@ func TestRemoveNamespaceGate(t *testing.T) {
 // is any other flag that would do nothing.
 func TestRemoveDeleteNamespaceOffKubernetesIsRefused(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", minimalDockerEnv)
-	f := useFakeRunner(t)
+	filetest.Write(t, dir, "env.yaml", minimalDockerEnv)
+	f := newFake()
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"remove", "--platform", "docker", noPromptFlagName, deleteNamespaceFlagName, "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 	})
 	if code != 2 || len(f.Calls()) != 0 || !strings.Contains(stderr, deleteNamespaceFlagName+" has no effect on a docker remove") {
@@ -519,10 +514,10 @@ func TestRemoveDeleteNamespaceOffKubernetesIsRefused(t *testing.T) {
 // as -p and the env file's directory as the project directory.
 func TestRemoveDockerComposeDownCarriesTheProject(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", "docker:\n  name: solmq-conn\n  projectName: my-project\n")
-	f := useFakeRunner(t)
+	filetest.Write(t, dir, "env.yaml", "docker:\n  name: solmq-conn\n  projectName: my-project\n")
+	f := newFake()
 	var code int
-	stderr := captureStderr(t, func() {
+	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"remove", "--platform", "docker", noPromptFlagName, "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 	})
 	if code != 0 || len(f.Calls()) != 2 {

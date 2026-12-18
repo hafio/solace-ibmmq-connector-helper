@@ -7,6 +7,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/hafio/go-deploy-utility/capturetest"
+	"github.com/hafio/go-deploy-utility/filetest"
 )
 
 // start, stop and restart act on the instance env.yaml names, in place: the
@@ -19,8 +22,8 @@ func TestLifecycleVerbsActInPlace(t *testing.T) {
 	podmanQuadletHome(t, &a) // podman resolves to the invoking user's units
 	envFile := func(t *testing.T, section string) string {
 		dir := t.TempDir()
-		write(t, dir, "env.yaml", sharedEnv+"\ntls:\n  stores:\n    ts:\n      password-env: SOLMQ_UNSET_TS_PW\n      existing:\n        pkcs12: ./gone.p12\n"+section)
-		write(t, dir, "10.yaml", tlsWF)
+		filetest.Write(t, dir, "env.yaml", sharedEnv+"\ntls:\n  stores:\n    ts:\n      password-env: SOLMQ_UNSET_TS_PW\n      existing:\n        pkcs12: ./gone.p12\n"+section)
+		filetest.Write(t, dir, "10.yaml", tlsWF)
 		return filepath.Join(dir, "env.yaml")
 	}
 	kube := strings.Replace(kubeEnv, "namespace: solace-connectors\n", "namespace: solace-connectors\n  replicas: 2\n", 1)
@@ -48,9 +51,9 @@ func TestLifecycleVerbsActInPlace(t *testing.T) {
 		{"restart", "podman", podmanEnv(), [][]string{{"podman", "info"}, {"systemctl", "--user", "restart", "solmq-conn.service"}}},
 	} {
 		t.Run(c.verb+" "+c.platform, func(t *testing.T) {
-			f := useFakeRunner(t)
+			f := newFake()
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch([]string{c.verb, "--platform", c.platform, "-e", envFile(t, c.section)}, a.withRunner(f))
 			})
 			if code != 0 {
@@ -76,8 +79,8 @@ func TestLifecycleVerbsActInPlace(t *testing.T) {
 // runs.
 func TestLifecycleVerbsRefuseBeforeActing(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 	env := filepath.Join(dir, "env.yaml")
 
 	f := failingFake(errors.New("Cannot connect to the Docker daemon"), 0)
@@ -85,10 +88,10 @@ func TestLifecycleVerbsRefuseBeforeActing(t *testing.T) {
 		t.Errorf("a failed preflight must stop before acting: exit %d, calls %+v", code, f.Calls())
 	}
 
-	write(t, dir, "env.yaml", sharedEnv+strings.Replace(dockerEnv, "name: solmq-conn", "name: --all", 1))
+	filetest.Write(t, dir, "env.yaml", sharedEnv+strings.Replace(dockerEnv, "name: solmq-conn", "name: --all", 1))
 	f = newFake()
 	var code int
-	stderr := captureStderr(t, func() { code = dispatch([]string{"restart", "--platform", "docker", "-e", env}, testApp(f)) })
+	stderr := capturetest.Stderr(t, func() { code = dispatch([]string{"restart", "--platform", "docker", "-e", env}, testApp(f)) })
 	if code != 2 || len(f.Calls()) != 0 || !strings.Contains(stderr, `docker.name "--all" is not a valid DNS-1123 label`) {
 		t.Errorf("an unsafe name must be refused before anything runs: exit %d, calls %+v\n%s", code, f.Calls(), stderr)
 	}
@@ -107,11 +110,11 @@ func TestLifecycleVerbsRefuseBeforeActing(t *testing.T) {
 // deploy, which runs that check, refuses it naming the key before anything runs.
 func TestStopRunsPastAKeyDeployRefuses(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv+"  imagePullPolicy: sometimes\n")
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv+"  imagePullPolicy: sometimes\n")
+	filetest.Write(t, dir, "10.yaml", validWF)
 	env := filepath.Join(dir, "env.yaml")
 
-	f := useFakeRunner(t)
+	f := newFake()
 	code, stderr := runKube(t, testApp(f), env, "stop")
 	if code != 0 {
 		t.Fatalf("stop: exit=%d, want 0\n%s", code, stderr)
@@ -121,7 +124,7 @@ func TestStopRunsPastAKeyDeployRefuses(t *testing.T) {
 		t.Errorf("stop: calls = %+v, want the probe then %v", f.Calls(), scale)
 	}
 
-	f = useFakeRunner(t)
+	f = newFake()
 	code, stderr = runKube(t, testApp(f), env, "deploy")
 	if code != 2 || !strings.Contains(stderr, "kubernetes.imagePullPolicy") {
 		t.Errorf("deploy: exit=%d, want 2 naming kubernetes.imagePullPolicy:\n%s", code, stderr)
@@ -154,12 +157,12 @@ func TestLifecycleRolloutWait(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
-			write(t, dir, "env.yaml", sharedEnv+kubeEnv)
-			write(t, dir, "10.yaml", validWF)
+			filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv)
+			filetest.Write(t, dir, "10.yaml", validWF)
 			// patch probe, the scale or restart, then the wait.
 			q := queueFake([]queuedResp{{"yes\n", nil}, {"", nil}, c.wait})
 			var code int
-			stderr := captureStderr(t, func() {
+			stderr := capturetest.Stderr(t, func() {
 				code = dispatch([]string{c.verb, "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, testApp(q))
 			})
 			if code != c.wantCode {
@@ -179,8 +182,8 @@ func TestLifecycleRolloutWait(t *testing.T) {
 	// stop makes no wait: two calls, and a refusal-shaped answer is never read.
 	q := queueFake([]queuedResp{{"yes\n", nil}, {"", nil}, {forbidden, exit1}})
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+kubeEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 	if code := dispatch([]string{"stop", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, testApp(q)); code != 0 || len(q.Calls()) != 2 {
 		t.Errorf("stop must not wait: exit %d, calls %+v", code, q.Calls())
 	}
@@ -192,27 +195,27 @@ func TestLifecycleRolloutWait(t *testing.T) {
 // (here a privilege-escalation wrapper) is a usage error, exit 2, before anything runs.
 func TestLifecycleNamesANonStandardCLIAndRefusesAWrapper(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "10.yaml", validWF)
 	envWith := func(cli string) string {
-		write(t, dir, "env.yaml", sharedEnv+strings.Replace(kubeEnv, "cli: kubectl", "cli: "+cli, 1))
+		filetest.Write(t, dir, "env.yaml", sharedEnv+strings.Replace(kubeEnv, "cli: kubectl", "cli: "+cli, 1))
 		return filepath.Join(dir, "env.yaml")
 	}
 
-	f := useFakeRunner(t)
+	f := newFake()
 	code, stderr := runKube(t, testApp(f), envWith("/opt/bin/kubectl"), "stop")
 	if code != 0 || !strings.Contains(stderr, "[info] kubernetes.cli: running /opt/bin/kubectl in place of kubectl") {
 		t.Errorf("exit=%d, want 0 with the info line:\n%s", code, stderr)
 	}
-	if len(f.Calls()) != 2 || f.Calls()[0].Argv[0] != "/opt/bin/kubectl" || f.Calls()[1].Argv[0] != "/opt/bin/kubectl" {
+	if len(f.Calls()) != 2 || f.Calls()[0].Name() != "/opt/bin/kubectl" || f.Calls()[1].Name() != "/opt/bin/kubectl" {
 		t.Errorf("every call runs the named program, got %+v", f.Calls())
 	}
 
-	f = useFakeRunner(t)
+	f = newFake()
 	if _, stderr := runKube(t, testApp(f), envWith("kubectl"), "stop"); strings.Contains(stderr, "[info]") {
 		t.Errorf("the standard program is not announced:\n%s", stderr)
 	}
 
-	f = useFakeRunner(t)
+	f = newFake()
 	code, stderr = runKube(t, testApp(f), envWith("sudo"), "stop")
 	if code != 2 || !strings.Contains(stderr, "privilege-escalation wrapper") || len(f.Calls()) != 0 {
 		t.Errorf("exit=%d, calls=%+v, want 2 naming the wrapper with nothing run:\n%s", code, f.Calls(), stderr)
@@ -223,14 +226,14 @@ func TestLifecycleNamesANonStandardCLIAndRefusesAWrapper(t *testing.T) {
 // usage error (exit 2), with nothing run.
 func TestLifecycleVerbsTakeNoCommandFlags(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	filetest.Write(t, dir, "10.yaml", validWF)
 	for _, flag := range []string{"--allow-command", "--command"} {
 		for _, verb := range []string{"start", "stop", "restart", "deploy", "remove"} {
 			t.Run(verb+" "+flag, func(t *testing.T) {
-				f := useFakeRunner(t)
+				f := newFake()
 				var code int
-				stderr := captureStderr(t, func() {
+				stderr := capturetest.Stderr(t, func() {
 					code = dispatch([]string{verb, "--platform", "docker", "-e", filepath.Join(dir, "env.yaml"), flag, "x"}, testApp(f))
 				})
 				if code != 2 || len(f.Calls()) != 0 || !strings.Contains(stderr, "flag provided but not defined") {

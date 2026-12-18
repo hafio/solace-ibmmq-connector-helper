@@ -82,7 +82,7 @@ type progress struct {
 
 	// quit and joined are non-nil exactly while the frame goroutine is running.
 	// joined is what stop waits on: a goroutine still writing after stop
-	// returned would race captureStderr's swap of os.Stderr in the tests, and
+	// returned would race capturetest.Stderr's swap of os.Stderr in the tests, and
 	// would draw a frame over the report in production.
 	quit   chan struct{}
 	joined chan struct{}

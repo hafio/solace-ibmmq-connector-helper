@@ -12,7 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/capturetest"
 	"github.com/hafio/go-deploy-utility/envblock"
+	"github.com/hafio/go-deploy-utility/filetest"
 	"github.com/hafio/go-deploy-utility/podman"
 	"github.com/hafio/go-deploy-utility/podman/podmantest"
 	"github.com/hafio/go-deploy-utility/runner/runnertest"
@@ -25,9 +27,7 @@ import (
 // writeMode writes a file and sets its mode exactly (umask aside).
 func writeMode(t *testing.T, path string, mode os.FileMode) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	filetest.WriteFile(t, path, "x", 0o600)
 	if err := os.Chmod(path, mode); err != nil {
 		t.Fatal(err)
 	}
@@ -309,21 +309,22 @@ func hostInfoJSON(cpus int, controllers ...string) string {
 
 // liveFake answers the three podman calls a deploy or validate makes about the host -- the
 // preflight `info`, `info --format {{json .Host}}` and `version` -- and records every call
-// (the embedded Fake does). Anything else succeeds with "out". A test sets the fields before
+// (its fake does). Anything else succeeds with "out". A test sets the fields before
 // it runs the code under test, or after it builds the fake: the script reads them per call.
 type liveFake struct {
-	runnertest.Fake
 	host       string
 	hostErr    error
 	version    string
 	versionErr error
 	infoErr    error // fails the engine check, the plain `podman info`
+
+	fake *runnertest.Fake // the runner newLive built over this description
 }
 
-// newLive wires l's script and refuses Attach, and returns l.
+// newLive builds the recording runner (l.fake) that answers by l's fields, read on every
+// call, and refuses Attach; it returns l.
 func newLive(l *liveFake) *liveFake {
-	l.Script = l.script()
-	l.NoAttach = true
+	l.fake = &runnertest.Fake{Script: l.script(), NoAttach: true}
 	return l
 }
 
@@ -354,7 +355,7 @@ func (l *liveFake) script() runnertest.Script {
 // argvs is the argv of every recorded call.
 func (l *liveFake) argvs() [][]string {
 	var out [][]string
-	for _, c := range l.Calls() {
+	for _, c := range l.fake.Calls() {
 		out = append(out, c.Argv)
 	}
 	return out
@@ -364,7 +365,7 @@ func (l *liveFake) argvs() [][]string {
 // kept, as the deploy and validate paths build theirs (newPodman).
 func liveClient(t *testing.T, l *liveFake) *podman.Client {
 	t.Helper()
-	pc, err := newPodman(l, &spec.Podman{}, runner.QuadletScope{}, nil)
+	pc, err := newPodman(l.fake, &spec.Podman{}, runner.QuadletScope{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,8 +531,8 @@ func TestPodmanLiveChecks(t *testing.T) {
 func podmanLiveEnv(t *testing.T, top, podmanKeys string) string {
 	t.Helper()
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", sharedEnv+top+podmanEnv()+podmanKeys)
-	write(t, dir, "10.yaml", validWF)
+	filetest.Write(t, dir, "env.yaml", sharedEnv+top+podmanEnv()+podmanKeys)
+	filetest.Write(t, dir, "10.yaml", validWF)
 	return filepath.Join(dir, "env.yaml")
 }
 
@@ -555,8 +556,8 @@ func TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite(t *testing.T) 
 			quadletDir := podmanQuadletHome(t, &a)
 			envPath := podmanLiveEnv(t, c.top, c.keys)
 			var code int
-			stderr := captureStderr(t, func() {
-				code = dispatch([]string{"deploy", "--platform", "podman", "-e", envPath}, a.withRunner(c.l))
+			stderr := capturetest.Stderr(t, func() {
+				code = dispatch([]string{"deploy", "--platform", "podman", "-e", envPath}, a.withRunner(c.l.fake))
 			})
 			if code == 0 || !strings.Contains(stderr, c.want) {
 				t.Fatalf("exit = %d, want a refusal naming %q:\n%s", code, c.want, stderr)
@@ -582,8 +583,8 @@ func TestDeployPodmanBelowTheExtraHostsFloorWarnsAndGoesOn(t *testing.T) {
 	podmanQuadletHome(t, &a)
 	envPath := podmanLiveEnv(t, "extraHosts:\n  - ip: 10.0.0.5\n    hostnames:\n      - mq1\n", "")
 	l := newLive(&liveFake{version: "4.6.2"})
-	stderr := captureStderr(t, func() {
-		dispatch([]string{"deploy", "--platform", "podman", "-e", envPath}, a.withRunner(l))
+	stderr := capturetest.Stderr(t, func() {
+		dispatch([]string{"deploy", "--platform", "podman", "-e", envPath}, a.withRunner(l.fake))
 	})
 	if !strings.Contains(stderr, "[warn] extraHosts: podman 4.6 is older than 5.3") || !strings.Contains(stderr, "The deploy goes on") {
 		t.Errorf("a podman below the floor must be a warning on deploy:\n%s", stderr)
@@ -606,7 +607,7 @@ func TestValidateReportsPodmanHostProblems(t *testing.T) {
 		"  resources:\n    memory: 1g\n    cpuset: \"0-9\"\n")
 	l := newLive(&liveFake{host: hostInfoJSON(4, "cpu", "pids"), version: "4.6.2"})
 	var code int
-	stderr := captureStdout(t, func() { code = dispatch([]string{"validate", "-e", envPath}, a.withRunner(l)) })
+	stderr := capturetest.Stdout(t, func() { code = dispatch([]string{"validate", "-e", envPath}, a.withRunner(l.fake)) })
 	if code != 1 {
 		t.Errorf("exit = %d, want 1", code)
 	}
@@ -622,7 +623,7 @@ func TestValidateReportsPodmanHostProblems(t *testing.T) {
 	}
 
 	ok := newLive(&liveFake{host: hostInfoJSON(16, "cpu", "cpuset", "memory", "pids"), version: "5.8.2"})
-	stderr = captureStdout(t, func() { code = dispatch([]string{"validate", "-e", envPath}, a.withRunner(ok)) })
+	stderr = capturetest.Stdout(t, func() { code = dispatch([]string{"validate", "-e", envPath}, a.withRunner(ok.fake)) })
 	if code != 0 {
 		t.Errorf("a capable host: exit = %d, want 0:\n%s", code, stderr)
 	}
@@ -639,7 +640,7 @@ func TestValidatePodmanNotAnsweringIsOneWarning(t *testing.T) {
 		"  resources:\n    memory: 1g\n")
 	l := newLive(&liveFake{infoErr: errors.New("exit status 125")})
 	var code int
-	out := captureStdout(t, func() { code = dispatch([]string{"validate", "-e", envPath}, a.withRunner(l)) })
+	out := capturetest.Stdout(t, func() { code = dispatch([]string{"validate", "-e", envPath}, a.withRunner(l.fake)) })
 	if code != 0 {
 		t.Errorf("exit = %d, want 0 (a warning, never an error):\n%s", code, out)
 	}
@@ -675,7 +676,7 @@ func TestValidatePodmanNotAnsweringSkipsTheSubIDQuestion(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			a := testApp(nil)
 			useHost(&a, linuxHost(t.TempDir(), nil))
-			code, out := runPodmanVerb(t, "validate", podmanEnv()+"  runAs: \""+c.runAs+"\"\n", a.withRunner(c.r))
+			code, out := runPodmanVerb(t, "validate", podmanEnv()+"  runAs: \""+c.runAs+"\"\n", a.withRunner(c.r.fake))
 			if code != c.wantCode {
 				t.Errorf("exit = %d, want %d:\n%s", code, c.wantCode, out)
 			}
@@ -689,7 +690,7 @@ func TestValidatePodmanNotAnsweringSkipsTheSubIDQuestion(t *testing.T) {
 				t.Error("the linger check asks logind, not podman, and still runs")
 			}
 			if !c.wantWarn && c.r.ran("podman", "info") {
-				t.Errorf("no engine call without a question for podman, got %v", c.r.Calls())
+				t.Errorf("no engine call without a question for podman, got %v", c.r.fake.Calls())
 			}
 		})
 	}
@@ -702,7 +703,7 @@ func TestValidatePodmanHostProbesAreOptional(t *testing.T) {
 	podmanQuadletHome(t, &a)
 	l := newLive(&liveFake{})
 	var code int
-	stderr := captureStderr(t, func() { code = dispatch([]string{"validate", "-e", podmanLiveEnv(t, "", "")}, a.withRunner(l)) })
+	stderr := capturetest.Stderr(t, func() { code = dispatch([]string{"validate", "-e", podmanLiveEnv(t, "", "")}, a.withRunner(l.fake)) })
 	if code != 0 || len(l.argvs()) != 0 {
 		t.Errorf("exit = %d, calls = %v:\n%s", code, l.argvs(), stderr)
 	}

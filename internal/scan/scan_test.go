@@ -4,14 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-)
 
-func write(t *testing.T, dir, name, body string) {
-	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
+	"github.com/hafio/go-deploy-utility/filetest"
+)
 
 func bases(paths []string) []string {
 	out := make([]string, len(paths))
@@ -23,9 +18,9 @@ func bases(paths []string) []string {
 
 func TestScanSortsYAMLOnly(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "20.yaml", "x")
-	write(t, dir, "10.yml", "x")
-	write(t, dir, "notes.txt", "x") // non-YAML ignored
+	filetest.Write(t, dir, "20.yaml", "x")
+	filetest.Write(t, dir, "10.yml", "x")
+	filetest.Write(t, dir, "notes.txt", "x") // non-YAML ignored
 	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +44,7 @@ func TestScanSortsYAMLOnly(t *testing.T) {
 func TestScanSortsLikeLs(t *testing.T) {
 	dir := t.TempDir()
 	for _, n := range []string{"19.yaml", "2.yaml", "10.yaml", "9.yaml"} {
-		write(t, dir, n, "x")
+		filetest.Write(t, dir, n, "x")
 	}
 	res, err := Scan(dir, "*", "")
 	if err != nil {
@@ -73,7 +68,7 @@ func TestScanSortsLikeLs(t *testing.T) {
 func TestScanSortsPrefixedNamesLikeLs(t *testing.T) {
 	dir := t.TempDir()
 	for _, n := range []string{"workflow-10.yaml", "workflow-2.yaml", "workflow-1.yaml"} {
-		write(t, dir, n, "x")
+		filetest.Write(t, dir, n, "x")
 	}
 	res, err := Scan(dir, "*", "")
 	if err != nil {
@@ -93,8 +88,8 @@ func TestScanSortsPrefixedNamesLikeLs(t *testing.T) {
 
 func TestScanExcludesEnvFile(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", "x")
-	write(t, dir, "workflow-0.yaml", "x")
+	filetest.Write(t, dir, "env.yaml", "x")
+	filetest.Write(t, dir, "workflow-0.yaml", "x")
 	envAbs, _ := filepath.Abs(filepath.Join(dir, "env.yaml"))
 	res, err := Scan(dir, "*", envAbs)
 	if err != nil {
@@ -109,8 +104,8 @@ func TestScanExcludesEnvFile(t *testing.T) {
 func TestScanEnvFileExcludedRegardlessOfPattern(t *testing.T) {
 	// A pattern that would otherwise match env.yaml must still exclude it.
 	dir := t.TempDir()
-	write(t, dir, "env.yaml", "x")
-	write(t, dir, "envoy.yaml", "x")
+	filetest.Write(t, dir, "env.yaml", "x")
+	filetest.Write(t, dir, "envoy.yaml", "x")
 	envAbs, _ := filepath.Abs(filepath.Join(dir, "env.yaml"))
 	res, err := Scan(dir, "env*", envAbs)
 	if err != nil {
@@ -124,7 +119,7 @@ func TestScanEnvFileExcludedRegardlessOfPattern(t *testing.T) {
 
 func TestScanEmptyPatternDefaultsToStar(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "a.yaml", "x")
+	filetest.Write(t, dir, "a.yaml", "x")
 	res, err := Scan(dir, "", "")
 	if err != nil {
 		t.Fatal(err)
@@ -142,9 +137,9 @@ func TestScanErrorMissingDir(t *testing.T) {
 
 func TestScanPatternWildcards(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "workflow-0.yaml", "x")
-	write(t, dir, "workflow-1.yaml", "x")
-	write(t, dir, "adhoc.yaml", "x")
+	filetest.Write(t, dir, "workflow-0.yaml", "x")
+	filetest.Write(t, dir, "workflow-1.yaml", "x")
+	filetest.Write(t, dir, "adhoc.yaml", "x")
 
 	// Trailing star.
 	res, err := Scan(dir, "workflow-*", "")
@@ -169,7 +164,7 @@ func TestScanPatternWildcards(t *testing.T) {
 
 func TestScanPatternNoMatchIsEmptyNotError(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "workflow-0.yaml", "x")
+	filetest.Write(t, dir, "workflow-0.yaml", "x")
 	res, err := Scan(dir, "nope*", "")
 	if err != nil {
 		t.Fatalf("a non-matching pattern is not an error: %v", err)
@@ -181,7 +176,7 @@ func TestScanPatternNoMatchIsEmptyNotError(t *testing.T) {
 
 func TestScanRejectsNonStarMetachars(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "workflow-0.yaml", "x")
+	filetest.Write(t, dir, "workflow-0.yaml", "x")
 	for _, pat := range []string{"[bad", "wf?.yaml", "a]b", `a\b`} {
 		if _, err := Scan(dir, pat, ""); err == nil {
 			t.Errorf("pattern %q should be rejected (only '*' allowed)", pat)

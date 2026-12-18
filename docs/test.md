@@ -181,14 +181,18 @@ from the `_GEN_` file variables on docker) measured 96.5%.
 - **The exec seam** is the shared `runner.Runner` (`github.com/hafio/go-deploy-utility/runner`),
   faked by the shared module's `runnertest.Fake`, whose script is `defaultScript` (the module's
   answers to `auth can-i`, the namespace read and the unit's ExecStart) behind a queue
-  (`queueScript`), a failure from call N (`failFromScript`) or a function (`funcScript`), with
-  `liveFake`, `probeFake` and `podmanFake` as answer sets that embed it (the podman host,
-  linger and redeploy tests). The log, cli, status-watch and namespace-read tests hold a plain
+  (`queueScript`), a failure from call N (`failingFake`, over `runnertest.FailFrom`) or a
+  function (`funcScript`), with `liveFake`, `probeFake` and `podmanFake` as plain answer
+  descriptions that build one (the `fake` field; the podman host, linger and redeploy tests). The log, cli, status-watch and namespace-read tests hold a plain
   `runnertest.Fake` built by `streamFake` and `attachFake` (answers queued per kind through
   `runnertest.ByKind`), `newInspect`, `newTargetFake` and `occupiedFake`. The fakes record
   the argv and stdin crossing the boundary instead of starting a process and write their
   scripted output to the writers `Run` is handed. The real `os/exec` path, and its child-process
   tests, live in the shared module's own suite.
+- **Shared test helpers** come from the module: `capturetest` (stdout and stderr around a call),
+  `filetest` (`Write`, `WriteFile`, `AssertMode`), `runnertest.Exit`, `Fail` and `FailFrom` (a
+  command's failure and its text on both streams) and `podmantest.Resolver` (the test hosts'
+  program resolver, `fakeResolve`).
 - **The app seams** are the other process-wide inputs a command reads: the host facts, the
   prompter, the stderr terminal check, the library downloader, the status worker count and the progress frame rate and clock.
   They are the fields of `app` (main.go), built live by `liveApp` and per test by `testApp`
@@ -1782,7 +1786,7 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestNewProgressPicksOneRendering | verbose prints without a terminal | `--verbose` is an explicit request, so the step lines are printed into a pipe too -- a `2>steps.log` capture is the point of the flag |
 | TestNewProgressPicksOneRendering | a terminal gets the spinner | the default rendering, chosen only from stderr being a character device, since an in-place rewrite means nothing in a file |
 | TestNewProgressPicksOneRendering | no terminal and no verbose: nothing | a redirected run with no flag writes no progress at all, so a captured stderr carries only diagnostics |
-| TestStderrIsTerminalReportsAPipe | - | the real probe body every other case injects around: the pipe captureStderr installs is not a character device, so the seam answers false rather than being assumed |
+| TestStderrIsTerminalReportsAPipe | - | the real probe body every other case injects around: the pipe capturetest.Stderr installs is not a character device, so the seam answers false rather than being assumed |
 | TestProgressOffAndNilWriteNothing | - | a nil receiver and progressOff are silent on both streams, which is what lets every call site be one unconditional line; `pause` still runs its fn in both, so suppressed progress cannot suppress the install confirmation |
 | TestProgressSpinnerRewritesOneLineAndErases | - | the exact bytes of the spinner: one carriage-return-prefixed line per step, the erase blanking the widest line written before the next label, nothing on stdout, `stop` idempotent, and the frame goroutine joined with its channels cleared |
 | TestProgressSpinnerGoroutineAdvancesAndCountsSeconds | - | the ticker advances the frame in place and appends the whole-second counter once a step passes 1s; after `stop` the next write starts on a blanked line, so the report cannot land on spinner residue |

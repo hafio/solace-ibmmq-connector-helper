@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/capturetest"
 	"github.com/hafio/go-deploy-utility/exitcode/exitcodetest"
 )
 
@@ -13,8 +14,8 @@ func TestTheExitCodesFollowTheContract(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "absent.yaml")
 	run := func(args []string) int {
 		var code int
-		captureStdout(t, func() {
-			captureStderr(t, func() { code = dispatch(args, testApp(useFakeRunner(t))) })
+		capturetest.Stdout(t, func() {
+			capturetest.Stderr(t, func() { code = dispatch(args, testApp(newFake())) })
 		})
 		return code
 	}
