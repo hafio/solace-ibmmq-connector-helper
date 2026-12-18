@@ -219,6 +219,98 @@ func TestGenerateToAFileEndsWithTheClosingLine(t *testing.T) {
 	}
 }
 
+// overwriteRun renders docker's compose file to an -o path that already holds "old\n" and returns
+// the exit code, the prompter's question text, stderr and the file's content afterwards.
+func overwriteRun(t *testing.T, terminal bool, input string, extra ...string) (code int, asked, errw, content string) {
+	t.Helper()
+	dir := t.TempDir()
+	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	write(t, dir, "10.yaml", validWF)
+	target := filepath.Join(t.TempDir(), "compose.yaml")
+	if err := os.WriteFile(target, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, eb bytes.Buffer
+	a := appOver(&out, &eb)
+	q := withPrompter(&a, terminal, input)
+	args := append([]string{"generate", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml"), "-o", target}, extra...)
+	code = dispatch(args, a)
+	b, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code, q.String(), eb.String(), string(b)
+}
+
+// generate -o on an existing file asks after the rendering; a yes replaces it.
+func TestGenerateOverwriteAsksAndReplacesOnYes(t *testing.T) {
+	code, asked, errw, got := overwriteRun(t, true, "y\n")
+	if code != 0 || got == "old\n" || !strings.Contains(got, "solmq-conn") {
+		t.Errorf("a yes must replace the file: exit %d, content %q, stderr %q", code, got, errw)
+	}
+	if !strings.Contains(asked, "compose.yaml exists and will be replaced -- continue? [y/N]") {
+		t.Errorf("the question must name the file, got %q", asked)
+	}
+	if !strings.Contains(errw, "[ ok ] generate docker\n") {
+		t.Errorf("stderr lacks the closing line:\n%s", errw)
+	}
+}
+
+// A decline ends as the other declines do: exit 0, "cancelled", the old file whole.
+func TestGenerateOverwriteDeclinedKeepsTheFile(t *testing.T) {
+	code, _, errw, got := overwriteRun(t, true, "n\n")
+	if code != 0 || got != "old\n" || !strings.Contains(errw, "cancelled; nothing was changed") {
+		t.Errorf("a no must keep the file: exit %d, content %q, stderr %q", code, got, errw)
+	}
+}
+
+// --no-prompt approves without asking, even where there is no terminal to ask on.
+func TestGenerateOverwriteNoPromptApproves(t *testing.T) {
+	code, asked, errw, got := overwriteRun(t, false, "", "--no-prompt")
+	if code != 0 || got == "old\n" || asked != "" {
+		t.Errorf("--no-prompt must replace without a question: exit %d, asked %q, content %q, stderr %q", code, asked, got, errw)
+	}
+}
+
+// With no terminal and no flag the run fails, names --no-prompt and leaves the file alone.
+func TestGenerateOverwriteOffATerminalNamesNoPrompt(t *testing.T) {
+	code, _, errw, got := overwriteRun(t, false, "")
+	if code != 1 || got != "old\n" || !strings.Contains(errw, "--no-prompt") {
+		t.Errorf("exit %d, content %q, stderr %q; want exit 1, the old file and a hint at --no-prompt", code, got, errw)
+	}
+}
+
+// A new file asks nothing, and a symbolic link is refused before any question and not written through.
+func TestGenerateOutputNewFileAsksNothingAndLinkIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
+	write(t, dir, "10.yaml", validWF)
+	var out, errw bytes.Buffer
+	a := appOver(&out, &errw)
+	q := withPrompter(&a, true, "")
+	target := filepath.Join(t.TempDir(), "compose.yaml")
+	if code := dispatch([]string{"generate", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml"), "-o", target}, a); code != 0 || q.Len() != 0 {
+		t.Fatalf("a new file asks nothing: exit %d, asked %q", code, q.String())
+	}
+
+	real := filepath.Join(t.TempDir(), "real.yaml")
+	if err := os.WriteFile(real, []byte("real\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link.yaml")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symbolic links are not available here: %v", err)
+	}
+	errw.Reset()
+	if code := dispatch([]string{"generate", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml"), "-o", link}, a); code != 1 ||
+		!strings.Contains(errw.String(), "symbolic link") || q.Len() != 0 {
+		t.Errorf("a link is refused before any question: exit %d, stderr %q, asked %q", code, errw.String(), q.String())
+	}
+	if b, _ := os.ReadFile(real); string(b) != "real\n" {
+		t.Errorf("the link's target must stay as it was, got %q", b)
+	}
+}
+
 // A platform reply that is no choice is exit 2 with the --platform hint.
 func TestPlatformMenuBadReplyNamesThePlatformFlag(t *testing.T) {
 	var out, errw bytes.Buffer

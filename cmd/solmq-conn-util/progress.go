@@ -62,7 +62,7 @@ const progressLineWidth = 79
 
 // progress reports the step a status run is on. Every method is a no-op on a
 // nil receiver and in progressOff, so call sites are one unconditional line
-// with no branching -- the same rule enableVirtualTerminal follows.
+// with no branching.
 type progress struct {
 	w    io.Writer
 	mode progressMode

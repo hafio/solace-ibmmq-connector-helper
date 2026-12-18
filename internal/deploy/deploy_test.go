@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/envblock"
+	"github.com/hafio/go-deploy-utility/goldentest"
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"gopkg.in/yaml.v3"
@@ -179,7 +180,7 @@ func TestRenderFull(t *testing.T) {
 func TestRenderFull_ExactDocument(t *testing.T) {
 	got := mustRender(t, fullFixtureInput())
 	if got != wantRenderFull {
-		t.Errorf("Render mismatch\n%s", lineDiff(wantRenderFull, got))
+		t.Errorf("Render mismatch\n%s", goldentest.Diff(got, wantRenderFull))
 	}
 }
 
@@ -586,30 +587,6 @@ func TestRenderConfigSecretStatusScript(t *testing.T) {
 			t.Errorf("missing %q\n---\n%s", want, out)
 		}
 	}
-}
-
-// lineDiff returns a compact first-divergence report for two multi-line
-// strings (pattern: internal/gen/golden_test.go's lineDiff).
-func lineDiff(want, got string) string {
-	wl := strings.Split(want, "\n")
-	gl := strings.Split(got, "\n")
-	n := len(wl)
-	if len(gl) > n {
-		n = len(gl)
-	}
-	for i := 0; i < n; i++ {
-		var wv, gv string
-		if i < len(wl) {
-			wv = wl[i]
-		}
-		if i < len(gl) {
-			gv = gl[i]
-		}
-		if wv != gv {
-			return "first diff at line " + strconv.Itoa(i+1) + ":\n  want: " + strconv.Quote(wv) + "\n  got:  " + strconv.Quote(gv)
-		}
-	}
-	return "(strings differ only in length/trailing content)"
 }
 
 func TestRenderNoSecretsNoServiceNoTLS(t *testing.T) {

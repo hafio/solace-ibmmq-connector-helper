@@ -47,8 +47,8 @@ command model in
 
 | Command | Summary |
 |---------|---------|
-| `solmq-conn-util generate config [--platform kubernetes\|docker\|podman] [-e env.yaml] [-o out]` | Emit application.yml |
-| `solmq-conn-util generate [--platform kubernetes\|docker\|podman] [-e env.yaml] [-o out]` | Render the artifacts for the resolved platform to stdout or a file |
+| `solmq-conn-util generate config [--platform kubernetes\|docker\|podman] [--no-prompt] [-e env.yaml] [-o out]` | Emit application.yml |
+| `solmq-conn-util generate [--platform kubernetes\|docker\|podman] [--no-prompt] [-e env.yaml] [-o out]` | Render the artifacts for the resolved platform to stdout or a file |
 | `solmq-conn-util deploy [--platform kubernetes\|docker\|podman] [--no-prompt] [-e env.yaml]` | Generate for a platform, then apply it |
 | `solmq-conn-util remove [--platform kubernetes\|docker\|podman] [--no-prompt] [--delete-namespace] [-e env.yaml]` | Tear down what deploy created for a platform |
 | `solmq-conn-util start [--platform kubernetes\|docker\|podman] [-e env.yaml]` | Start the instance deploy created, as it stands |
@@ -75,7 +75,7 @@ command model in
 | Flag | Applies to | Meaning |
 |------|-----------|---------|
 | `-e`, `--env` | all except `examples`/`version`/`auto-complete`/`help` | config file, relative or absolute path (default: `env.yaml`) |
-| `-o`, `--out` | `generate` | write output to a file (default: stdout) |
+| `-o`, `--out` | `generate` | write output to a file (default: stdout); an existing file is replaced only after a yes, or with `--no-prompt` |
 | `-f`, `--force` | `examples`/`download` | overwrite existing files |
 | `--platform` | `generate`/`deploy`/`remove`/`start`/`stop`/`restart`/`status`/`logs`/`cli` | the platform: `kubernetes`, `docker`, or `podman` (short: `kube`, `dk`, `pm`; default: resolved from env.yaml, or an interactive menu -- see [Platform resolution](commands.md#platform-resolution)) |
 | `--url` | `download` | exact URL to download instead of Maven resolution; repeatable; when given, no resolution happens at all |
@@ -85,7 +85,7 @@ command model in
 | `--install` | `status` | install the status script on every instance without prompting |
 | `--raw` | `status` | print the health document of each instance in full, as the instance answered it, under its application block; with `--output json` it is the `healthDocument` object |
 | `--delete-namespace` | `remove` | with `--no-prompt`, remove the namespace after the teardown without asking, once it holds nothing this release does not own; without `--no-prompt` a terminal is asked for a yes and then the name of the namespace typed back, and a run with no terminal keeps the namespace. On its own with `--no-prompt` left off it adds nothing a terminal does not ask anyway. Kubernetes only: it is refused on docker and podman (exit 2). A cluster namespace, or one holding anything else, is never removed |
-| `--no-prompt` | `deploy`/`remove` | approve without asking anything -- what a script or CI job passes, since the prompts refuse to read a non-TTY rather than hang. On `remove` it answers the teardown confirmation only; it no longer removes a namespace, which takes `--delete-namespace` as well (without that the namespace is kept with a warning and the remove still succeeds). On `deploy` it approves restarting or recreating a docker or podman service that is running and whose artifact or secrets changed; kubernetes deploy asks nothing, so the flag is accepted there and ignored. It cannot authorise more than that: a namespace holding anything this release does not own is never removed, with or without it |
+| `--no-prompt` | `generate`/`deploy`/`remove` | approve without asking anything -- what a script or CI job passes, since the prompts refuse to read a non-TTY rather than hang. On `generate` it approves replacing a file `-o` names that already exists. On `remove` it answers the teardown confirmation only; it no longer removes a namespace, which takes `--delete-namespace` as well (without that the namespace is kept with a warning and the remove still succeeds). On `deploy` it approves restarting or recreating a docker or podman service that is running and whose artifact or secrets changed; kubernetes deploy asks nothing, so the flag is accepted there and ignored. It cannot authorise more than that: a namespace holding anything this release does not own is never removed, with or without it |
 | `-d`, `--details` | `status` | add the enrichment lines each view can report: worker node, CPU/memory use against allocation, image digest and referenced components; app version, java version, config path and heap |
 | `-w`, `--watch` | `status` | re-render the report every 5s until interrupted (Ctrl-C) |
 | `-v`, `--verbose` | `status` | print one line per collection step, naming the call and how long it took, instead of the spinner a terminal gets by default. Both go to stderr, never to stdout, so the report stays byte-identical either way; the step lines are printed whether or not stderr is a terminal, which is what makes `2>steps.log` useful for finding which call is slow. Nothing is printed under `--watch` |
@@ -135,15 +135,17 @@ Alias: `gen`.
 
 Renders artifacts and prints them to stdout (or `-o`). Fails fast: stops at the first error and writes nothing; output is buffered, so a failed run never leaves a half-written `-o` file.
 
+The `-o` file is written beside its target and renamed over it, so a write that fails leaves the old file whole, and it takes the mode the umask gives a new file, like a shell redirect -- `generate config` and `generate --platform kubernetes` put secrets in it, so set `umask 077` first on a shared host. A symbolic link or a device is refused. When the file already exists, `generate` asks once, after the rendering, whether to replace it, and answering anything but `y`/`yes` cancels and exits 0 having changed nothing; `--no-prompt` approves, which is what a script passes, since without it a non-TTY run fails fast with that hint.
+
 The `config` positional renders the `application.yml` deploy ships on every platform -- each TLS store at its mount path, each credential a placeholder resolved from the mounted secrets -- and never involves a platform (`--platform` is ignored); leaving it off renders the resolved platform's artifacts instead. For how the platform is picked, see [Platform resolution](#platform-resolution).
 
-Flags: `--platform`; `-e`, `--env`; `-o`, `--out`.
+Flags: `--no-prompt`; `--platform`; `-e`, `--env`; `-o`, `--out`.
 
 ```sh
 solmq-conn-util generate --platform kubernetes -e env.yaml -o k8s.yaml
 ```
 
-#### `solmq-conn-util generate config [--platform kubernetes|docker|podman] [-e env.yaml] [-o out]`
+#### `solmq-conn-util generate config [--platform kubernetes|docker|podman] [--no-prompt] [-e env.yaml] [-o out]`
 
 Emit application.yml.
 

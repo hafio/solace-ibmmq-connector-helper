@@ -1,11 +1,12 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/hafio/go-deploy-utility/goldentest"
 )
 
 // The completion scripts are not shipped as files -- `solmq-conn-util
@@ -55,23 +56,9 @@ func TestCompletionGoldenInSync(t *testing.T) {
 		}
 		t.Run(shell, func(t *testing.T) {
 			path := filepath.Join(filepath.FromSlash(completionGoldenDir), name)
-			if *updateDoc {
-				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-					t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
-				}
-				if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
-					t.Fatalf("update %s: %v", path, err)
-				}
-				t.Logf("regenerated %s", path)
-				return
-			}
-			want, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatalf("read %s: %v\nregenerate: go generate ./cmd/solmq-conn-util", path, err)
-			}
-			if normLF(string(want)) != normLF(got) {
-				t.Errorf("%s is out of sync with the command model (cmd/solmq-conn-util/commands.go).\n"+
-					"regenerate: go generate ./cmd/solmq-conn-util", path)
+			if err := goldentest.File(path, []byte(got), *updateDoc); err != nil {
+				t.Errorf("%s is out of sync with the command model (cmd/solmq-conn-util/commands.go): %v\n"+
+					"regenerate: go generate ./cmd/solmq-conn-util", path, err)
 			}
 		})
 	}
@@ -423,13 +410,8 @@ func TestCompletionValueKindsReachScripts(t *testing.T) {
 func TestCompletionOutputIsPlainASCIILF(t *testing.T) {
 	for shell, script := range renderedCompletions(t) {
 		t.Run(shell, func(t *testing.T) {
-			for i := 0; i < len(script); i++ {
-				if script[i] >= 0x80 {
-					t.Fatalf("%s completion has a non-ASCII byte %#x at offset %d", shell, script[i], i)
-				}
-				if script[i] == '\r' {
-					t.Fatalf("%s completion has a CR at offset %d; output must be LF only", shell, i)
-				}
+			if err := goldentest.CheckASCII([]byte(script)); err != nil {
+				t.Fatalf("%s completion is not plain ASCII with LF line ends: %v", shell, err)
 			}
 			if !strings.HasSuffix(script, "\n") {
 				t.Errorf("%s completion does not end with a newline", shell)

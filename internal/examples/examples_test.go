@@ -65,6 +65,27 @@ func TestWriteCreatesSkipsForces(t *testing.T) {
 	}
 }
 
+// TestWriteRefusesASymbolicLink pins that a link where an example would go is an error with or
+// without force, and that the link's target is left as it was.
+func TestWriteRefusesASymbolicLink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(t.TempDir(), "elsewhere.yaml")
+	if err := os.WriteFile(target, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, "env.yaml")); err != nil {
+		t.Skipf("symbolic links are not available here: %v", err)
+	}
+	for _, force := range []bool{false, true} {
+		if _, _, err := Write(dir, force); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+			t.Errorf("force=%v: want an error naming the symbolic link, got %v", force, err)
+		}
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep" {
+		t.Errorf("the link's target must stay as it was, got %q", b)
+	}
+}
+
 func TestWriteMkdirError(t *testing.T) {
 	f := filepath.Join(t.TempDir(), "afile")
 	if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/goldentest"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
 
@@ -60,13 +61,8 @@ func TestRenderSubstitution(t *testing.T) {
 func TestRenderIsPureASCIINoCRLF(t *testing.T) {
 	out := Render(8090, "solmq-status")
 
-	if strings.Contains(out, "\r") {
-		t.Error("output contains a carriage return -- must be LF-only")
-	}
-	for i := 0; i < len(out); i++ {
-		if out[i] > 127 {
-			t.Fatalf("output contains a non-ASCII byte at offset %d: %q", i, out[i])
-		}
+	if err := goldentest.CheckASCII([]byte(out)); err != nil {
+		t.Fatalf("output must be plain ASCII with LF line ends: %v", err)
 	}
 	if !strings.HasSuffix(out, "\n") {
 		t.Error("output must end with a trailing newline")

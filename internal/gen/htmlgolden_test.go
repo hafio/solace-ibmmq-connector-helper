@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/goldentest"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
@@ -66,7 +67,7 @@ func TestGeneratorPageGoldenInSync(t *testing.T) {
 	}
 	t.Errorf("the golden embedded in %s is out of sync with testdata/golden/application.yml.\n"+
 		"Regenerate: go test ./internal/gen -run TestGeneratorPageGoldenInSync -update-html-golden\n%s",
-		generatorPagePath, lineDiff(want, got))
+		generatorPagePath, goldentest.Diff(got, want))
 }
 
 // goldenFindingsBlockRE captures the embedded expected-findings copy, the
@@ -140,7 +141,7 @@ func TestGeneratorPageFindingsGoldenInSync(t *testing.T) {
 	}
 	t.Errorf("the findings embedded in %s are out of sync with what gen.Validate reports for testdata/golden/specs.\n"+
 		"Regenerate: go test ./internal/gen -run TestGeneratorPageFindingsGoldenInSync -update-html-golden\n%s",
-		generatorPagePath, lineDiff(want, got))
+		generatorPagePath, goldentest.Diff(got, want))
 }
 
 // selfTestGotFRE captures selfTest()'s gotF assignment, the JS mirror of

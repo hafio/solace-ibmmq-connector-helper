@@ -1,10 +1,8 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,7 +11,7 @@ import (
 	"testing"
 	"text/template"
 
-	gdurunner "github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
 
@@ -80,60 +78,54 @@ func inNS(objs ...string) []string {
 	return out
 }
 
-// occupiedRunner is a kubectl whose namespace holds items (JSON objects, see occupant),
-// for the remove tests that read what a namespace holds before they delete it
-// (nsgate.Read: `api-resources`, then a `get` whose go-template prints the metadata of
-// every listed object). It answers the template by executing the one the caller sent
-// over the items, as kubectl does, a `auth can-i` with yes, and everything else with
-// nothing, and records every call.
-type occupiedRunner struct {
-	noAttach
-	calls []fakeCall
-	items []string
-}
-
-func (o *occupiedRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ io.Writer) error {
-	o.calls = append(o.calls, fakeCall{argv: c.Argv, stdin: string(c.Stdin), env: c.Env})
-	for _, a := range c.Argv {
-		if tpl, ok := strings.CutPrefix(a, "go-template="); ok {
-			return o.list(stdout, tpl)
+// occupiedFake is a kubectl whose namespace holds items (JSON objects, see occupant), for
+// the remove tests that read what a namespace holds before they delete it (nsgate.Read:
+// `api-resources`, then a `get` whose go-template prints the metadata of every listed
+// object). It answers the template by executing the one the caller sent over the items, as
+// kubectl does, a `auth can-i` with yes, and everything else with nothing, and records
+// every call. It refuses Attach.
+func occupiedFake(items ...string) *runnertest.Fake {
+	rest := defaultScript(nil)
+	return &runnertest.Fake{NoAttach: true, Script: func(n int, c runnertest.Call) runnertest.Reply {
+		for _, a := range c.Argv {
+			if tpl, ok := strings.CutPrefix(a, "go-template="); ok {
+				out, err := listItems(items, tpl)
+				return runnertest.Reply{Stdout: out, Err: err}
+			}
 		}
-	}
-	if containsToken(c.Argv, "api-resources") {
-		scriptOut(stdout, "configmaps\ndeployments.apps\npersistentvolumeclaims\nsecrets\nservices\n")
-		return nil
-	}
-	scriptOut(stdout, strings.TrimPrefix(defaultAnswer(c.Argv), "out"))
-	return nil
+		if containsToken(c.Argv, "api-resources") {
+			return runnertest.Reply{Stdout: "configmaps\ndeployments.apps\npersistentvolumeclaims\nsecrets\nservices\n"}
+		}
+		return rest(n, c)
+	}}
 }
 
-// list executes tpl over the List document of the items, with missing keys left to the
+// listItems executes tpl over the List document of the items, with missing keys left to the
 // template, which is how kubectl runs --allow-missing-template-keys.
-func (o *occupiedRunner) list(stdout io.Writer, tpl string) error {
+func listItems(items []string, tpl string) (string, error) {
 	var doc map[string]interface{}
-	if err := json.Unmarshal([]byte(`{"apiVersion":"v1","kind":"List","items":[`+strings.Join(o.items, ",")+`]}`), &doc); err != nil {
-		return err
+	if err := json.Unmarshal([]byte(`{"apiVersion":"v1","kind":"List","items":[`+strings.Join(items, ",")+`]}`), &doc); err != nil {
+		return "", err
 	}
 	t, err := template.New("list").Option("missingkey=default").Parse(tpl)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var sb strings.Builder
 	if err := t.Execute(&sb, doc); err != nil {
-		return err
+		return "", err
 	}
-	scriptOut(stdout, sb.String())
-	return nil
+	return sb.String(), nil
 }
 
-// ran reports whether any call began with prefix.
-func (o *occupiedRunner) ran(prefix ...string) bool {
-	return slices.ContainsFunc(o.calls, func(c fakeCall) bool {
-		return len(c.argv) >= len(prefix) && reflect.DeepEqual(c.argv[:len(prefix)], prefix)
+// ranPrefix reports whether any call began with prefix.
+func ranPrefix(calls []runnertest.Call, prefix ...string) bool {
+	return slices.ContainsFunc(calls, func(c runnertest.Call) bool {
+		return len(c.Argv) >= len(prefix) && reflect.DeepEqual(c.Argv[:len(prefix)], prefix)
 	})
 }
 
-// occupant is one object of the namespace occupiedRunner lists: a core (v1) object of
+// occupant is one object of the namespace occupiedFake lists: a core (v1) object of
 // kind with name, as `kubectl get -o json` would show it.
 func occupant(kind, name string) string {
 	return fmt.Sprintf(`{"apiVersion":"v1","kind":%q,"metadata":{"name":%q,"uid":"uid-%s"}}`, kind, name, name)
@@ -208,23 +200,23 @@ func TestRemoveKubernetesDeletesTheLibsVolumeAfterItsClaim(t *testing.T) {
 		"delete secrets -n solace-connectors",
 		"delete persistentvolumes --all-namespaces",
 	}
-	if got := canIAsked(f.calls); len(got) < len(probes) || !reflect.DeepEqual(got[:len(probes)], probes) {
+	if got := canIAsked(f.Calls()); len(got) < len(probes) || !reflect.DeepEqual(got[:len(probes)], probes) {
 		t.Errorf("remove asked %v, want %v first", got, probes)
 	}
-	if len(f.calls) <= len(probes) {
-		t.Fatalf("no delete after the probes: %+v", f.calls)
+	if len(f.Calls()) <= len(probes) {
+		t.Fatalf("no delete after the probes: %+v", f.Calls())
 	}
-	del := f.calls[len(probes)]
-	if want := []string{"kubectl", "delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}; !reflect.DeepEqual(del.argv, want) {
-		t.Fatalf("call %d = %v, want %v", len(probes), del.argv, want)
+	del := f.Calls()[len(probes)]
+	if want := []string{"kubectl", "delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}; !reflect.DeepEqual(del.Argv, want) {
+		t.Fatalf("call %d = %v, want %v", len(probes), del.Argv, want)
 	}
 	want := slices.Concat(
 		inNS("Deployment/solmq-connector", "PersistentVolumeClaim/solmq-connector-libs"),
 		[]string{"PersistentVolume/" + spec.LibsPVName("solace-connectors", "solmq-connector-libs")},
 		inNS("Secret/solmq-connector-config"),
 	)
-	if got := teardownObjects(del.stdin); !reflect.DeepEqual(got, want) {
-		t.Errorf("the teardown deletes %v, want %v:\n%s", got, want, del.stdin)
+	if got := teardownObjects(string(del.Stdin)); !reflect.DeepEqual(got, want) {
+		t.Errorf("the teardown deletes %v, want %v:\n%s", got, want, del.Stdin)
 	}
 }
 
@@ -245,20 +237,20 @@ func TestRemoveKubernetesSparesAnOperatorSecretWithADerivedName(t *testing.T) {
 		t.Run(c.key, func(t *testing.T) {
 			dir := t.TempDir()
 			write(t, dir, "env.yaml", c.material+kubeEnv+"  secrets:\n    "+c.key+":\n      existing: "+c.existing+"\n")
-			q := &occupiedRunner{items: []string{occupant("Secret", c.existing)}}
+			q := occupiedFake(occupant("Secret", c.existing))
 			code, stderr := runKube(t, testApp(q), filepath.Join(dir, "env.yaml"), "remove", noPromptFlagName, deleteNamespaceFlagName)
 			if code != 0 {
 				t.Fatalf("exit=%d, want 0\n%s", code, stderr)
 			}
 			// probes, delete, the two reads of the listing -- and nothing after them.
-			if len(q.calls) != removeProbes+3 {
-				t.Fatalf("want %d calls, got %d: %+v", removeProbes+3, len(q.calls), q.calls)
+			if len(q.Calls()) != removeProbes+3 {
+				t.Fatalf("want %d calls, got %d: %+v", removeProbes+3, len(q.Calls()), q.Calls())
 			}
-			if got, want := canIAsked(q.calls), []string{"delete deployments -n solace-connectors", "delete secrets -n solace-connectors"}; !reflect.DeepEqual(got, want) {
+			if got, want := canIAsked(q.Calls()), []string{"delete deployments -n solace-connectors", "delete secrets -n solace-connectors"}; !reflect.DeepEqual(got, want) {
 				t.Errorf("only the config Secret is a Secret to delete, so probes %v, want %v", got, want)
 			}
-			if got := teardownObjects(q.calls[removeProbes].stdin); !reflect.DeepEqual(got, kubeTeardownObjects) {
-				t.Errorf("the teardown deletes %v, want %v:\n%s", got, kubeTeardownObjects, q.calls[removeProbes].stdin)
+			if got := teardownObjects(string(q.Calls()[removeProbes].Stdin)); !reflect.DeepEqual(got, kubeTeardownObjects) {
+				t.Errorf("the teardown deletes %v, want %v:\n%s", got, kubeTeardownObjects, string(q.Calls()[removeProbes].Stdin))
 			}
 			for _, w := range []string{"secret/" + c.existing, "was left in place: it still holds"} {
 				if !strings.Contains(stderr, w) {
@@ -275,15 +267,15 @@ func TestRemoveKubernetesSparesAnOperatorSecretWithADerivedName(t *testing.T) {
 func TestRemoveKubernetesSparesAnOperatorSecretOnTheConfigName(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", kubeEnv+"  secrets:\n    credentials:\n      existing: solmq-connector-config\n")
-	q := &occupiedRunner{items: []string{occupant("Secret", "solmq-connector-config")}}
+	q := occupiedFake(occupant("Secret", "solmq-connector-config"))
 	code, stderr := runKube(t, testApp(q), filepath.Join(dir, "env.yaml"), "remove", noPromptFlagName, deleteNamespaceFlagName)
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0\n%s", code, stderr)
 	}
-	if got, want := canIAsked(q.calls), []string{"delete deployments -n solace-connectors"}; !reflect.DeepEqual(got, want) {
+	if got, want := canIAsked(q.Calls()), []string{"delete deployments -n solace-connectors"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("probes = %v, want %v", got, want)
 	}
-	if got, want := teardownObjects(q.calls[1].stdin), inNS("Deployment/solmq-connector"); !reflect.DeepEqual(got, want) {
+	if got, want := teardownObjects(string(q.Calls()[1].Stdin)), inNS("Deployment/solmq-connector"); !reflect.DeepEqual(got, want) {
 		t.Errorf("the teardown deletes %v, want %v", got, want)
 	}
 	if !strings.Contains(stderr, "secret/solmq-connector-config") || !strings.Contains(stderr, "was left in place: it still holds") {
@@ -311,8 +303,8 @@ func TestRemoveKubernetesNeedsTheNamespace(t *testing.T) {
 			if asked.Len() != 0 {
 				t.Errorf("the refusal comes before the question, but it was asked: %q", asked.String())
 			}
-			if len(f.calls) != 0 {
-				t.Errorf("nothing may run, got %+v", f.calls)
+			if len(f.Calls()) != 0 {
+				t.Errorf("nothing may run, got %+v", f.Calls())
 			}
 		})
 	}
@@ -335,8 +327,8 @@ func TestRemoveKubernetesRefusesANameTheManifestCannotHold(t *testing.T) {
 		if code != 2 || !strings.Contains(stderr, "[fail] remove kubernetes: kubernetes: Service: name: must be a DNS label that starts with a letter") {
 			t.Errorf("%v: exit=%d, want 2 with the module's Service name rule:\n%s", args, code, stderr)
 		}
-		if len(f.calls) != 0 || asked.Len() != 0 {
-			t.Errorf("%v: nothing may run or be asked, got calls %+v and question %q", args, f.calls, asked.String())
+		if len(f.Calls()) != 0 || asked.Len() != 0 {
+			t.Errorf("%v: nothing may run or be asked, got calls %+v and question %q", args, f.Calls(), asked.String())
 		}
 	}
 }
@@ -377,8 +369,8 @@ func TestRemoveRefusesAnUnsafeInstanceName(t *testing.T) {
 			if code != 2 || !strings.Contains(stderr, c.want+" is not a valid DNS-1123 label") {
 				t.Errorf("exit=%d, want 2 naming %s:\n%s", code, c.want, stderr)
 			}
-			if len(f.calls) != 0 {
-				t.Errorf("nothing may run, got %+v", f.calls)
+			if len(f.Calls()) != 0 {
+				t.Errorf("nothing may run, got %+v", f.Calls())
 			}
 			if _, err := os.Stat(outside); err != nil {
 				t.Errorf("a file outside the quadlet directory was touched: %v", err)
@@ -404,8 +396,8 @@ func TestRemoveDockerRefusesAnUnsafeProjectName(t *testing.T) {
 			if want := "docker.projectName \"" + project + "\" is not a compose project name"; code != 2 || !strings.Contains(stderr, want) {
 				t.Errorf("exit=%d, want 2 with %q:\n%s", code, want, stderr)
 			}
-			if asked.Len() != 0 || len(f.calls) != 0 {
-				t.Errorf("nothing may be asked or run, asked %q, ran %+v", asked.String(), f.calls)
+			if asked.Len() != 0 || len(f.Calls()) != 0 {
+				t.Errorf("nothing may be asked or run, asked %q, ran %+v", asked.String(), f.Calls())
 			}
 		})
 	}
@@ -437,8 +429,8 @@ func TestInstanceVerbsRefuseAFlagShapedName(t *testing.T) {
 				if code != 2 || !strings.Contains(stderr, c.want+" is not a valid DNS-1123 label") {
 					t.Errorf("exit=%d, want 2 naming %s:\n%s", code, c.want, stderr)
 				}
-				if len(f.calls) != 0 {
-					t.Errorf("nothing may run, got %+v", f.calls)
+				if len(f.Calls()) != 0 {
+					t.Errorf("nothing may run, got %+v", f.Calls())
 				}
 			})
 		}
@@ -477,18 +469,18 @@ func TestRemoveNamespaceGate(t *testing.T) {
 			[]string{"[warn] namespace " + ns + " was left in place, since it could not be asked about", "pass --no-prompt --delete-namespace instead"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			q := &occupiedRunner{}
+			q := occupiedFake()
 			a := testApp(q)
 			asked := withPrompter(&a, c.terminal, c.input)
 			code, stderr := runKube(t, a, kubeFixture(t, kubeEnv), append([]string{"remove"}, c.args...)...)
 			if code != 0 {
 				t.Fatalf("exit=%d, want 0\n%s", code, stderr)
 			}
-			if len(q.calls) != c.wantCalls {
-				t.Errorf("want %d calls, got %d: %+v", c.wantCalls, len(q.calls), q.calls)
+			if len(q.Calls()) != c.wantCalls {
+				t.Errorf("want %d calls, got %d: %+v", c.wantCalls, len(q.Calls()), q.Calls())
 			}
-			if got := q.ran(deleteNS...); got != c.wantGone {
-				t.Errorf("namespace delete ran = %v, want %v: %+v", got, c.wantGone, q.calls)
+			if got := ranPrefix(q.Calls(), deleteNS...); got != c.wantGone {
+				t.Errorf("namespace delete ran = %v, want %v: %+v", got, c.wantGone, q.Calls())
 			}
 			for _, w := range c.want {
 				if !strings.Contains(stderr, w) {
@@ -513,12 +505,12 @@ func TestRemoveDeleteNamespaceOffKubernetesIsRefused(t *testing.T) {
 	stderr := captureStderr(t, func() {
 		code = dispatch([]string{"remove", "--platform", "docker", noPromptFlagName, deleteNamespaceFlagName, "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 	})
-	if code != 2 || len(f.calls) != 0 || !strings.Contains(stderr, deleteNamespaceFlagName+" has no effect on a docker remove") {
-		t.Errorf("exit=%d, calls=%+v, want 2 naming the flag with nothing run:\n%s", code, f.calls, stderr)
+	if code != 2 || len(f.Calls()) != 0 || !strings.Contains(stderr, deleteNamespaceFlagName+" has no effect on a docker remove") {
+		t.Errorf("exit=%d, calls=%+v, want 2 naming the flag with nothing run:\n%s", code, f.Calls(), stderr)
 	}
 	// And deploy has no such flag at all.
-	if code := dispatch([]string{"deploy", "--platform", "docker", deleteNamespaceFlagName, "-e", filepath.Join(dir, "env.yaml")}, testApp(f)); code != 2 || len(f.calls) != 0 {
-		t.Errorf("deploy %s: exit=%d, calls=%+v, want 2 with nothing run", deleteNamespaceFlagName, code, f.calls)
+	if code := dispatch([]string{"deploy", "--platform", "docker", deleteNamespaceFlagName, "-e", filepath.Join(dir, "env.yaml")}, testApp(f)); code != 2 || len(f.Calls()) != 0 {
+		t.Errorf("deploy %s: exit=%d, calls=%+v, want 2 with nothing run", deleteNamespaceFlagName, code, f.Calls())
 	}
 }
 
@@ -533,14 +525,14 @@ func TestRemoveDockerComposeDownCarriesTheProject(t *testing.T) {
 	stderr := captureStderr(t, func() {
 		code = dispatch([]string{"remove", "--platform", "docker", noPromptFlagName, "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 	})
-	if code != 0 || len(f.calls) != 2 {
-		t.Fatalf("exit=%d, calls=%+v\n%s", code, f.calls, stderr)
+	if code != 0 || len(f.Calls()) != 2 {
+		t.Fatalf("exit=%d, calls=%+v\n%s", code, f.Calls(), stderr)
 	}
-	if want := []string{"docker", "compose", "-f", "-", "-p", "my-project", "--project-directory", dir, "down"}; !reflect.DeepEqual(f.calls[1].argv, want) {
-		t.Errorf("down argv = %v, want %v", f.calls[1].argv, want)
+	if want := []string{"docker", "compose", "-f", "-", "-p", "my-project", "--project-directory", dir, "down"}; !reflect.DeepEqual(f.Calls()[1].Argv, want) {
+		t.Errorf("down argv = %v, want %v", f.Calls()[1].Argv, want)
 	}
 	const file = "name: \"my-project\"\nservices:\n  \"solmq-conn\":\n    image: \"scratch\"\n    container_name: \"solmq-conn\"\n"
-	if f.calls[1].stdin != file || len(f.calls[1].env) != 0 {
-		t.Errorf("down read %q with env %v, want %q and no environment", f.calls[1].stdin, f.calls[1].env, file)
+	if string(f.Calls()[1].Stdin) != file || len(f.Calls()[1].Env) != 0 {
+		t.Errorf("down read %q with env %v, want %q and no environment", string(f.Calls()[1].Stdin), f.Calls()[1].Env, file)
 	}
 }

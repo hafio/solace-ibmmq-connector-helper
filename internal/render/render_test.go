@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/goldentest"
 	"gopkg.in/yaml.v3"
 
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/consolidate"
@@ -260,32 +261,8 @@ logging:
 func TestApplicationRichExact(t *testing.T) {
 	out := Application(buildRich(t))
 	if out != richApplicationWant {
-		t.Errorf("Application mismatch\n%s", lineDiff(richApplicationWant, out))
+		t.Errorf("Application mismatch\n%s", goldentest.Diff(out, richApplicationWant))
 	}
-}
-
-// lineDiff returns a compact first-divergence report for two multi-line
-// strings (pattern: internal/gen/golden_test.go:369).
-func lineDiff(want, got string) string {
-	wl := strings.Split(want, "\n")
-	gl := strings.Split(got, "\n")
-	n := len(wl)
-	if len(gl) > n {
-		n = len(gl)
-	}
-	for i := 0; i < n; i++ {
-		var wv, gv string
-		if i < len(wl) {
-			wv = wl[i]
-		}
-		if i < len(gl) {
-			gv = gl[i]
-		}
-		if wv != gv {
-			return fmt.Sprintf("first diff at line %d:\n  want: %q\n  got:  %q", i+1, wv, gv)
-		}
-	}
-	return "(strings differ only in length/trailing content)"
 }
 
 // renderedTransform is the part of a rendered transform block the connector

@@ -5,7 +5,7 @@
 // status of, or read the logs of those by shelling out to kubectl/oc, docker, or
 // podman/systemctl.
 //
-//	solmq-conn-util generate [config] [--platform kubernetes|docker|podman] [-e env.yaml] [-o out]
+//	solmq-conn-util generate [config] [--no-prompt] [--platform kubernetes|docker|podman] [-e env.yaml] [-o out]
 //	solmq-conn-util deploy   [--no-prompt] [--platform kubernetes|docker|podman] [-e env.yaml]
 //	solmq-conn-util remove   [--no-prompt] [--platform kubernetes|docker|podman] [-e env.yaml]
 //	solmq-conn-util status   <container|application|all> [-d] [-w] [--all] [--output table|json] [--install] [--platform kubernetes|docker|podman] [-e env.yaml]
@@ -32,6 +32,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/hafio/go-deploy-utility/abbrev"
+	"github.com/hafio/go-deploy-utility/atomicfile"
 	"github.com/hafio/go-deploy-utility/confirm"
 	"github.com/hafio/go-deploy-utility/containerart/quadlet"
 	"github.com/hafio/go-deploy-utility/containercli"
@@ -420,7 +421,7 @@ func wantList(names []string) string {
 // cliVerbs -- kubernetes/docker/podman are no longer positional, see
 // platformGenerators) to its renderer, so runGenerate's accepted set can
 // never drift from the model -- see TestDispatchHandlersMatchModel.
-var genTargets = map[string]func(a app, envPath, out string) int{
+var genTargets = map[string]func(a app, envPath, out string, noPrompt bool) int{
 	tgtConfig: genConfig,
 }
 
@@ -428,7 +429,7 @@ var genTargets = map[string]func(a app, envPath, out string) int{
 // falls back to when no positional target is given: the resolved platform's
 // artifacts instead of application.yml. Gated against platformNames by
 // TestPlatformMapsCoverThreeNames.
-var platformGenerators = map[string]func(a app, envPath, out string) int{
+var platformGenerators = map[string]func(a app, envPath, out string, noPrompt bool) int{
 	tgtKubernetes: genKubernetes,
 	tgtDocker:     genDocker,
 	tgtPodman:     genPodman,
@@ -444,6 +445,7 @@ func runGenerate(args []string, a app) int {
 	fs := verbFlagSet("generate")
 	env := envFlag(fs)
 	out := outFlag(fs)
+	noPrompt := noPromptFlag(fs)
 	platform := platformFlag(fs)
 	pos, err := collectFlagsAndDirs(fs, args)
 	if err != nil {
@@ -457,7 +459,7 @@ func runGenerate(args []string, a app) int {
 			if len(pos) > 1 {
 				return a.usageMsg("generate", "unexpected argument %q after %s", pos[1], pos[0])
 			}
-			return genConfig(a, *env, *out)
+			return genConfig(a, *env, *out, *noPrompt)
 		case contains(platformNames, pos[0]):
 			return a.usagePage("generate", "%q is no longer a positional target; pass --platform %s instead", pos[0], pos[0])
 		default:
@@ -475,10 +477,10 @@ func runGenerate(args []string, a app) int {
 	if perr != nil {
 		return a.failUsage("generate", perr)
 	}
-	return platformGenerators[platformName](a, *env, *out)
+	return platformGenerators[platformName](a, *env, *out, *noPrompt)
 }
 
-func genConfig(a app, envPath, out string) int {
+func genConfig(a app, envPath, out string, noPrompt bool) int {
 	if out != "" {
 		a.progress().Step("env file: %s", envPath)
 	}
@@ -491,10 +493,10 @@ func genConfig(a app, envPath, out string) int {
 	if len(errs) > 0 {
 		return a.failUsage("generate config", issueErr(errs)) // config: stop at the first error
 	}
-	return a.emit("generate config", out, doc)
+	return a.emit("generate config", out, doc, noPrompt)
 }
 
-func genKubernetes(a app, envPath, out string) int {
+func genKubernetes(a app, envPath, out string, noPrompt bool) int {
 	req, _, envDir, err := loadEnv(envPath)
 	if err != nil {
 		return a.failUsage("generate kubernetes", err)
@@ -504,10 +506,10 @@ func genKubernetes(a app, envPath, out string) int {
 	if len(errs) > 0 {
 		return a.failUsage("generate kubernetes", issueErr(errs))
 	}
-	return a.emit("generate kubernetes", out, manifest)
+	return a.emit("generate kubernetes", out, manifest, noPrompt)
 }
 
-func genDocker(a app, envPath, out string) int {
+func genDocker(a app, envPath, out string, noPrompt bool) int {
 	req, _, envDir, err := loadEnv(envPath)
 	if err != nil {
 		return a.failUsage("generate docker", err)
@@ -517,10 +519,10 @@ func genDocker(a app, envPath, out string) int {
 	if len(errs) > 0 {
 		return a.failUsage("generate docker", issueErr(errs))
 	}
-	return a.emit("generate docker", out, plan.Compose)
+	return a.emit("generate docker", out, plan.Compose, noPrompt)
 }
 
-func genPodman(a app, envPath, out string) int {
+func genPodman(a app, envPath, out string, noPrompt bool) int {
 	req, _, envDir, err := loadEnv(envPath)
 	if err != nil {
 		return a.failUsage("generate podman", err)
@@ -530,7 +532,7 @@ func genPodman(a app, envPath, out string) int {
 	if len(errs) > 0 {
 		return a.failUsage("generate podman", issueErr(errs))
 	}
-	return a.emit("generate podman", out, plan.Unit.Content)
+	return a.emit("generate podman", out, plan.Unit.Content, noPrompt)
 }
 
 // ---- deploy / remove ---------------------------------------------------------
@@ -1071,7 +1073,9 @@ func podmanDeploy(sc runner.QuadletScope, plan gen.PodmanPlan, p *spec.Podman, r
 	// unit runs (verify), and only then are the secrets stored (store).
 	write := func() error {
 		if unitChanged {
-			return runner.WriteFile(unitPath, plan.Unit.Content, 0o644)
+			if err := atomicfile.Install(unitPath, []byte(plan.Unit.Content), quadlet.FileMode); err != nil {
+				return fmt.Errorf("writing the quadlet unit %s: %w", unitPath, err)
+			}
 		}
 		return nil
 	}
@@ -1757,7 +1761,7 @@ func runAutoComplete(args []string, a app) int {
 	if len(pos) > 1 {
 		return a.usageMsg("auto-complete", "unexpected argument %q (it takes one shell)", pos[1])
 	}
-	return a.emit("", "", h())
+	return a.emit("", "", h(), false)
 }
 
 // ---- shared flags + loading --------------------------------------------------
@@ -1778,7 +1782,8 @@ func outFlag(fs *flag.FlagSet) *string {
 	return o
 }
 
-// noPromptFlag registers the --no-prompt skip of remove and deploy.
+// noPromptFlag registers the --no-prompt skip of generate, remove and deploy. On generate it
+// approves replacing an existing -o file (confirmOverwrite).
 //
 // On remove it answers the teardown confirmation; it no longer deletes a namespace
 // (that takes --delete-namespace as well). On deploy it approves restarting
@@ -1786,7 +1791,7 @@ func outFlag(fs *flag.FlagSet) *string {
 // secrets changed (confirmRedeploy). Kubernetes asks nothing on deploy, so the flag
 // is accepted there and ignored, as it is on every platform a command takes it on.
 func noPromptFlag(fs *flag.FlagSet) *bool {
-	return fs.Bool("no-prompt", false, "approve without asking (remove: the teardown; deploy: restarting a changed service; ignored where nothing is asked)")
+	return fs.Bool("no-prompt", false, "approve without asking (generate: replacing an existing -o file; remove: the teardown; deploy: restarting a changed service; ignored where nothing is asked)")
 }
 
 // deleteNamespaceFlag registers remove's --delete-namespace: with --no-prompt it
@@ -1805,6 +1810,14 @@ func deleteNamespaceFlag(fs *flag.FlagSet) *bool {
 func confirmRedeploy(p *confirm.Prompter, noPrompt bool, what string) (bool, error) {
 	return p.Confirm(fmt.Sprintf("deploy: %s -- continue? [y/N] ", what), confirm.Lenient,
 		noPrompt, "the redeploy", "pass "+noPromptFlagName)
+}
+
+// confirmOverwrite asks before generate -o replaces an existing file, through the same prompter
+// and non-TTY refusal as confirmRedeploy. "y"/"yes" proceeds; anything else declines. With
+// noPrompt it approves without asking; a non-TTY with no flag is an error naming --no-prompt.
+func confirmOverwrite(p *confirm.Prompter, noPrompt bool, path string) (bool, error) {
+	return p.Confirm(fmt.Sprintf("generate: %s exists and will be replaced -- continue? [y/N] ", path), confirm.Lenient,
+		noPrompt, "the overwrite", "pass "+noPromptFlagName)
 }
 
 // confirmRemove asks once before anything is torn down, through the same

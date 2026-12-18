@@ -1,10 +1,8 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -16,7 +14,8 @@ import (
 
 	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/podman"
-	gdurunner "github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/podman/podmantest"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/runner"
@@ -299,7 +298,7 @@ func TestPodmanReader(t *testing.T) {
 	}
 }
 
-// hostInfoJSON is the host section of `podman info`, as liveRunner returns it.
+// hostInfoJSON is the host section of `podman info`, as liveFake returns it.
 func hostInfoJSON(cpus int, controllers ...string) string {
 	quoted := make([]string, len(controllers))
 	for i, c := range controllers {
@@ -308,12 +307,12 @@ func hostInfoJSON(cpus int, controllers ...string) string {
 	return fmt.Sprintf(`{"cgroupControllers":[%s],"cpus":%d}`, strings.Join(quoted, ","), cpus)
 }
 
-// liveRunner answers the three podman calls a deploy or validate makes about
-// the host -- the preflight `info`, `info --format {{json .Host}}` and
-// `version` -- and records every argv. Anything else succeeds with no output.
-type liveRunner struct {
-	noAttach
-	calls      [][]string
+// liveFake answers the three podman calls a deploy or validate makes about the host -- the
+// preflight `info`, `info --format {{json .Host}}` and `version` -- and records every call
+// (the embedded Fake does). Anything else succeeds with "out". A test sets the fields before
+// it runs the code under test, or after it builds the fake: the script reads them per call.
+type liveFake struct {
+	runnertest.Fake
 	host       string
 	hostErr    error
 	version    string
@@ -321,25 +320,49 @@ type liveRunner struct {
 	infoErr    error // fails the engine check, the plain `podman info`
 }
 
-func (l *liveRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ io.Writer) error {
-	l.calls = append(l.calls, c.Argv)
-	switch {
-	case slices.Contains(c.Argv, "--format") && slices.Contains(c.Argv, "info"):
-		scriptOut(stdout, l.host)
-		return l.hostErr
-	case slices.Contains(c.Argv, "version"):
-		scriptOut(stdout, l.version)
-		return l.versionErr
-	case slices.Contains(c.Argv, "info") && l.infoErr != nil:
-		return l.infoErr
+// newLive wires l's script and refuses Attach, and returns l.
+func newLive(l *liveFake) *liveFake {
+	l.Script = l.script()
+	l.NoAttach = true
+	return l
+}
+
+// script answers by what each command is, behind defaultScript. A plain version goes
+// through podmantest.Version; a version the test left empty, that is "unknown" or that
+// fails is this fake's own rule.
+func (l *liveFake) script() runnertest.Script {
+	own := func(_ int, c runnertest.Call) runnertest.Reply {
+		switch {
+		case slices.Contains(c.Argv, "--format") && slices.Contains(c.Argv, "info"):
+			return runnertest.Reply{Stdout: l.host, Err: l.hostErr}
+		case slices.Contains(c.Argv, "version"):
+			return runnertest.Reply{Stdout: l.version, Err: l.versionErr}
+		case slices.Contains(c.Argv, "info") && l.infoErr != nil:
+			return runnertest.Reply{Err: l.infoErr}
+		}
+		return runnertest.Reply{Stdout: "out"}
 	}
-	scriptOut(stdout, "out")
-	return nil
+	return func(n int, c runnertest.Call) runnertest.Reply {
+		rest := defaultScript(own)
+		if l.versionErr == nil && l.version != "" && l.version != "unknown" {
+			rest = podmantest.Version(rest, l.version)
+		}
+		return rest(n, c)
+	}
+}
+
+// argvs is the argv of every recorded call.
+func (l *liveFake) argvs() [][]string {
+	var out [][]string
+	for _, c := range l.Calls() {
+		out = append(out, c.Argv)
+	}
+	return out
 }
 
 // liveClient is the podman client of the tests below, built over l with no output
 // kept, as the deploy and validate paths build theirs (newPodman).
-func liveClient(t *testing.T, l *liveRunner) *podman.Client {
+func liveClient(t *testing.T, l *liveFake) *podman.Client {
 	t.Helper()
 	pc, err := newPodman(l, &spec.Podman{}, runner.QuadletScope{}, nil)
 	if err != nil {
@@ -429,32 +452,32 @@ func TestPodmanLiveChecks(t *testing.T) {
 	rootless := runner.QuadletScope{UserMode: true}
 
 	t.Run("nothing asked, nothing run", func(t *testing.T) {
-		l := &liveRunner{}
+		l := newLive(&liveFake{})
 		errs, warns := podmanLiveChecks(liveClient(t, l), &spec.Podman{}, nil, rootless, true)
-		if len(errs)+len(warns) != 0 || len(l.calls) != 0 {
-			t.Errorf("errs=%v warns=%v calls=%v", errs, warns, l.calls)
+		if len(errs)+len(warns) != 0 || len(l.argvs()) != 0 {
+			t.Errorf("errs=%v warns=%v calls=%v", errs, warns, l.argvs())
 		}
 	})
 	t.Run("resources run one info", func(t *testing.T) {
-		l := &liveRunner{host: hostInfoJSON(4, "cpu", "memory")}
+		l := newLive(&liveFake{host: hostInfoJSON(4, "cpu", "memory")})
 		p := &spec.Podman{Resources: podmanRes("1", "0", "1g")}
 		errs, warns := podmanLiveChecks(liveClient(t, l), p, nil, rootless, false)
 		if len(warns) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "podman.resources.cpuset needs the cpuset cgroup controller") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
-		if len(l.calls) != 1 || !slices.Equal(l.calls[0], infoArgv) {
-			t.Errorf("calls = %v, want one %v", l.calls, infoArgv)
+		if len(l.argvs()) != 1 || !slices.Equal(l.argvs()[0], infoArgv) {
+			t.Errorf("calls = %v, want one %v", l.argvs(), infoArgv)
 		}
 	})
 	t.Run("rootful skips the controllers", func(t *testing.T) {
-		l := &liveRunner{host: hostInfoJSON(4)}
+		l := newLive(&liveFake{host: hostInfoJSON(4)})
 		p := &spec.Podman{Resources: podmanRes("", "", "1g")}
 		if errs, warns := podmanLiveChecks(liveClient(t, l), p, nil, runner.QuadletScope{}, false); len(errs)+len(warns) != 0 {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
 	})
 	t.Run("an unreadable host is a warning", func(t *testing.T) {
-		l := &liveRunner{hostErr: fmt.Errorf("exit status 125")}
+		l := newLive(&liveFake{hostErr: fmt.Errorf("exit status 125")})
 		p := &spec.Podman{Resources: podmanRes("", "", "1g")}
 		errs, warns := podmanLiveChecks(liveClient(t, l), p, nil, rootless, false)
 		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "podman.resources was not checked against this host: podman info: ") || !strings.Contains(warns[0], "exit status 125") {
@@ -462,17 +485,17 @@ func TestPodmanLiveChecks(t *testing.T) {
 		}
 	})
 	t.Run("extraHosts below the floor is an error when validating", func(t *testing.T) {
-		l := &liveRunner{version: "5.2.1"}
+		l := newLive(&liveFake{version: "5.2.1"})
 		errs, warns := podmanLiveChecks(liveClient(t, l), &spec.Podman{}, hosts, rootless, true)
 		if len(warns) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "extraHosts: podman 5.2 is older than 5.3: a unit written for 5.3 may not load on this host; upgrade podman to 5.3 or newer; or remove extraHosts") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
-		if len(l.calls) != 1 || !slices.Equal(l.calls[0], versionArgv) {
-			t.Errorf("one version call answers for every entry, got %v", l.calls)
+		if len(l.argvs()) != 1 || !slices.Equal(l.argvs()[0], versionArgv) {
+			t.Errorf("one version call answers for every entry, got %v", l.argvs())
 		}
 	})
 	t.Run("extraHosts below the floor is a warning on deploy", func(t *testing.T) {
-		l := &liveRunner{version: "4.9.4-rhel"}
+		l := newLive(&liveFake{version: "4.9.4-rhel"})
 		errs, warns := podmanLiveChecks(liveClient(t, l), &spec.Podman{}, hosts, rootless, false)
 		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "extraHosts: podman 4.9 is older than 5.3") || !strings.Contains(warns[0], "The deploy goes on") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
@@ -480,21 +503,21 @@ func TestPodmanLiveChecks(t *testing.T) {
 	})
 	t.Run("extraHosts from the floor passes", func(t *testing.T) {
 		for _, v := range []string{"5.3.0", "v5.8.2", "6.0.0-rc1"} {
-			l := &liveRunner{version: v}
+			l := newLive(&liveFake{version: v})
 			if errs, warns := podmanLiveChecks(liveClient(t, l), &spec.Podman{}, hosts, rootless, true); len(errs)+len(warns) != 0 {
 				t.Errorf("version %q: errs=%v warns=%v", v, errs, warns)
 			}
 		}
 	})
 	t.Run("an unreadable version is a warning", func(t *testing.T) {
-		l := &liveRunner{versionErr: fmt.Errorf("exit status 1")}
+		l := newLive(&liveFake{versionErr: fmt.Errorf("exit status 1")})
 		errs, warns := podmanLiveChecks(liveClient(t, l), &spec.Podman{}, hosts, rootless, true)
 		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "extraHosts was not checked against this host's podman (the unit's AddHost= needs podman 5.3): podman version: exit status 1") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
 		}
 	})
 	t.Run("a version that cannot be told is a warning", func(t *testing.T) {
-		l := &liveRunner{version: "unknown"}
+		l := newLive(&liveFake{version: "unknown"})
 		errs, warns := podmanLiveChecks(liveClient(t, l), &spec.Podman{}, hosts, rootless, true)
 		if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "extraHosts was not checked against this host's podman (the unit's AddHost= needs podman 5.3): podman: the podman version could not be read") {
 			t.Errorf("errs=%v warns=%v", errs, warns)
@@ -519,12 +542,12 @@ func podmanLiveEnv(t *testing.T, top, podmanKeys string) string {
 func TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite(t *testing.T) {
 	for _, c := range []struct {
 		name, top, keys string
-		l               *liveRunner
+		l               *liveFake
 		want            string
 		probe           []string
 	}{
 		{"memory controller missing", "", "  resources:\n    memory: 1g\n",
-			&liveRunner{host: hostInfoJSON(4, "cpu", "pids")},
+			newLive(&liveFake{host: hostInfoJSON(4, "cpu", "pids")}),
 			"podman.resources.memory needs the memory cgroup controller", []string{"podman", "info", "--format", "{{json .Host}}"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -538,8 +561,8 @@ func TestDeployPodmanRefusesWhatTheHostCannotHonourBeforeAnyWrite(t *testing.T) 
 			if code == 0 || !strings.Contains(stderr, c.want) {
 				t.Fatalf("exit = %d, want a refusal naming %q:\n%s", code, c.want, stderr)
 			}
-			if len(c.l.calls) != 2 || !slices.Equal(c.l.calls[0], []string{"podman", "info"}) || !slices.Equal(c.l.calls[1], c.probe) {
-				t.Errorf("only the preflight and the probe may run, got %v", c.l.calls)
+			if len(c.l.argvs()) != 2 || !slices.Equal(c.l.argvs()[0], []string{"podman", "info"}) || !slices.Equal(c.l.argvs()[1], c.probe) {
+				t.Errorf("only the preflight and the probe may run, got %v", c.l.argvs())
 			}
 			if ents, err := os.ReadDir(quadletDir); err != nil && !os.IsNotExist(err) {
 				t.Fatal(err)
@@ -558,7 +581,7 @@ func TestDeployPodmanBelowTheExtraHostsFloorWarnsAndGoesOn(t *testing.T) {
 	a := testApp(nil)
 	podmanQuadletHome(t, &a)
 	envPath := podmanLiveEnv(t, "extraHosts:\n  - ip: 10.0.0.5\n    hostnames:\n      - mq1\n", "")
-	l := &liveRunner{version: "4.6.2"}
+	l := newLive(&liveFake{version: "4.6.2"})
 	stderr := captureStderr(t, func() {
 		dispatch([]string{"deploy", "--platform", "podman", "-e", envPath}, a.withRunner(l))
 	})
@@ -568,8 +591,8 @@ func TestDeployPodmanBelowTheExtraHostsFloorWarnsAndGoesOn(t *testing.T) {
 	if strings.Contains(stderr, "[fail] extraHosts") {
 		t.Errorf("a podman below the floor must not stop a deploy:\n%s", stderr)
 	}
-	if len(l.calls) <= 2 {
-		t.Errorf("the deploy must go on past the version probe, got only %v", l.calls)
+	if len(l.argvs()) <= 2 {
+		t.Errorf("the deploy must go on past the version probe, got only %v", l.argvs())
 	}
 }
 
@@ -581,7 +604,7 @@ func TestValidateReportsPodmanHostProblems(t *testing.T) {
 	podmanQuadletHome(t, &a)
 	envPath := podmanLiveEnv(t, "extraHosts:\n  - ip: host-gateway\n    hostnames:\n      - host.docker.internal\n",
 		"  resources:\n    memory: 1g\n    cpuset: \"0-9\"\n")
-	l := &liveRunner{host: hostInfoJSON(4, "cpu", "pids"), version: "4.6.2"}
+	l := newLive(&liveFake{host: hostInfoJSON(4, "cpu", "pids"), version: "4.6.2"})
 	var code int
 	stderr := captureStdout(t, func() { code = dispatch([]string{"validate", "-e", envPath}, a.withRunner(l)) })
 	if code != 1 {
@@ -598,7 +621,7 @@ func TestValidateReportsPodmanHostProblems(t *testing.T) {
 		}
 	}
 
-	ok := &liveRunner{host: hostInfoJSON(16, "cpu", "cpuset", "memory", "pids"), version: "5.8.2"}
+	ok := newLive(&liveFake{host: hostInfoJSON(16, "cpu", "cpuset", "memory", "pids"), version: "5.8.2"})
 	stderr = captureStdout(t, func() { code = dispatch([]string{"validate", "-e", envPath}, a.withRunner(ok)) })
 	if code != 0 {
 		t.Errorf("a capable host: exit = %d, want 0:\n%s", code, stderr)
@@ -614,7 +637,7 @@ func TestValidatePodmanNotAnsweringIsOneWarning(t *testing.T) {
 	podmanQuadletHome(t, &a)
 	envPath := podmanLiveEnv(t, "extraHosts:\n  - ip: host-gateway\n    hostnames:\n      - host.docker.internal\n",
 		"  resources:\n    memory: 1g\n")
-	l := &liveRunner{infoErr: errors.New("exit status 125")}
+	l := newLive(&liveFake{infoErr: errors.New("exit status 125")})
 	var code int
 	out := captureStdout(t, func() { code = dispatch([]string{"validate", "-e", envPath}, a.withRunner(l)) })
 	if code != 0 {
@@ -628,8 +651,8 @@ func TestValidatePodmanNotAnsweringIsOneWarning(t *testing.T) {
 			t.Errorf("the warning should carry %q:\n%s", want, out)
 		}
 	}
-	if len(l.calls) != 1 || !slices.Equal(l.calls[0][len(l.calls[0])-1:], []string{"info"}) {
-		t.Errorf("only the engine check may run, got %v", l.calls)
+	if len(l.argvs()) != 1 || !slices.Equal(l.argvs()[0][len(l.argvs()[0])-1:], []string{"info"}) {
+		t.Errorf("only the engine check may run, got %v", l.argvs())
 	}
 }
 
@@ -641,13 +664,13 @@ func TestValidatePodmanNotAnsweringSkipsTheSubIDQuestion(t *testing.T) {
 	for _, c := range []struct {
 		name     string
 		runAs    string
-		r        *probeRunner
+		r        *probeFake
 		wantCode int
 		wantWarn bool
 	}{
-		{"podman down, linger on", "1000:0", &probeRunner{infoErr: errors.New("exit status 125")}, 0, true},
-		{"podman down, linger off still fails", "1000:0", &probeRunner{infoErr: errors.New("exit status 125"), linger: "no"}, 1, true},
-		{"nothing to ask podman", "default", &probeRunner{infoErr: errors.New("exit status 125")}, 0, false},
+		{"podman down, linger on", "1000:0", newProbe(&probeFake{infoErr: errors.New("exit status 125")}), 0, true},
+		{"podman down, linger off still fails", "1000:0", newProbe(&probeFake{infoErr: errors.New("exit status 125"), linger: "no"}), 1, true},
+		{"nothing to ask podman", "default", newProbe(&probeFake{infoErr: errors.New("exit status 125")}), 0, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			a := testApp(nil)
@@ -666,7 +689,7 @@ func TestValidatePodmanNotAnsweringSkipsTheSubIDQuestion(t *testing.T) {
 				t.Error("the linger check asks logind, not podman, and still runs")
 			}
 			if !c.wantWarn && c.r.ran("podman", "info") {
-				t.Errorf("no engine call without a question for podman, got %v", c.r.calls)
+				t.Errorf("no engine call without a question for podman, got %v", c.r.Calls())
 			}
 		})
 	}
@@ -677,10 +700,10 @@ func TestValidatePodmanNotAnsweringSkipsTheSubIDQuestion(t *testing.T) {
 func TestValidatePodmanHostProbesAreOptional(t *testing.T) {
 	a := testApp(nil)
 	podmanQuadletHome(t, &a)
-	l := &liveRunner{}
+	l := newLive(&liveFake{})
 	var code int
 	stderr := captureStderr(t, func() { code = dispatch([]string{"validate", "-e", podmanLiveEnv(t, "", "")}, a.withRunner(l)) })
-	if code != 0 || len(l.calls) != 0 {
-		t.Errorf("exit = %d, calls = %v:\n%s", code, l.calls, stderr)
+	if code != 0 || len(l.argvs()) != 0 {
+		t.Errorf("exit = %d, calls = %v:\n%s", code, l.argvs(), stderr)
 	}
 }

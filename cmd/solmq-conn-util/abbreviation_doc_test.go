@@ -1,10 +1,11 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hafio/go-deploy-utility/goldentest"
 )
 
 // The -update flag and normLF live in commands_doc_test.go: one flag
@@ -21,20 +22,9 @@ const abbreviationRegenerate = "regenerate: go test ./cmd/solmq-conn-util -run T
 func TestAbbreviationDocInSync(t *testing.T) {
 	got := renderAbbreviationDoc()
 	path := filepath.FromSlash(abbreviationDocPath)
-	if *updateDoc {
-		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
-			t.Fatalf("update %s: %v", path, err)
-		}
-		t.Logf("regenerated %s", path)
-		return
-	}
-	want, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read %s: %v\n%s", path, err, abbreviationRegenerate)
-	}
-	if normLF(string(want)) != normLF(got) {
-		t.Errorf("docs/abbreviation.md is out of sync with the command model (cmd/solmq-conn-util/commands.go).\n" +
-			abbreviationRegenerate)
+	if err := goldentest.File(path, []byte(got), *updateDoc); err != nil {
+		t.Errorf("docs/abbreviation.md is out of sync with the command model (cmd/solmq-conn-util/commands.go): %v\n%s",
+			err, abbreviationRegenerate)
 	}
 }
 

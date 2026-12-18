@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"testing/iotest"
 )
 
 // call is one recorded Doer.Do invocation.
@@ -187,6 +189,52 @@ func TestDownloadWritesJarsWorldReadable(t *testing.T) {
 	}
 	if got := info.Mode().Perm(); got != 0o644 {
 		t.Errorf("jar mode = %04o, want 0644", got)
+	}
+}
+
+// A body that fails half-way is the write's error, names the file, keeps the cause for errors.Is
+// and leaves no jar and no temp file.
+func TestWriteAtomicReadErrorStopsTheWriteAndLeavesNothing(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "a.jar")
+	cause := fmt.Errorf("connection reset")
+	resp := &http.Response{
+		Body:          io.NopCloser(io.MultiReader(strings.NewReader("part"), iotest.ErrReader(cause))),
+		ContentLength: 100,
+	}
+	err := writeAtomic(resp, dst, "")
+	if !errors.Is(err, cause) || !strings.Contains(err.Error(), "writing a.jar") {
+		t.Fatalf("err = %v, want a write error naming a.jar and wrapping the cause", err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("dir has leftover entries %v, want none", entries)
+	}
+}
+
+// A symbolic link where a jar goes is refused, not replaced, and its target stays as it was.
+func TestDownloadRefusesASymbolicLinkAtTheJar(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(t.TempDir(), "elsewhere.jar")
+	if err := os.WriteFile(target, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(dir, "a.jar")
+	if err := os.Symlink(target, dst); err != nil {
+		t.Skipf("symbolic links are not available here: %v", err)
+	}
+	body := "new"
+	urlStr := "https://repo1.maven.org/maven2/a.jar"
+	fd := &fakeDoer{resp: response{status: http.StatusOK, body: body}, sha1For: map[string]string{urlStr: sha1Hex(body)}}
+
+	rep, err := Download(Input{Dir: dir, URLs: []string{urlStr}, Force: true, HTTP: fd})
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if len(rep.Written) != 0 || len(rep.Failed) != 1 || !strings.Contains(rep.Failed[0].Err.Error(), "symbolic link") {
+		t.Errorf("Written = %v, Failed = %v, want one failure naming the symbolic link", rep.Written, rep.Failed)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep" {
+		t.Errorf("the link's target must stay as it was, got %q", b)
 	}
 }
 

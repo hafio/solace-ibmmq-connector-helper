@@ -179,10 +179,16 @@ from the `_GEN_` file variables on docker) measured 96.5%.
   [`testdata/golden/`](../testdata/golden) (driven by `internal/gen/golden_test.go`);
   the deterministic ordered emitters make that output stable.
 - **The exec seam** is the shared `runner.Runner` (`github.com/hafio/go-deploy-utility/runner`),
-  faked by `fakeRunner` (and `queueRunner`, `streamRunner`, `attachRunner`, `splitRunner`),
-  which record the argv and stdin crossing the boundary instead of starting a process and
-  write their scripted output to the writers `Run` is handed. The real `os/exec` path, and
-  its child-process tests, live in the shared module's own suite.
+  faked by the shared module's `runnertest.Fake`, whose script is `defaultScript` (the module's
+  answers to `auth can-i`, the namespace read and the unit's ExecStart) behind a queue
+  (`queueScript`), a failure from call N (`failFromScript`) or a function (`funcScript`), with
+  `liveFake`, `probeFake` and `podmanFake` as answer sets that embed it (the podman host,
+  linger and redeploy tests). The log, cli, status-watch and namespace-read tests hold a plain
+  `runnertest.Fake` built by `streamFake` and `attachFake` (answers queued per kind through
+  `runnertest.ByKind`), `newInspect`, `newTargetFake` and `occupiedFake`. The fakes record
+  the argv and stdin crossing the boundary instead of starting a process and write their
+  scripted output to the writers `Run` is handed. The real `os/exec` path, and its child-process
+  tests, live in the shared module's own suite.
 - **The app seams** are the other process-wide inputs a command reads: the host facts, the
   prompter, the stderr terminal check, the library downloader, the status worker count and the progress frame rate and clock.
   They are the fields of `app` (main.go), built live by `liveApp` and per test by `testApp`
@@ -197,7 +203,35 @@ from the `_GEN_` file variables on docker) measured 96.5%.
 - Tests are cross-referenced by file and test name only -- no line numbers (they rot as
   tests move).
 
-_Snapshot: 1138 test functions, 1587 case rows across 20 packages. (Functions counted from `func Test` in the source; case rows are the data rows of the tables below, not a suite run -- human, please confirm against `./scripts/dev.sh test` / `cov` output.)_
+73 test files, 1138 test functions, counted by the module's `cataloguetest` rule: a
+top-level function named `Test` or `Test` and a non-lower-case rune, with one `*T`
+parameter and no result; `TestMain` is not counted, and the suite has none. The test below
+fails when this sentence, the table or a test row drifts from the tree. There is no `-update`
+flag; edit the doc by hand.
+
+| Package | Files | Tests |
+| --- | --- | --- |
+| cmd/solmq-conn-util | 13 | 367 |
+| internal/consolidate | 5 | 46 |
+| internal/deploy | 2 | 48 |
+| internal/dockergen | 1 | 25 |
+| internal/examples | 1 | 11 |
+| internal/gen | 9 | 100 |
+| internal/libs | 3 | 95 |
+| internal/logback | 1 | 4 |
+| internal/podmangen | 1 | 15 |
+| internal/render | 1 | 20 |
+| internal/runner | 1 | 27 |
+| internal/scan | 1 | 12 |
+| internal/spec | 13 | 105 |
+| internal/statusreport | 3 | 60 |
+| internal/statusscript | 1 | 25 |
+| internal/storebuild | 1 | 24 |
+| internal/storescript | 1 | 2 |
+| internal/tls | 1 | 8 |
+| internal/validate | 13 | 141 |
+| internal/yamlwriter | 1 | 3 |
+| **Total** | 73 | 1138 |
 
 ## internal/scan
 
@@ -825,7 +859,7 @@ Tests: [podmangen_test.go](../internal/podmangen/podmangen_test.go)
 
 ## internal/runner
 
-The helpers over the shared runner -- ParseCommand safe-tokenizing, kubectl/docker/podman deploy and remove argv, the status verb's read-only queries, the caller's context reaching the runner, the logs verb's per-platform argv, the cli verb's shared exec argv builder, quadlet scope resolution, and WriteFile modes.
+The helpers over the shared runner -- ParseCommand safe-tokenizing, kubectl/docker/podman deploy and remove argv, the status verb's read-only queries, the caller's context reaching the runner, the logs verb's per-platform argv, the cli verb's shared exec argv builder, and quadlet scope resolution.
 
 Tests: [runner_test.go](../internal/runner/runner_test.go)
 
@@ -846,10 +880,6 @@ Tests: [runner_test.go](../internal/runner/runner_test.go)
 | TestPodmanRemoveStopsRemovesReloads | - | stop then daemon-reload called and unit file removed from disk |
 | TestPodmanDeployStartFailureIsReported | daemon-reload / start / restart | a failing daemon-reload (call 1, after the is-active probe) stops there; a failing start or restart (call 2, whose verb the printed state picks: "inactive" with exit 3 starts, "active" restarts) surfaces naming the verb, `systemctl start a.service` or `systemctl restart a.service`; nothing runs after the failure |
 | TestPodmanRemoveStopFailureIsReported | - | stop failure surfaces error containing 'stop solmq-connector.service' |
-| TestWriteFileCreatesDirsAndMode | - | creates nested dirs, writes content, sets mode 0600 (non-windows) |
-| TestWriteFileDoesNotTightenExistingFileMode | - | content replaced but existing 0644 mode left unchanged (non-windows) |
-| TestWriteFileParentIsFileReturnsError | - | parent path is a file: MkdirAll error surfaces naming the blocker path |
-| TestWriteFileTargetIsDirectoryReturnsError | - | target path is a directory: write error surfaces naming the target path |
 | TestKubernetesProbesReadOnlyActionsAskNothing | status / logs / cli | a read-only action asks for no permission up front: no probes, no error |
 | TestKubernetesProbesUnknownAction | unknown action / unmapped kind | an action other than deploy/remove/start/stop/restart/status/logs/cli, and an object kind with no resource mapped, are errors naming what is wrong, with no probe built |
 | TestKubernetesProbesLifecycleVerbs | start / stop / restart | start and stop ask `patch` on `deployments` with the `scale` subresource (what `kubectl scale` writes) and restart asks `patch` on `deployments`, each exactly one probe |
@@ -1176,6 +1206,7 @@ Tests: [examples_test.go](../internal/examples/examples_test.go)
 | TestWriteCreatesSkipsForces | second-write-no-force | second write with no force skips all previously written files |
 | TestWriteCreatesSkipsForces | force-rewrite | force write rewrites all files, restoring workflow-0.yaml to embedded original content over junk |
 | TestWriteMkdirError | - | Write returns error when target dir path is under a regular file |
+| TestWriteRefusesASymbolicLink | without force / with force | a symbolic link where an example would go is an error naming the link either way, and the link's target keeps its content |
 | TestShippedExamplesGenerateConfig | - | embedded example set written to disk generates config via gen.Config with no errors and at least one non-empty rendered application.yml |
 | TestShippedExamplesValidate | - | the shipped set, with real stores in place, loads through spec.LoadEnv and validates its kubernetes, docker and podman sections with no error |
 | TestEnvExtraKeysExampleValidWhenUncommented | - | uncommenting the other-key examples shipped in env.yaml (two connection lines and the mqDefaults block) still generates with no finding about them, and each key lands under its binder |
@@ -1367,10 +1398,12 @@ Tests: [libs_test.go](../internal/libs/libs_test.go), [maven_test.go](../interna
 | TestDownloadURLHappyPath | - | a single `--url` download writes the jar under its basename with no Failed/Skipped |
 | TestDownloadRejectsNonHTTPSURL | - | a plain http:// `--url` errors before any request or directory creation, Report stays zero-valued |
 | TestDownloadWritesJarsWorldReadable | - | a downloaded jar lands 0644, not the 0600 os.CreateTemp gives it, since the connector reads the libs directory as a non-root uid that does not own the file |
+| TestWriteAtomicReadErrorStopsTheWriteAndLeavesNothing | - | a body that fails half-way is the write's error naming the file and wrapping the cause, and leaves no jar and no temp file |
 | TestDownloadRedirectToHTTPRejected | - | a redirect Location that downgrades to http:// is rejected as a Failure, nothing written |
 | TestDownloadRedirectToHTTPSFollowed | - | an https redirect is followed and the file is written under the originally-requested URL's basename, not the redirect target's |
 | TestDownloadSkipsExistingWithoutForce | - | an existing file is reported Skipped and no HTTP request is made at all (skip before request) |
 | TestDownloadOverwritesWithForce | - | Force true overwrites an existing file with the newly fetched bytes |
+| TestDownloadRefusesASymbolicLinkAtTheJar | - | a symbolic link at the jar's path is a Failure naming the link even with Force, and the link's target keeps its content |
 | TestDownloadPerArtifactFailureDoesNotBlockOthers | - | one URL 404ing still lets a second URL in the same call succeed and land in Written |
 | TestDownloadUncreatableDirIsSystemic | - | a destination directory that cannot be created (parent is a file) is a systemic error, zero Report |
 | TestDownloadUnknownSetIsSystemic | - | an unrecognized Set is a systemic error naming the bad value plus both valid names, and creates no directory |
@@ -1665,7 +1698,7 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestDeployDockerRefusesAnImageStartingOtherwise | - | an image the engine reports starting another way fails the deploy naming both commands, after only info and image inspect, with no compose file written |
 | TestRemoveDockerNeedsNoCreatedStoreSources | - | with the store file gone and no password variable set, remove exits 0, `down` gets no environment, and its file declares no secrets and no _GEN_ variable |
 | TestDeployDockerRefusesAMissingStoreFile | - | a docker deploy whose existing store is missing exits 1 naming it, before any runner call; remove still tears down |
-| TestDeployPodmanSeamWritesUnitsAndStarts | - | exit 0; a leading `podman info` preflight; the `podman version` probe before anything is compared (the fake's "out" is no version, so no value is read back and every secret counts as changed) and the unit's `is-active` probe, both before anything is written; then the unit is written, `systemctl daemon-reload` runs and `systemctl show -p ExecStart` reads the program the unit runs (podman.cli is held to it), and only then `secret rm --ignore`/`create` per secret (the five credentials, application.yml, the selected store, the status script; no label, the store's bytes on stdin unchanged), one `secret rm --ignore` of the store secret the previous unit mounted but this one does not, a second of the unmounted logback secret, then `systemctl start`; the `.container` unit (0644) is the only file written, and a leftover base-dir is not even created |
+| TestDeployPodmanSeamWritesUnitsAndStarts | - | exit 0; a leading `podman info` preflight; the `podman version` probe before anything is compared (the fake's "out" is no version, so no value is read back and every secret counts as changed) and the unit's `is-active` probe, both before anything is written; then the unit is written, `systemctl daemon-reload` runs and `systemctl show -p ExecStart` reads the program the unit runs (podman.cli is held to it), and only then `secret rm --ignore`/`create` per secret (the five credentials, application.yml, the selected store, the status script; no label, the store's bytes on stdin unchanged), one `secret rm --ignore` of the store secret the previous unit mounted but this one does not, a second of the unmounted logback secret, then `systemctl start`; the `.container` unit, mode 0600 over the 0644 unit an older deploy left, is the only file written, and a leftover base-dir is not even created |
 | TestDeployPodmanRemovesACredentialSecretTheNewUnitDropped | - | the previous unit mounted a credential secret the new unit does not: the redeploy removes it by one `secret rm --ignore`, which the earlier store-prefix filter missed |
 | TestDeployPodmanRootlessWarnsAboutAnUnlistableLibsDir | - | linux only, rootless: the default 1000:0 maps to no host uid and to the invoker's group, so a 0700 libs.dir is named on stderr at its path with the listable remedy, and the deploy still runs |
 | TestDeployPodmanUnresolvedInputFailsBeforeAnyWrite | unreadable store | a selected store's file that cannot be read fails the deploy (exit 2) naming tls.stores.ts.existing.pkcs12 and its path, after only the read-only preflight probe and before any secret is created or the unit written: the steps that follow have side effects outside the process, so a late failure would leave a half-built deployment |
@@ -1775,6 +1808,11 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestValidateSkipsThePodmanHostCheckOfAFileThatDoesNotGenerate | - | the same for the podman host row |
 | TestValidateExitsOneForAFailedHostCheckAlone | - | a failed host check with a valid file exits 1 and is a `[fail] docker host` row |
 | TestGenerateToAFileEndsWithTheClosingLine | written / unwritable | `generate -o` prints the `:: env file` and `:: platform` steps and `[ ok ] generate docker`, leaves stdout empty; an unwritable path is `[fail] generate docker: ...` and exit 1 |
+| TestGenerateOverwriteAsksAndReplacesOnYes | - | `generate -o` on an existing file asks `<file> exists and will be replaced -- continue? [y/N]` after the rendering; a yes replaces the file and ends with `[ ok ] generate docker` |
+| TestGenerateOverwriteDeclinedKeepsTheFile | - | a no leaves the old file whole, prints `cancelled; nothing was changed` and exits 0 |
+| TestGenerateOverwriteNoPromptApproves | - | `--no-prompt` replaces the file with no question, with no terminal to ask on |
+| TestGenerateOverwriteOffATerminalNamesNoPrompt | - | no terminal and no flag fails with exit 1 and a hint at `--no-prompt`, the old file whole |
+| TestGenerateOutputNewFileAsksNothingAndLinkIsRefused | new file / symbolic link | a new `-o` file asks nothing; a link is refused with exit 1 before any question and its target keeps its content |
 | TestPlatformMenuBadReplyNamesThePlatformFlag | - | a reply that is no choice is exit 2 and the error names `--platform` |
 | TestPlatformMenuWithNoReplyNamesThePlatformFlag | - | a menu whose input ends before a reply is exit 2 naming `--platform` |
 | TestExamplesEndsWithItsClosingLine | - | `examples` ends with `[ ok ] examples` and keeps stdout empty |
@@ -1814,17 +1852,7 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestShellQuoting | plain / empty / apostrophe / backslash / dollar and backtick / double quote / semicolon and pipe | bashQuote, fishQuote and psQuote each neutralize their shell's escape rules |
 | TestZshEntry | plain / colon in the value escaped / colon in the description left alone / apostrophe quoted / empty description | _describe entries split on the intended colon only |
 | TestFlagAliasesAndOffered | short and long pair / long only | flagOffered suggests the documented spellings, flagAliases lists all four dash forms, fishFlagSpec renders -s/-l correctly |
-| TestTestCatalogSnapshotInSync | - | this doc's own Snapshot line (test functions, case rows, packages) matches three facts computed independently: a repo-wide walk counting `^func Test` in every *_test.go file (skipping .git/testdata/graphify-out), the doc's own case rows (pipe-prefixed lines minus header+separator per table), and its package sections (`##` headings starting with internal/ or cmd/); each mismatch names which count drifted and how to recompute it |
-| TestParseTestCatalogSnapshot | well-formed line among other prose | extracts 741/1009/18 from a snapshot sentence embedded in surrounding text |
-| TestParseTestCatalogSnapshot | no snapshot line present | returns an error rather than zeros |
-| TestIsTableSeparatorRow | separator row | an all-dash/colon/pipe line between the bounding pipes reports true |
-| TestIsTableSeparatorRow | header row | a header row of real cell text reports false |
-| TestIsTableSeparatorRow | data row | an ordinary data row reports false |
-| TestIsTableSeparatorRow | data row containing a dash | a dash inside real cell text does not misread a data row as a separator |
-| TestIsTableSeparatorRow | not pipe-prefixed | a line with no leading pipe reports false |
-| TestIsTableSeparatorRow | bare pipe | a single unclosed pipe reports false |
-| TestCountDocShapeCountsCaseRowsAndPackageSections | - | a hand-built 2-table/2-package fixture doc yields caseRows=3 and packageSections=2, with "## Contents" excluded as front matter -- a fixture that never needs updating when this doc grows |
-| TestCountTestFuncsWalksTreeSkippingDataDirs | - | a fixture tree proves a real top-level func Test counts, the same text under a non-`_test.go` suffix or indented inside a comment does not, and files under testdata/, graphify-out/ and .git/ are never visited |
+| TestTheCatalogueMatchesTheTests | - | `cataloguetest.Assert` over the repository root: every test function is listed by name (one row per function, one table per same-named function), no row names a test that is gone, the summary sentence and the Package, Files, Tests table match the tree by the module's counting rule |
 
 ### logs
 

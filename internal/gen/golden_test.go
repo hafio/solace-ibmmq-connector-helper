@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/goldentest"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/certfixture"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/deploy"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
@@ -184,7 +185,7 @@ func TestGoldenConfig(t *testing.T) {
 	}
 	want := norm(string(mustRead(t, "../../testdata/golden/application.yml")))
 	if norm(out) != want {
-		t.Errorf("config output mismatch\n%s", lineDiff(want, norm(out)))
+		t.Errorf("config output mismatch\n%s", goldentest.Diff(norm(out), want))
 	}
 }
 
@@ -258,7 +259,7 @@ func TestGoldenKubernetesCreate(t *testing.T) {
 		serviceDoc(),
 	}, "---\n"))
 	if norm(out) != want {
-		t.Errorf("kubernetes(create) mismatch\n%s", lineDiff(want, norm(out)))
+		t.Errorf("kubernetes(create) mismatch\n%s", goldentest.Diff(norm(out), want))
 	}
 }
 
@@ -284,7 +285,7 @@ func TestGoldenKubernetesNoSecrets(t *testing.T) {
 		serviceDoc(),
 	}, "---\n"))
 	if norm(out) != want {
-		t.Errorf("kubernetes(no-secrets) mismatch\n%s", lineDiff(want, norm(out)))
+		t.Errorf("kubernetes(no-secrets) mismatch\n%s", goldentest.Diff(norm(out), want))
 	}
 }
 
@@ -602,39 +603,4 @@ const kubeNoSecrets = `kubernetes:
       existing: their-creds
 `
 
-// lineDiff returns a compact first-divergence report for two multi-line strings.
-func lineDiff(want, got string) string {
-	wl := strings.Split(want, "\n")
-	gl := strings.Split(got, "\n")
-	n := len(wl)
-	if len(gl) > n {
-		n = len(gl)
-	}
-	for i := 0; i < n; i++ {
-		var wv, gv string
-		if i < len(wl) {
-			wv = wl[i]
-		}
-		if i < len(gl) {
-			gv = gl[i]
-		}
-		if wv != gv {
-			return "first diff at line " + itoa(i+1) + ":\n  want: " + quote(wv) + "\n  got:  " + quote(gv)
-		}
-	}
-	return "(strings differ only in length/trailing content)"
-}
-
 func quote(s string) string { return "\"" + s + "\"" }
-
-func itoa(i int) string {
-	if i == 0 {
-		return "0"
-	}
-	var d []byte
-	for i > 0 {
-		d = append([]byte{byte('0' + i%10)}, d...)
-		i /= 10
-	}
-	return string(d)
-}

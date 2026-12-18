@@ -69,7 +69,7 @@ example `--platform`) is in the [commands.md flag table](commands.md#flags).
 | `-d` | `--details` | `status` | add the enrichment lines each view can report: worker node, CPU/memory use against allocation, image digest and referenced components; app version, java version, config path and heap |
 | `-e` | `--env` | all except `examples`/`version`/`auto-complete`/`help` | config file, relative or absolute path (default: `env.yaml`) |
 | `-f` | `--force` | `examples`/`download` | overwrite existing files |
-| `-o` | `--out` | `generate` | write output to a file (default: stdout) |
+| `-o` | `--out` | `generate` | write output to a file (default: stdout); an existing file is replaced only after a yes, or with `--no-prompt` |
 | `-v` | `--verbose` | `status` | print one line per collection step, naming the call and how long it took, instead of the spinner a terminal gets by default. Both go to stderr, never to stdout, so the report stays byte-identical either way; the step lines are printed whether or not stderr is a terminal, which is what makes `2>steps.log` useful for finding which call is slow. Nothing is printed under `--watch` |
 | `-w` | `--watch` | `status` | re-render the report every 5s until interrupted (Ctrl-C) |
 

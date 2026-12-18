@@ -2,10 +2,11 @@ package main
 
 import (
 	"flag"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hafio/go-deploy-utility/goldentest"
 )
 
 // -update regenerates the committed docs from the model instead of asserting.
@@ -25,20 +26,9 @@ const commandsDocPath = "../../docs/commands.md"
 func TestCommandsDocInSync(t *testing.T) {
 	got := renderCommandsDoc()
 	path := filepath.FromSlash(commandsDocPath)
-	if *updateDoc {
-		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
-			t.Fatalf("update %s: %v", path, err)
-		}
-		t.Logf("regenerated %s", path)
-		return
-	}
-	want, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read %s: %v\nregenerate: go test ./cmd/solmq-conn-util -run TestCommandsDocInSync -update", path, err)
-	}
-	if normLF(string(want)) != normLF(got) {
-		t.Errorf("docs/commands.md is out of sync with the command model (cmd/solmq-conn-util/commands.go).\n" +
-			"regenerate: go test ./cmd/solmq-conn-util -run TestCommandsDocInSync -update")
+	if err := goldentest.File(path, []byte(got), *updateDoc); err != nil {
+		t.Errorf("docs/commands.md is out of sync with the command model (cmd/solmq-conn-util/commands.go): %v\n"+
+			"regenerate: go test ./cmd/solmq-conn-util -run TestCommandsDocInSync -update", err)
 	}
 }
 

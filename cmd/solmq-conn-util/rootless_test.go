@@ -1,9 +1,7 @@
 package main
 
 import (
-	"context"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,17 +9,16 @@ import (
 	"strings"
 	"testing"
 
-	gdurunner "github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
 )
 
-// probeRunner answers the probes a rootless podman deploy makes on a Linux host,
-// by what each command is rather than by its position: loginctl's linger state,
-// the enable call, and podman's uid and gid maps (one `podman info` that prints
-// both, joined by '|'). Every other command succeeds with no output. The zero
-// answers describe a healthy host.
-type probeRunner struct {
-	noAttach
-	calls []fakeCall
+// probeFake answers the probes a rootless podman deploy makes on a Linux host, by what each
+// command is rather than by its position: loginctl's linger state, the enable call, and
+// podman's uid and gid maps (one `podman info` that prints both, joined by '|'). Every other
+// command succeeds with no output. The zero answers describe a healthy host. The embedded
+// Fake records every call.
+type probeFake struct {
+	runnertest.Fake
 
 	linger    string // Linger= value; "" answers "yes"
 	lingerErr error  // fails show-user
@@ -33,8 +30,15 @@ type probeRunner struct {
 	infoErr   error // fails the engine check, the plain `podman info`
 }
 
-func (p *probeRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ io.Writer) error {
-	p.calls = append(p.calls, fakeCall{argv: c.Argv, stdin: string(c.Stdin), env: c.Env})
+// newProbe wires p's script and refuses Attach, and returns p.
+func newProbe(p *probeFake) *probeFake {
+	p.Script = defaultScript(p.answer)
+	p.NoAttach = true
+	return p
+}
+
+// answer is the script behind defaultScript (which answers the unit's ExecStart).
+func (p *probeFake) answer(_ int, c runnertest.Call) runnertest.Reply {
 	joined := strings.Join(c.Argv, " ")
 	stock := func(s string) string {
 		if p.noMaps {
@@ -51,35 +55,30 @@ func (p *probeRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ io.Write
 		if state == "" {
 			state = "yes"
 		}
-		scriptOut(stdout, "Linger="+state+"\n")
-		return p.lingerErr
+		return runnertest.Reply{Stdout: "Linger=" + state + "\n", Err: p.lingerErr}
 	case c.Argv[0] == "loginctl" && c.Argv[1] == "enable-linger":
-		return p.enableErr
+		return runnertest.Reply{Err: p.enableErr}
 	case p.infoErr != nil && c.Argv[len(c.Argv)-1] == "info":
-		return p.infoErr
-	case slices.Contains(c.Argv, "ExecStart"):
-		scriptOut(stdout, unitExecStart)
-		return nil
+		return runnertest.Reply{Err: p.infoErr}
 	case strings.Contains(joined, "UIDMap") && strings.Contains(joined, "GIDMap"):
-		scriptOut(stdout, stock(p.uidMap)+"|"+stock(p.gidMap)+"\n")
-		return p.mapErr
+		return runnertest.Reply{Stdout: stock(p.uidMap) + "|" + stock(p.gidMap) + "\n", Err: p.mapErr}
 	}
-	return nil
+	return runnertest.Reply{}
 }
 
 // ran reports whether any command began with prefix.
-func (p *probeRunner) ran(prefix ...string) bool {
-	return slices.ContainsFunc(p.calls, func(c fakeCall) bool {
-		return len(c.argv) >= len(prefix) && reflect.DeepEqual(c.argv[:len(prefix)], prefix)
+func (p *probeFake) ran(prefix ...string) bool {
+	return slices.ContainsFunc(p.Calls(), func(c runnertest.Call) bool {
+		return len(c.Argv) >= len(prefix) && reflect.DeepEqual(c.Argv[:len(prefix)], prefix)
 	})
 }
 
 // idProbes counts the podman info calls that asked for the id maps: one call
 // answers both the uid map and the gid map.
-func (p *probeRunner) idProbes() int {
+func (p *probeFake) idProbes() int {
 	n := 0
-	for _, c := range p.calls {
-		if j := strings.Join(c.argv, " "); strings.Contains(j, "UIDMap") || strings.Contains(j, "GIDMap") {
+	for _, c := range p.Calls() {
+		if j := strings.Join(c.Argv, " "); strings.Contains(j, "UIDMap") || strings.Contains(j, "GIDMap") {
 			n++
 		}
 	}
@@ -132,18 +131,18 @@ func unitWritten(quadletDir string) bool {
 func TestDeployPodmanRootlessLinger(t *testing.T) {
 	for _, c := range []struct {
 		name       string
-		r          *probeRunner
+		r          *probeFake
 		wantCode   int
 		wantErr    []string
 		wantEnable bool
 		wantUnit   bool
 	}{
-		{"already lingers: no enable call", &probeRunner{}, 0, nil, false, true},
-		{"off: enabled for the user's own account", &probeRunner{linger: "no"}, 0,
+		{"already lingers: no enable call", newProbe(&probeFake{}), 0, nil, false, true},
+		{"off: enabled for the user's own account", newProbe(&probeFake{linger: "no"}), 0,
 			[]string{"[info] enabled linger for alice"}, true, true},
-		{"enable refused: the administrator form", &probeRunner{linger: "no", enableErr: errors.New("exit status 1")}, 1,
+		{"enable refused: the administrator form", newProbe(&probeFake{linger: "no", enableErr: errors.New("exit status 1")}), 1,
 			[]string{"linger is not enabled for alice (Linger=no)", "sudo loginctl enable-linger alice"}, true, false},
-		{"probe fails: an error naming the command", &probeRunner{lingerErr: errors.New("exit status 1")}, 1,
+		{"probe fails: an error naming the command", newProbe(&probeFake{lingerErr: errors.New("exit status 1")}), 1,
 			[]string{"cannot read the linger state: loginctl show-user: exit status 1"}, false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -166,16 +165,16 @@ func TestDeployPodmanRootlessLinger(t *testing.T) {
 				t.Errorf("unit written = %v, want %v", got, c.wantUnit)
 			}
 			if !c.wantUnit && c.r.ran("podman", "secret") {
-				t.Errorf("nothing may be stored once linger is refused, got %+v", c.r.calls)
+				t.Errorf("nothing may be stored once linger is refused, got %+v", c.r.Calls())
 			}
-			for i, call := range c.r.calls {
-				if !reflect.DeepEqual(call.env, derivedSession) {
-					t.Errorf("call %d %v env = %v, want the session %v", i, call.argv, call.env, derivedSession)
+			for i, call := range c.r.Calls() {
+				if !reflect.DeepEqual(call.Env, derivedSession) {
+					t.Errorf("call %d %v env = %v, want the session %v", i, call.Argv, call.Env, derivedSession)
 				}
 			}
 			// Linger is settled after the preflight and before the first secret.
-			if c.r.calls[0].argv[0] != "podman" || c.r.calls[1].argv[0] != "loginctl" {
-				t.Errorf("want preflight then the linger probe, got %+v", c.r.calls)
+			if c.r.Calls()[0].Argv[0] != "podman" || c.r.Calls()[1].Argv[0] != "loginctl" {
+				t.Errorf("want preflight then the linger probe, got %+v", c.r.Calls())
 			}
 		})
 	}
@@ -186,11 +185,11 @@ func TestDeployPodmanRootlessLinger(t *testing.T) {
 func TestValidatePodmanRefusesWithoutLinger(t *testing.T) {
 	for _, c := range []struct {
 		name string
-		r    *probeRunner
+		r    *probeFake
 		want string
 	}{
-		{"linger off", &probeRunner{linger: "no"}, "linger is not enabled for uid 1000 (Linger=no)"},
-		{"probe fails", &probeRunner{lingerErr: errors.New("exit status 1")}, "cannot read the linger state"},
+		{"linger off", newProbe(&probeFake{linger: "no"}), "linger is not enabled for uid 1000 (Linger=no)"},
+		{"probe fails", newProbe(&probeFake{lingerErr: errors.New("exit status 1")}), "cannot read the linger state"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			a := testApp(nil)
@@ -206,7 +205,7 @@ func TestValidatePodmanRefusesWithoutLinger(t *testing.T) {
 	}
 	a := testApp(nil)
 	useHost(&a, linuxHost(t.TempDir(), nil))
-	r := &probeRunner{}
+	r := newProbe(&probeFake{})
 	if code, stderr := runPodmanVerb(t, "validate", podmanEnv(), a.withRunner(r)); code != 0 {
 		t.Errorf("a lingering user with a mappable runAs validates: exit=%d\n%s", code, stderr)
 	}
@@ -222,24 +221,24 @@ func TestPodmanRunAsAgainstTheSubIDRanges(t *testing.T) {
 	for _, c := range []struct {
 		name    string
 		runAs   string
-		r       *probeRunner
+		r       *probeFake
 		files   map[string]string
 		wantErr []string
 		probes  int
 	}{
-		{"inside the range", "", &probeRunner{}, files, nil, 1},
-		{"uid outside the range", "70000:0", &probeRunner{}, files,
+		{"inside the range", "", newProbe(&probeFake{}), files, nil, 1},
+		{"uid outside the range", "70000:0", newProbe(&probeFake{}), files,
 			[]string{"podman.runAs 70000:0: container uid 70000 is outside this user's subuid ranges (0:1 1:65536).", fix,
 				"podman system migrate", "or to default"}, 1},
-		{"gid outside the range", "1000:70000", &probeRunner{}, files,
+		{"gid outside the range", "1000:70000", newProbe(&probeFake{}), files,
 			[]string{"podman.runAs 1000:70000: container gid 70000 is outside this user's subgid ranges (0:1 1:65536)."}, 1},
-		{"no allocation at all", "1000:0", &probeRunner{noMaps: true}, files,
+		{"no allocation at all", "1000:0", newProbe(&probeFake{noMaps: true}), files,
 			[]string{"podman.runAs 1000:0: this user has no subuid allocation, so container uid 1000 cannot be mapped"}, 1},
-		{"id 0 needs no range", "0:0", &probeRunner{noMaps: true}, files, nil, 0},
-		{"default needs no range", "default", &probeRunner{noMaps: true}, files, nil, 0},
-		{"unreadable files: the range is not computed", "70000:0", &probeRunner{}, nil,
+		{"id 0 needs no range", "0:0", newProbe(&probeFake{noMaps: true}), files, nil, 0},
+		{"default needs no range", "default", newProbe(&probeFake{noMaps: true}), files, nil, 0},
+		{"unreadable files: the range is not computed", "70000:0", newProbe(&probeFake{}), nil,
 			[]string{"--add-subuids 100000-170000 --add-subgids 100000-170000 alice   # /etc/subuid unreadable: check this does not overlap"}, 1},
-		{"probe fails", "1000:0", &probeRunner{mapErr: errors.New("exit status 125")}, files,
+		{"probe fails", "1000:0", newProbe(&probeFake{mapErr: errors.New("exit status 125")}), files,
 			[]string{`cannot check podman.runAs 1000:0 against this user's subuid and subgid ranges`, "exit status 125"}, 1},
 	} {
 		section := podmanEnv()
@@ -267,7 +266,7 @@ func TestPodmanRunAsAgainstTheSubIDRanges(t *testing.T) {
 				t.Errorf("unit written = %v with errors %q", wrote, c.wantErr)
 			}
 			if len(c.wantErr) > 0 && c.r.ran("podman", "secret") {
-				t.Errorf("nothing may be stored after a refusal, got %+v", c.r.calls)
+				t.Errorf("nothing may be stored after a refusal, got %+v", c.r.Calls())
 			}
 		})
 		// validate reports it as a host error, exit 1.
@@ -312,8 +311,8 @@ func TestPodmanRootfulRule(t *testing.T) {
 				if code != 2 || !strings.Contains(stderr, c.want) {
 					t.Errorf("exit=%d, want 2 naming %q:\n%s", code, c.want, stderr)
 				}
-				if len(f.calls) != 0 {
-					t.Errorf("nothing may run, got %+v", f.calls)
+				if len(f.Calls()) != 0 {
+					t.Errorf("nothing may run, got %+v", f.Calls())
 				}
 			})
 		}
@@ -321,16 +320,16 @@ func TestPodmanRootfulRule(t *testing.T) {
 	t.Run("root asking for rootful drives the system manager", func(t *testing.T) {
 		a := testApp(nil)
 		useHost(&a, asRoot(linuxHost(t.TempDir(), nil)))
-		r := &probeRunner{}
+		r := newProbe(&probeFake{})
 		code, stderr := runPodmanVerb(t, "start", podmanEnv()+rootful, a.withRunner(r))
 		if code != 0 {
 			t.Fatalf("exit=%d\n%s", code, stderr)
 		}
-		if want := []string{"systemctl", "start", "solmq-conn.service"}; !reflect.DeepEqual(r.calls[len(r.calls)-1].argv, want) {
-			t.Errorf("calls = %+v, want a system-manager start", r.calls)
+		if want := []string{"systemctl", "start", "solmq-conn.service"}; !reflect.DeepEqual(r.Calls()[len(r.Calls())-1].Argv, want) {
+			t.Errorf("calls = %+v, want a system-manager start", r.Calls())
 		}
-		if r.calls[len(r.calls)-1].env != nil {
-			t.Errorf("a rootful scope carries no session, got %v", r.calls[len(r.calls)-1].env)
+		if r.Calls()[len(r.Calls())-1].Env != nil {
+			t.Errorf("a rootful scope carries no session, got %v", r.Calls()[len(r.Calls())-1].Env)
 		}
 	})
 }
@@ -352,8 +351,8 @@ func TestPodmanScopeRefusals(t *testing.T) {
 			useHost(&a, h)
 			f := useFakeRunner(t)
 			code, stderr := runPodmanVerb(t, verb, podmanEnv(), a.withRunner(f))
-			if code != 2 || !strings.Contains(stderr, `XDG_CONFIG_HOME is "rel/config"`) || len(f.calls) != 0 {
-				t.Errorf("%s: exit=%d, calls=%+v, want 2 naming it with nothing run:\n%s", verb, code, f.calls, stderr)
+			if code != 2 || !strings.Contains(stderr, `XDG_CONFIG_HOME is "rel/config"`) || len(f.Calls()) != 0 {
+				t.Errorf("%s: exit=%d, calls=%+v, want 2 naming it with nothing run:\n%s", verb, code, f.Calls(), stderr)
 			}
 		}
 	})
@@ -365,8 +364,8 @@ func TestPodmanScopeRefusals(t *testing.T) {
 		for _, verb := range []string{"deploy", "remove", "start"} {
 			f := useFakeRunner(t)
 			code, stderr := runPodmanVerb(t, verb, podmanEnv(), a.withRunner(f))
-			if code != 1 || !strings.Contains(stderr, "/run/user/1000 does not exist") || len(f.calls) != 0 {
-				t.Errorf("%s: exit=%d, calls=%+v, want 1 naming the directory with nothing run:\n%s", verb, code, f.calls, stderr)
+			if code != 1 || !strings.Contains(stderr, "/run/user/1000 does not exist") || len(f.Calls()) != 0 {
+				t.Errorf("%s: exit=%d, calls=%+v, want 1 naming the directory with nothing run:\n%s", verb, code, f.Calls(), stderr)
 			}
 		}
 		// validate reports it as a host error.

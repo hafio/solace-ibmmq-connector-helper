@@ -99,8 +99,9 @@ in [configuration.md](configuration.md), the verbs in
   changes only when a credential does. Kubernetes keeps it random, since its
   config Secret may be readable where the credentials' Secret is not, and so
   does a docker or podman deployment with no secret at all.
-- **`generate --platform kubernetes` embeds every Secret.** The manifest is
-  written `0600` with `-o`; treat it as sensitive. Docker and podman write no
+- **`generate --platform kubernetes` embeds every Secret.** With `-o` the manifest
+  takes the umask's mode (0644 under 022), so set `umask 077` first on a shared host and
+  treat the file as sensitive. Docker and podman write no
   credential to disk.
 - **A kubernetes `secrets.credentials.existing` Secret needs the derived keys
   too.** `-env` credentials use your variable names; a literal needs its

@@ -24,15 +24,20 @@ import (
 
 	"github.com/hafio/go-deploy-utility/confirm"
 	"github.com/hafio/go-deploy-utility/containerart/compose"
+	"github.com/hafio/go-deploy-utility/containerart/quadlet"
 	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/kube"
+	"github.com/hafio/go-deploy-utility/kube/kubetest"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"github.com/hafio/go-deploy-utility/notice"
 	"github.com/hafio/go-deploy-utility/output"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
+	"github.com/hafio/go-deploy-utility/systemd/systemdtest"
 	gduwatch "github.com/hafio/go-deploy-utility/watch"
+	"github.com/hafio/go-deploy-utility/watch/watchtest"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/certfixture"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/dockergen"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
@@ -320,30 +325,9 @@ func withPrompter(a *app, terminal bool, input string) *bytes.Buffer {
 
 // ---- deploy/remove seam helpers -------------------------------------------------
 
-// fakeRunner records every invocation reaching the deploy/remove seam so tests
-// can assert the exact argv/stdin/env without starting a process (mirrors
-// internal/runner/runner_test.go's fakeRunner).
-//
-// err, when set, fails every call from index failFrom onward (0 by default, so
-// it fails from the very first call -- the preflight probe, now that one always
-// precedes the mutating command). A test that needs the probe to succeed but
-// the real deploy/remove call to fail sets failFrom to the index of that call.
-// The failure is a command that ran and exited 1 (asExit), as the module's
-// clients read one.
-type fakeRunner struct {
-	noAttach
-	calls    []fakeCall
-	err      error
-	failFrom int
-}
-
-// noAttach is the Attach half of gdurunner.Runner for the fakes that never open
-// a session: a call that reaches it is a bug in the test, so it fails loudly.
-type noAttach struct{}
-
-func (noAttach) Attach(c gdurunner.Cmd, _, _, _ *os.File) (int, error) {
-	return 0, fmt.Errorf("%s: this fake does not attach", c.Argv[0])
-}
+// The deploy/remove seam's fake is M's runnertest.Fake. The scripts below are what a test
+// gives it: defaultScript is the answer to a command nothing else scripted, failFromScript
+// fails every call from an index on, and queueScript answers each call in turn from a queue.
 
 // scriptOut writes a fake's scripted output to the stream a caller handed it. A nil
 // writer discards the stream, as the shared runner's does.
@@ -376,93 +360,89 @@ func asExit(err error) error {
 	return exitCoded{err}
 }
 
-// scriptRun writes what a fake says for one call: s on stdout when the call succeeded,
-// and on both streams when it failed -- a real engine writes the reason to stderr, the
-// module keeps stderr for its error and reads a verdict ("no") or an answer printed
-// before the failure from stdout, so the one scripted string serves either reader.
-func scriptRun(stdout, stderr io.Writer, s string, failed bool) {
-	scriptOut(stdout, s)
-	if failed {
-		scriptOut(stderr, s)
-	}
+// defaultScript is what a fake says to a command a test did not script, in front of rest
+// (which answers whatever is left, and the zero Reply when nil): M's default answers to
+// the commands its own clients send -- "yes" to a kubectl auth can-i (rbac.Run refuses
+// anything else), namespace/<ns> to the namespace read (an existing namespace, so a deploy
+// has nothing more to ask) and the program `systemctl show -p ExecStart` names.
+func defaultScript(rest runnertest.Script) runnertest.Script {
+	return kubetest.CanI(kubetest.Namespaces(systemdtest.UnitProgram(rest, "/usr/bin/podman")))
 }
 
-type fakeCall struct {
-	argv  []string
-	stdin string
-	env   []string
+// outScript answers "out" on stdout to every call it is handed.
+func outScript(int, runnertest.Call) runnertest.Reply { return runnertest.Reply{Stdout: "out"} }
+
+// failReply is the reply of a call that failed with err: a command that ran and exited 1
+// (asExit) unless err already carries a status, and the stdout the call would have had on
+// both streams, so a scripted "Error from server (Forbidden)" is a refusal
+// and a scripted "no" is a verdict, as on a real cluster.
+func failReply(out string, err error) runnertest.Reply {
+	return runnertest.Reply{Stdout: out, Stderr: out, Err: asExit(err)}
 }
 
-func (f *fakeRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, stderr io.Writer) error {
-	idx := len(f.calls)
-	f.calls = append(f.calls, fakeCall{argv: c.Argv, stdin: string(c.Stdin), env: c.Env})
-	failed := f.err != nil && idx >= f.failFrom
-	scriptRun(stdout, stderr, defaultAnswer(c.Argv), failed)
-	if failed {
-		return asExit(f.err)
-	}
-	return nil
-}
-
-// defaultAnswer is what a fake says to a command a test did not script: "yes" to a
-// kubectl auth can-i (rbac.Run refuses anything else), namespace/<ns> to the
-// namespace read (an existing namespace, so a deploy has nothing more to ask), and
-// "out" otherwise.
-func defaultAnswer(argv []string) string {
-	for i := 0; i+1 < len(argv); i++ {
-		switch {
-		case argv[i] == "auth" && argv[i+1] == "can-i":
-			return "yes\n"
-		case argv[i] == "get" && argv[i+1] == "namespace" && i+2 < len(argv):
-			return "namespace/" + argv[i+2] + "\n"
-		case argv[i] == "-p" && argv[i+1] == "ExecStart":
-			return unitExecStart
+// failFromScript answers as defaultScript (and "out" otherwise), except that every call from
+// index from onward fails with err (the failure of a command that ran and exited 1). A test
+// that needs the preflight probe to succeed but the real deploy/remove call to fail sets
+// from to the index of that call; with 0 it fails from the very first call.
+func failFromScript(err error, from int) runnertest.Script {
+	def := defaultScript(outScript)
+	return func(n int, c runnertest.Call) runnertest.Reply {
+		r := def(n, c)
+		if err != nil && n >= from {
+			return failReply(r.Stdout, err)
 		}
+		return r
 	}
-	return "out"
 }
 
-// useFakeRunner returns a fake that captures argv instead of starting a
-// process. Callers pass it to dispatch (not run, which always uses the
-// production gdurunner.Exec{}) so the fake reaches the deploy/remove seam as an
-// explicit argument rather than through mutable package state.
-func useFakeRunner(t *testing.T) *fakeRunner {
+// newFake is a fake that records every call and answers by defaultScript, "out" otherwise.
+// Pass it to dispatch (not run, which always uses the production gdurunner.Exec{}) so it
+// reaches the deploy/remove seam as an explicit argument rather than through mutable
+// package state. It refuses Attach.
+func newFake() *runnertest.Fake {
+	return &runnertest.Fake{Script: defaultScript(outScript), NoAttach: true}
+}
+
+// failingFake is newFake failing every call from index from onward with err.
+func failingFake(err error, from int) *runnertest.Fake {
+	return &runnertest.Fake{Script: failFromScript(err, from), NoAttach: true}
+}
+
+// useFakeRunner returns newFake for a test that reads better with the t in hand.
+func useFakeRunner(t *testing.T) *runnertest.Fake {
 	t.Helper()
-	return &fakeRunner{}
+	return newFake()
 }
 
-// queuedResp is one (out, err) pair a queueRunner call returns.
+// queuedResp is one (out, err) pair a queued call returns.
 type queuedResp struct {
 	out string
 	err error
 }
 
-// queueRunner is a fakeRunner variant status's tests need: each call in a
-// sequence returns its own (out, err) pair (e.g. probe-absent, then
-// install-succeeds, then run-standby) rather than fakeRunner's uniform
-// "fail from index N onward". Calls beyond len(resp) succeed with no output,
-// except that a kubectl auth can-i still answers "yes" and the namespace read
-// still finds the namespace (defaultAnswer).
+// queueScript answers each call in turn from resp (e.g. probe-absent, then
+// install-succeeds, then run-standby) rather than failFromScript's uniform "fail from index
+// N onward". Calls beyond len(resp) succeed with no output, except that a kubectl auth
+// can-i still answers "yes" and the namespace read still finds the namespace
+// (defaultScript).
 //
-// An err is a command that ran and exited 1 (asExit) unless it already carries a
-// status, and its out reaches both streams (scriptRun), so a queued "Error from
-// server (Forbidden)" is a refusal and a queued "no" is a verdict, as on a real
-// cluster.
-type queueRunner struct {
-	noAttach
-	calls []fakeCall
-	resp  []queuedResp
+// An err is a command that ran and exited 1 (asExit) unless it already carries a status,
+// and its out reaches both streams (failReply).
+func queueScript(resp []queuedResp) runnertest.Script {
+	replies := make([]runnertest.Reply, len(resp))
+	for i, r := range resp {
+		if r.err != nil {
+			replies[i] = failReply(r.out, r.err)
+		} else {
+			replies[i] = runnertest.Reply{Stdout: r.out}
+		}
+	}
+	return runnertest.SeqThen(defaultScript(nil), replies...)
 }
 
-func (q *queueRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, stderr io.Writer) error {
-	idx := len(q.calls)
-	q.calls = append(q.calls, fakeCall{argv: c.Argv, stdin: string(c.Stdin), env: c.Env})
-	if idx < len(q.resp) {
-		scriptRun(stdout, stderr, q.resp[idx].out, q.resp[idx].err != nil)
-		return asExit(q.resp[idx].err)
-	}
-	scriptOut(stdout, strings.TrimPrefix(defaultAnswer(c.Argv), "out"))
-	return nil
+// queueFake is a fake that answers by queueScript. It refuses Attach.
+func queueFake(resp []queuedResp) *runnertest.Fake {
+	return &runnertest.Fake{Script: queueScript(resp), NoAttach: true}
 }
 
 // ---- a) exit-code contract -----------------------------------------------------
@@ -528,14 +508,14 @@ func TestExitCodeContract(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			f := &fakeRunner{}
+			f := newFake()
 			if got := dispatch(c.args, testApp(f)); got != c.want {
 				t.Errorf("dispatch(%v) = %d, want %d", c.args, got, c.want)
 			}
 			// Every case here is a rejection (bad usage or a missing deploy section):
 			// none of them should ever reach the runner.
-			if len(f.calls) != 0 {
-				t.Errorf("dispatch(%v): runner must not be invoked on a rejection, got %d calls", c.args, len(f.calls))
+			if len(f.Calls()) != 0 {
+				t.Errorf("dispatch(%v): runner must not be invoked on a rejection, got %d calls", c.args, len(f.Calls()))
 			}
 		})
 	}
@@ -618,7 +598,7 @@ func TestUsageExitEachPrintsEveryJoinedProblem(t *testing.T) {
 func TestAutoCompleteDispatchPrintsScript(t *testing.T) {
 	for _, shell := range targetNames("auto-complete") {
 		t.Run(shell, func(t *testing.T) {
-			f := &fakeRunner{}
+			f := newFake()
 			code := -1
 			out := captureStdout(t, func() { code = dispatch([]string{"auto-complete", shell}, testApp(f)) })
 			if code != 0 {
@@ -627,8 +607,8 @@ func TestAutoCompleteDispatchPrintsScript(t *testing.T) {
 			if !strings.Contains(out, "solmq-conn-util") {
 				t.Errorf("auto-complete %s: stdout does not look like a completion script: %q", shell, truncate(out))
 			}
-			if len(f.calls) != 0 {
-				t.Errorf("auto-complete %s: runner must not be invoked, got %d calls", shell, len(f.calls))
+			if len(f.Calls()) != 0 {
+				t.Errorf("auto-complete %s: runner must not be invoked, got %d calls", shell, len(f.Calls()))
 			}
 		})
 	}
@@ -673,7 +653,7 @@ func TestVerbAliasesDispatchLikeCanonical(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.alias, func(t *testing.T) {
-			fCanon, fAlias := &fakeRunner{}, &fakeRunner{}
+			fCanon, fAlias := newFake(), newFake()
 			var canonCode, aliasCode int
 			var canonErrOut, aliasErrOut string
 			canonOut := captureStdout(t, func() {
@@ -695,11 +675,25 @@ func TestVerbAliasesDispatchLikeCanonical(t *testing.T) {
 			if aliasErrOut != canonErrOut {
 				t.Errorf("dispatch(%s %v) stderr = %q, want %q (canonical %s)", c.alias, c.rest, aliasErrOut, canonErrOut, c.canonical)
 			}
-			if !reflect.DeepEqual(fAlias.calls, fCanon.calls) {
-				t.Errorf("dispatch(%s %v) runner calls = %v, want %v (canonical %s)", c.alias, c.rest, fAlias.calls, fCanon.calls, c.canonical)
+			if !sameCommands(fAlias.Calls(), fCanon.Calls()) {
+				t.Errorf("dispatch(%s %v) runner calls = %v, want %v (canonical %s)", c.alias, c.rest, fAlias.Calls(), fCanon.Calls(), c.canonical)
 			}
 		})
 	}
+}
+
+// sameCommands reports whether two runs made the same calls: the same argv, stdin and env
+// in the same order (the writers and flags of a call are not part of what it asked for).
+func sameCommands(a, b []runnertest.Call) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !reflect.DeepEqual(a[i].Argv, b[i].Argv) || !bytes.Equal(a[i].Stdin, b[i].Stdin) || !reflect.DeepEqual(a[i].Env, b[i].Env) {
+			return false
+		}
+	}
+	return true
 }
 
 // ---- a2) command-model / dispatch drift guard ------------------------------------
@@ -928,7 +922,7 @@ func TestLoadEnvExcludesEnvFileFromWorkflowSet(t *testing.T) {
 
 // ---- g) deploy/remove via the runner seam ----------------------------------------
 //
-// These tests call dispatch directly (not run) so they can pass a fakeRunner
+// These tests call dispatch directly (not run) so they can pass a fake runner
 // explicitly instead of mutating package-level state.
 
 func TestDeployKubernetesSeamHappyPath(t *testing.T) {
@@ -943,27 +937,27 @@ func TestDeployKubernetesSeamHappyPath(t *testing.T) {
 	// The read-only probes come first, one per kind the manifest writes
 	// (deployments and secrets: the config Secret and the credentials Secret), then the namespace
 	// read (it exists, so nothing is created), the apply, and the rollout wait.
-	if len(f.calls) != kubeProbes+3 {
-		t.Fatalf("want %d calls to the runner (probes, namespace read, apply, rollout status), got %d: %+v", kubeProbes+3, len(f.calls), f.calls)
+	if len(f.Calls()) != kubeProbes+3 {
+		t.Fatalf("want %d calls to the runner (probes, namespace read, apply, rollout status), got %d: %+v", kubeProbes+3, len(f.Calls()), f.Calls())
 	}
 	for i, resource := range []string{"deployments", "secrets"} {
 		want := []string{"kubectl", "auth", "can-i", "create", resource, "-n", "solace-connectors"}
-		if !reflect.DeepEqual(f.calls[i].argv, want) {
-			t.Errorf("probe %d argv = %v, want %v", i, f.calls[i].argv, want)
+		if !reflect.DeepEqual(f.Calls()[i].Argv, want) {
+			t.Errorf("probe %d argv = %v, want %v", i, f.Calls()[i].Argv, want)
 		}
 	}
-	if want := []string{"kubectl", "get", "namespace", "solace-connectors", "--ignore-not-found", "-o", "name"}; !reflect.DeepEqual(f.calls[kubeProbes].argv, want) {
-		t.Errorf("namespace read argv = %v, want %v", f.calls[kubeProbes].argv, want)
+	if want := []string{"kubectl", "get", "namespace", "solace-connectors", "--ignore-not-found", "-o", "name"}; !reflect.DeepEqual(f.Calls()[kubeProbes].Argv, want) {
+		t.Errorf("namespace read argv = %v, want %v", f.Calls()[kubeProbes].Argv, want)
 	}
-	apply := f.calls[kubeProbes+1]
-	if want := []string{"kubectl", "apply", "-f", "-"}; !reflect.DeepEqual(apply.argv, want) {
-		t.Errorf("argv = %v, want %v", apply.argv, want)
+	apply := f.Calls()[kubeProbes+1]
+	if want := []string{"kubectl", "apply", "-f", "-"}; !reflect.DeepEqual(apply.Argv, want) {
+		t.Errorf("argv = %v, want %v", apply.Argv, want)
 	}
-	if !strings.Contains(apply.stdin, "kind: Deployment") {
-		t.Errorf("manifest on stdin missing kind: Deployment:\n%s", apply.stdin)
+	if !strings.Contains(string(apply.Stdin), "kind: Deployment") {
+		t.Errorf("manifest on stdin missing kind: Deployment:\n%s", string(apply.Stdin))
 	}
-	if want := []string{"kubectl", "rollout", "status", "deployment/solmq-connector", "-n", "solace-connectors", "--timeout=300s"}; !reflect.DeepEqual(f.calls[kubeProbes+2].argv, want) {
-		t.Errorf("rollout wait argv = %v, want %v", f.calls[kubeProbes+2].argv, want)
+	if want := []string{"kubectl", "rollout", "status", "deployment/solmq-connector", "-n", "solace-connectors", "--timeout=300s"}; !reflect.DeepEqual(f.Calls()[kubeProbes+2].Argv, want) {
+		t.Errorf("rollout wait argv = %v, want %v", f.Calls()[kubeProbes+2].Argv, want)
 	}
 }
 
@@ -971,7 +965,7 @@ func TestRemoveKubernetesSeamHappyPath(t *testing.T) {
 	// The probes, the manifest delete, the namespace read (a kind listing, then the
 	// objects of the empty namespace, so the run reaches the namespace questions),
 	// the permission probe for deleting it, and the delete.
-	f := &queueRunner{resp: removeResp(gateResp()...)}
+	f := queueFake(removeResp(gateResp()...))
 	// remove asks before it tears down; this test is about the argv that
 	// follows, so it answers yes, then yes and the name to the namespace. The
 	// prompts themselves are covered below.
@@ -984,26 +978,26 @@ func TestRemoveKubernetesSeamHappyPath(t *testing.T) {
 	if code := dispatch([]string{"remove", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 0 {
 		t.Fatalf("exit=%d", code)
 	}
-	if len(f.calls) != removeCalls {
-		t.Fatalf("want %d calls (probes, delete, kinds, listing, delete probe, namespace delete), got %d: %+v", removeCalls, len(f.calls), f.calls)
+	if len(f.Calls()) != removeCalls {
+		t.Fatalf("want %d calls (probes, delete, kinds, listing, delete probe, namespace delete), got %d: %+v", removeCalls, len(f.Calls()), f.Calls())
 	}
 	// The teardown asks delete of exactly the kinds it deletes, in the order the
 	// objects appear (gen.KubernetesRemoveSet): kubeEnv names the instance and its
 	// namespace and nothing else, so the Deployment and the config Secret.
 	for i, resource := range []string{"deployments", "secrets"} {
 		want := []string{"kubectl", "auth", "can-i", "delete", resource, "-n", "solace-connectors"}
-		if !reflect.DeepEqual(f.calls[i].argv, want) {
-			t.Errorf("probe %d argv = %v, want %v", i, f.calls[i].argv, want)
+		if !reflect.DeepEqual(f.Calls()[i].Argv, want) {
+			t.Errorf("probe %d argv = %v, want %v", i, f.Calls()[i].Argv, want)
 		}
 	}
-	del := f.calls[removeProbes]
-	if want := []string{"kubectl", "delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}; !reflect.DeepEqual(del.argv, want) {
-		t.Errorf("argv = %v, want %v", del.argv, want)
+	del := f.Calls()[removeProbes]
+	if want := []string{"kubectl", "delete", "-f", "-", "--ignore-not-found", "--timeout=300s"}; !reflect.DeepEqual(del.Argv, want) {
+		t.Errorf("argv = %v, want %v", del.Argv, want)
 	}
 	// What is deleted goes by kind and derived name alone, never by label, and a
 	// name that is not there is no error (--ignore-not-found).
-	if got := teardownObjects(del.stdin); !reflect.DeepEqual(got, kubeTeardownObjects) {
-		t.Errorf("the teardown deletes %v, want %v:\n%s", got, kubeTeardownObjects, del.stdin)
+	if got := teardownObjects(string(del.Stdin)); !reflect.DeepEqual(got, kubeTeardownObjects) {
+		t.Errorf("the teardown deletes %v, want %v:\n%s", got, kubeTeardownObjects, string(del.Stdin))
 	}
 }
 
@@ -1079,7 +1073,7 @@ func TestDeployKubernetesProbesOperatorSecrets(t *testing.T) {
 		{"complete", queuedResp{"ca.p12\n", nil}, 0, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			f := &queueRunner{resp: append(yesProbes(kubeProbes), c.reply)}
+			f := queueFake(append(yesProbes(kubeProbes), c.reply))
 			dir := t.TempDir()
 			write(t, dir, "env.yaml", env)
 			write(t, dir, "10.yaml", tlsWF)
@@ -1090,20 +1084,20 @@ func TestDeployKubernetesProbesOperatorSecrets(t *testing.T) {
 			if code != c.wantCode {
 				t.Fatalf("exit = %d, want %d\n%s", code, c.wantCode, stderr)
 			}
-			if len(f.calls) <= kubeProbes {
-				t.Fatalf("no call after the probes: %+v", f.calls)
+			if len(f.Calls()) <= kubeProbes {
+				t.Fatalf("no call after the probes: %+v", f.Calls())
 			}
-			read := f.calls[kubeProbes].argv
+			read := f.Calls()[kubeProbes].Argv
 			if len(read) != 8 || !reflect.DeepEqual(read[:7], []string{"kubectl", "get", "secret", "broker-cert", "-n", "solace-connectors", "-o"}) ||
 				!strings.HasPrefix(read[7], "go-template=") || strings.Contains(strings.Join(read, " "), "json") {
 				t.Fatalf("call %d = %v, want a read of the key names of secret broker-cert in a go-template, never JSON", kubeProbes, read)
 			}
 			applied := false
-			for _, call := range f.calls {
-				applied = applied || reflect.DeepEqual(call.argv, []string{"kubectl", "apply", "-f", "-"})
+			for _, call := range f.Calls() {
+				applied = applied || reflect.DeepEqual(call.Argv, []string{"kubectl", "apply", "-f", "-"})
 			}
 			if applied != c.wantApply {
-				t.Errorf("applied = %v, want %v: %+v\n%s", applied, c.wantApply, f.calls, stderr)
+				t.Errorf("applied = %v, want %v: %+v\n%s", applied, c.wantApply, f.Calls(), stderr)
 			}
 			if c.name != "complete" && !strings.Contains(stderr, "the Secret broker-cert") {
 				t.Errorf("stderr names no Secret:\n%s", stderr)
@@ -1124,8 +1118,8 @@ func TestDeployKubernetesSeamRejectsUnsafeCommand(t *testing.T) {
 	if code := dispatch([]string{"deploy", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, testApp(f)); code != 2 {
 		t.Fatalf("unsafe kubernetes.cli should exit 2, got %d", code)
 	}
-	if len(f.calls) != 0 {
-		t.Fatalf("nothing must reach the runner when the command is rejected, got %d calls", len(f.calls))
+	if len(f.Calls()) != 0 {
+		t.Fatalf("nothing must reach the runner when the command is rejected, got %d calls", len(f.Calls()))
 	}
 }
 
@@ -1146,8 +1140,8 @@ func TestDeployKubernetesRefusesAnExistingKeyOnASecretItWrites(t *testing.T) {
 	if code != 2 || !strings.Contains(stderr, msg) {
 		t.Fatalf("deploy exit=%d, want 2 with the message\n%s", code, stderr)
 	}
-	if len(f.calls) != 0 {
-		t.Fatalf("nothing must reach kubectl, got %d calls", len(f.calls))
+	if len(f.Calls()) != 0 {
+		t.Fatalf("nothing must reach kubectl, got %d calls", len(f.Calls()))
 	}
 	for _, args := range [][]string{{"validate", "-e", env}, {"generate", "--platform", "kubernetes", "-e", env}} {
 		var c int
@@ -1173,7 +1167,7 @@ func TestDeployKubernetesRefusesAnExistingKeyOnASecretItWrites(t *testing.T) {
 func TestRemoveKubernetesSeamPromptsBeforeTearingDown(t *testing.T) {
 	for _, answer := range []string{"y", "yes", "YES", "Y"} {
 		t.Run(answer, func(t *testing.T) {
-			f := &queueRunner{resp: removeResp(gateResp()...)}
+			f := queueFake(removeResp(gateResp()...))
 			a := testApp(nil)
 			withPrompter(&a, true, answer+"\n"+answer+"\n"+kubeNS+"\n")
 			dir := t.TempDir()
@@ -1186,8 +1180,8 @@ func TestRemoveKubernetesSeamPromptsBeforeTearingDown(t *testing.T) {
 			// The same answer approves the namespace question too, and the name is
 			// typed, so every call happens: probes, delete, the namespace read, the
 			// delete probe and the namespace delete.
-			if len(f.calls) != removeCalls {
-				t.Fatalf("want %d calls, got %d: %+v", removeCalls, len(f.calls), f.calls)
+			if len(f.Calls()) != removeCalls {
+				t.Fatalf("want %d calls, got %d: %+v", removeCalls, len(f.Calls()), f.Calls())
 			}
 		})
 	}
@@ -1214,8 +1208,8 @@ func TestRemoveDeclinedTouchesNothing(t *testing.T) {
 			if code != 0 {
 				t.Fatalf("exit=%d, want 0 -- a teardown declined on purpose did not fail", code)
 			}
-			if len(f.calls) != 0 {
-				t.Fatalf("nothing may run when the teardown is declined, got %d calls: %+v", len(f.calls), f.calls)
+			if len(f.Calls()) != 0 {
+				t.Fatalf("nothing may run when the teardown is declined, got %d calls: %+v", len(f.Calls()), f.Calls())
 			}
 			if !strings.Contains(stderr, "cancelled") {
 				t.Errorf("a declined teardown should say so, got:\n%s", stderr)
@@ -1228,7 +1222,7 @@ func TestRemoveDeclinedTouchesNothing(t *testing.T) {
 // no question at all, rather than asking it and ignoring the answer. Alone it never
 // deletes the namespace, which stays with a warning naming the flag that would.
 func TestRemoveNoPromptSkipsThePromptEntirely(t *testing.T) {
-	f := &queueRunner{resp: removeResp()}
+	f := queueFake(removeResp())
 	a := testApp(nil)
 	out := withPrompter(&a, true, "n\nn\n")
 
@@ -1244,8 +1238,8 @@ func TestRemoveNoPromptSkipsThePromptEntirely(t *testing.T) {
 		t.Fatalf("exit=%d, want 0", code)
 	}
 	// Probes and the delete: the namespace is kept before anything is read.
-	if len(f.calls) != removeProbes+1 {
-		t.Fatalf("want %d calls, got %d: %+v", removeProbes+1, len(f.calls), f.calls)
+	if len(f.Calls()) != removeProbes+1 {
+		t.Fatalf("want %d calls, got %d: %+v", removeProbes+1, len(f.Calls()), f.Calls())
 	}
 	if out.Len() != 0 {
 		t.Errorf("--no-prompt must not prompt at all, got %q", out.String())
@@ -1259,7 +1253,7 @@ func TestRemoveNoPromptSkipsThePromptEntirely(t *testing.T) {
 // answer every question, so an empty namespace is deleted with nothing asked, after the
 // reads and the permission probe.
 func TestRemoveNoPromptDeleteNamespaceRemovesAnEmptyNamespace(t *testing.T) {
-	f := &queueRunner{resp: removeResp(gateResp()...)}
+	f := queueFake(removeResp(gateResp()...))
 	a := testApp(nil)
 	out := withPrompter(&a, true, "n\nn\n")
 
@@ -1267,14 +1261,14 @@ func TestRemoveNoPromptDeleteNamespaceRemovesAnEmptyNamespace(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0\n%s", code, stderr)
 	}
-	if len(f.calls) != removeCalls {
-		t.Fatalf("want %d calls, got %d: %+v", removeCalls, len(f.calls), f.calls)
+	if len(f.Calls()) != removeCalls {
+		t.Fatalf("want %d calls, got %d: %+v", removeCalls, len(f.Calls()), f.Calls())
 	}
 	if out.Len() != 0 {
 		t.Errorf("both flags must not prompt at all, got %q", out.String())
 	}
-	if want := []string{"kubectl", "delete", "namespace", "solace-connectors", "--ignore-not-found", "--timeout=300s"}; !reflect.DeepEqual(f.calls[removeCalls-1].argv, want) {
-		t.Errorf("the namespace delete = %v, want %v", f.calls[removeCalls-1].argv, want)
+	if want := []string{"kubectl", "delete", "namespace", "solace-connectors", "--ignore-not-found", "--timeout=300s"}; !reflect.DeepEqual(f.Calls()[removeCalls-1].Argv, want) {
+		t.Errorf("the namespace delete = %v, want %v", f.Calls()[removeCalls-1].Argv, want)
 	}
 	if !strings.Contains(stderr, "[ ok ] namespace solace-connectors removed") {
 		t.Errorf("a deleted namespace reports ok:\n%s", stderr)
@@ -1305,8 +1299,8 @@ func TestRemoveNonTTYFailsFastNamingTheFlag(t *testing.T) {
 	if want := "confirming the teardown interactively"; !strings.Contains(stderr, want) || !strings.Contains(stderr, "pass "+noPromptFlagName+" instead") {
 		t.Errorf("the refusal must say %q and \"pass %s instead\", got:\n%s", want, noPromptFlagName, stderr)
 	}
-	if len(f.calls) != 0 {
-		t.Fatalf("nothing may run, got %d calls: %+v", len(f.calls), f.calls)
+	if len(f.Calls()) != 0 {
+		t.Fatalf("nothing may run, got %d calls: %+v", len(f.Calls()), f.Calls())
 	}
 	if out.Len() != 0 {
 		t.Errorf("a non-terminal must not be asked anything, got %q", out.String())
@@ -1435,12 +1429,12 @@ func runKube(t *testing.T, a app, envPath string, args ...string) (int, string) 
 }
 
 // canIAsked lists the permission questions among calls, as "verb resource [flags]".
-func canIAsked(calls []fakeCall) []string {
+func canIAsked(calls []runnertest.Call) []string {
 	var out []string
 	for _, c := range calls {
-		for i := 0; i+1 < len(c.argv); i++ {
-			if c.argv[i] == "auth" && c.argv[i+1] == "can-i" {
-				out = append(out, strings.Join(c.argv[i+2:], " "))
+		for i := 0; i+1 < len(c.Argv); i++ {
+			if c.Argv[i] == "auth" && c.Argv[i+1] == "can-i" {
+				out = append(out, strings.Join(c.Argv[i+2:], " "))
 				break
 			}
 		}
@@ -1454,7 +1448,7 @@ func canIAsked(calls []fakeCall) []string {
 // never deployed. The namespace is a separate, checked step now; the manifest
 // must never carry it.
 func TestRemoveTeardownManifestOmitsTheNamespace(t *testing.T) {
-	f := &queueRunner{resp: removeResp(gateResp()...)}
+	f := queueFake(removeResp(gateResp()...))
 	a := testApp(nil)
 	withPrompter(&a, true, "y\ny\n"+kubeNS+"\n")
 	env := kubeFixture(t, kubeEnv)
@@ -1462,14 +1456,14 @@ func TestRemoveTeardownManifestOmitsTheNamespace(t *testing.T) {
 	if code, stderr := runKube(t, a.withRunner(f), env, "remove"); code != 0 {
 		t.Fatalf("exit=%d, want 0\n%s", code, stderr)
 	}
-	if strings.Contains(f.calls[removeProbes].stdin, "kind: Namespace") {
-		t.Fatalf("a teardown manifest must not carry the namespace:\n%s", f.calls[removeProbes].stdin)
+	if strings.Contains(string(f.Calls()[removeProbes].Stdin), "kind: Namespace") {
+		t.Fatalf("a teardown manifest must not carry the namespace:\n%s", string(f.Calls()[removeProbes].Stdin))
 	}
 	// The namespace goes by its own `delete namespace`, not by a document piped
 	// in, and only after the occupancy check and the permission probe passed.
-	last := f.calls[len(f.calls)-1]
-	if want := []string{"kubectl", "delete", "namespace", "solace-connectors", "--ignore-not-found", "--timeout=300s"}; !reflect.DeepEqual(last.argv, want) || last.stdin != "" {
-		t.Errorf("the namespace step = %v with stdin %q, want %v with none", last.argv, last.stdin, want)
+	last := f.Calls()[len(f.Calls())-1]
+	if want := []string{"kubectl", "delete", "namespace", "solace-connectors", "--ignore-not-found", "--timeout=300s"}; !reflect.DeepEqual(last.Argv, want) || string(last.Stdin) != "" {
+		t.Errorf("the namespace step = %v with stdin %q, want %v with none", last.Argv, string(last.Stdin), want)
 	}
 }
 
@@ -1485,8 +1479,8 @@ func TestDeployManifestOmitsTheNamespace(t *testing.T) {
 	if code, stderr := runKube(t, testApp(f), env, "deploy"); code != 0 {
 		t.Fatalf("deploy exit=%d\n%s", code, stderr)
 	}
-	if strings.Contains(f.calls[kubeProbes+1].stdin, "kind: Namespace") {
-		t.Errorf("the deploy manifest must carry no Namespace:\n%s", f.calls[kubeProbes+1].stdin)
+	if strings.Contains(string(f.Calls()[kubeProbes+1].Stdin), "kind: Namespace") {
+		t.Errorf("the deploy manifest must carry no Namespace:\n%s", string(f.Calls()[kubeProbes+1].Stdin))
 	}
 	var code int
 	out := captureStdout(t, func() { code = run([]string{"generate", "--platform", "kubernetes", "-e", env}) })
@@ -1549,7 +1543,7 @@ func TestDeployNamespaceFlow(t *testing.T) {
 			if c.wantNSApply {
 				resp = append(resp, c.applyNS)
 			}
-			q := &queueRunner{resp: resp}
+			q := queueFake(resp)
 			code, stderr := runKube(t, testApp(q), kubeFixture(t, kubeEnv), "deploy")
 			if code != c.wantCode {
 				t.Fatalf("exit = %d, want %d\n%s", code, c.wantCode, stderr)
@@ -1558,13 +1552,13 @@ func TestDeployNamespaceFlow(t *testing.T) {
 				t.Errorf("stderr lacks %q:\n%s", c.wantStderr, stderr)
 			}
 			var probed, nsApplied, applied int
-			for _, call := range q.calls {
+			for _, call := range q.Calls() {
 				switch {
-				case reflect.DeepEqual(call.argv, []string{"kubectl", "auth", "can-i", "create", "namespaces", "--all-namespaces"}):
+				case reflect.DeepEqual(call.Argv, []string{"kubectl", "auth", "can-i", "create", "namespaces", "--all-namespaces"}):
 					probed++
-				case call.stdin == nsDoc:
+				case string(call.Stdin) == nsDoc:
 					nsApplied++
-				case reflect.DeepEqual(call.argv, []string{"kubectl", "apply", "-f", "-"}):
+				case reflect.DeepEqual(call.Argv, []string{"kubectl", "apply", "-f", "-"}):
 					applied++
 				}
 			}
@@ -1572,15 +1566,15 @@ func TestDeployNamespaceFlow(t *testing.T) {
 				t.Errorf("the create-namespaces probe was asked %d times, want %v", probed, c.wantProbe)
 			}
 			if (nsApplied == 1) != c.wantNSApply || nsApplied > 1 {
-				t.Errorf("the Namespace was applied on its own %d times, want %v: %+v", nsApplied, c.wantNSApply, q.calls)
+				t.Errorf("the Namespace was applied on its own %d times, want %v: %+v", nsApplied, c.wantNSApply, q.Calls())
 			}
 			if (applied == 1) != c.wantManif || applied > 1 {
 				t.Errorf("the manifest was applied %d times, want %v", applied, c.wantManif)
 			}
 			if c.wantNSApply && c.wantManif {
 				// The Namespace is its own apply, before the manifest's.
-				ns := indexOfCall(q.calls, func(fc fakeCall) bool { return fc.stdin == nsDoc })
-				man := indexOfCall(q.calls, func(fc fakeCall) bool { return strings.Contains(fc.stdin, "kind: Deployment") })
+				ns := indexOfCall(q.Calls(), func(fc runnertest.Call) bool { return string(fc.Stdin) == nsDoc })
+				man := indexOfCall(q.Calls(), func(fc runnertest.Call) bool { return strings.Contains(string(fc.Stdin), "kind: Deployment") })
 				if ns < 0 || man < 0 || ns > man {
 					t.Errorf("the Namespace apply (call %d) must come before the manifest (call %d)", ns, man)
 				}
@@ -1590,7 +1584,7 @@ func TestDeployNamespaceFlow(t *testing.T) {
 }
 
 // indexOfCall is the index of the first call match accepts, or -1.
-func indexOfCall(calls []fakeCall, match func(fakeCall) bool) int {
+func indexOfCall(calls []runnertest.Call, match func(runnertest.Call) bool) int {
 	for i, c := range calls {
 		if match(c) {
 			return i
@@ -1620,7 +1614,7 @@ func TestDeployWaitsForTheRollout(t *testing.T) {
 			[]string{"[fail] deploy kubernetes:", "deployment/solmq-connector did not finish rolling out"}, "[ ok ]"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			q := &queueRunner{resp: append(yesProbes(kubeProbes), queuedResp{"namespace/solace-connectors\n", nil}, queuedResp{"", nil}, c.wait)}
+			q := queueFake(append(yesProbes(kubeProbes), queuedResp{"namespace/solace-connectors\n", nil}, queuedResp{"", nil}, c.wait))
 			code, stderr := runKube(t, testApp(q), kubeFixture(t, kubeEnv), "deploy")
 			if code != c.wantCode {
 				t.Fatalf("exit = %d, want %d\n%s", code, c.wantCode, stderr)
@@ -1633,15 +1627,15 @@ func TestDeployWaitsForTheRollout(t *testing.T) {
 			if strings.Contains(stderr, c.notStderr) {
 				t.Errorf("stderr must not carry %q:\n%s", c.notStderr, stderr)
 			}
-			if len(q.calls) != kubeProbes+3 {
-				t.Errorf("want probes, namespace read, apply and one wait, got %d calls: %+v", len(q.calls), q.calls)
+			if len(q.Calls()) != kubeProbes+3 {
+				t.Errorf("want probes, namespace read, apply and one wait, got %d calls: %+v", len(q.Calls()), q.Calls())
 			}
 		})
 	}
 	// A failed apply is not waited on.
-	q := &queueRunner{resp: append(yesProbes(kubeProbes), queuedResp{"namespace/solace-connectors\n", nil}, queuedResp{"denied", errors.New("exit status 1")})}
-	if code, _ := runKube(t, testApp(q), kubeFixture(t, kubeEnv), "deploy"); code != 1 || len(q.calls) != kubeProbes+2 {
-		t.Errorf("a failed apply must not wait: exit %d, calls %+v", code, q.calls)
+	q := queueFake(append(yesProbes(kubeProbes), queuedResp{"namespace/solace-connectors\n", nil}, queuedResp{"denied", errors.New("exit status 1")}))
+	if code, _ := runKube(t, testApp(q), kubeFixture(t, kubeEnv), "deploy"); code != 1 || len(q.Calls()) != kubeProbes+2 {
+		t.Errorf("a failed apply must not wait: exit %d, calls %+v", code, q.Calls())
 	}
 }
 
@@ -1707,7 +1701,7 @@ kubernetes:
 		t.Run(c.name, func(t *testing.T) {
 			f := useFakeRunner(t)
 			runKube(t, testApp(f), kubeFixture(t, c.env), "deploy")
-			if got := canIAsked(f.calls); !reflect.DeepEqual(got, c.deploy) {
+			if got := canIAsked(f.Calls()); !reflect.DeepEqual(got, c.deploy) {
 				t.Errorf("deploy asked %v, want %v", got, c.deploy)
 			}
 			f = useFakeRunner(t)
@@ -1716,15 +1710,15 @@ kubernetes:
 			runKube(t, a.withRunner(f), kubeFixture(t, c.env), "remove", noPromptFlagName)
 			// --no-prompt alone keeps the namespace before anything about it is
 			// asked, so the questions are the teardown's alone.
-			if got := canIAsked(f.calls); !reflect.DeepEqual(got, c.drop) {
+			if got := canIAsked(f.Calls()); !reflect.DeepEqual(got, c.drop) {
 				t.Errorf("remove asked %v, want %v", got, c.drop)
 			}
 			// With both flags the gate adds its one question, the delete of the namespace
 			// itself, asked in that namespace and not cluster-wide.
-			q := &queueRunner{resp: append(append(yesProbes(len(c.drop)), queuedResp{"", nil}), gateResp()...)}
+			q := queueFake(append(append(yesProbes(len(c.drop)), queuedResp{"", nil}), gateResp()...))
 			runKube(t, testApp(q), kubeFixture(t, c.env), "remove", noPromptFlagName, deleteNamespaceFlagName)
 			want := append(append([]string(nil), c.drop...), "delete namespaces/solace-connectors -n solace-connectors")
-			if got := canIAsked(q.calls); !reflect.DeepEqual(got, want) {
+			if got := canIAsked(q.Calls()); !reflect.DeepEqual(got, want) {
 				t.Errorf("remove with both flags asked %v, want %v", got, want)
 			}
 		})
@@ -1735,7 +1729,7 @@ kubernetes:
 // nothing is applied, and the later probes are not asked.
 func TestKubernetesRefusedProbeStopsBeforeAnyWrite(t *testing.T) {
 	resp := append(yesProbes(1), queuedResp{"no\n", errors.New("exit status 1")})
-	q := &queueRunner{resp: resp}
+	q := queueFake(resp)
 	code, stderr := runKube(t, testApp(q), kubeFixture(t, kubeEnv), "deploy")
 	if code != 1 {
 		t.Fatalf("exit = %d, want 1\n%s", code, stderr)
@@ -1743,19 +1737,19 @@ func TestKubernetesRefusedProbeStopsBeforeAnyWrite(t *testing.T) {
 	if want := `not allowed to create secrets in namespace "solace-connectors"`; !strings.Contains(stderr, want) {
 		t.Errorf("stderr lacks %q:\n%s", want, stderr)
 	}
-	if len(q.calls) != 2 {
-		t.Errorf("want the first two probes only, got %+v", q.calls)
+	if len(q.Calls()) != 2 {
+		t.Errorf("want the first two probes only, got %+v", q.Calls())
 	}
 }
 
 // TestRemoveNamespaceOccupiedLeavesItAlone is the case that motivated the flag:
 // another connector, or anything else, living in the same namespace.
 func TestRemoveNamespaceOccupiedLeavesItAlone(t *testing.T) {
-	q := &queueRunner{resp: removeResp(nsReads(
+	q := queueFake(removeResp(nsReads(
 		nsEntry("Deployment", "billing-api"),
 		nsEntry("StatefulSet", "postgres"),
 		nsEntry("PersistentVolumeClaim", "billing-data"),
-	)...)}
+	)...))
 	a := testApp(nil)
 	withPrompter(&a, true, "y\n")
 	env := kubeFixture(t, kubeEnv)
@@ -1765,8 +1759,8 @@ func TestRemoveNamespaceOccupiedLeavesItAlone(t *testing.T) {
 		t.Fatalf("exit=%d, want 0 -- the teardown succeeded", code)
 	}
 	// probes, delete, the two reads of the occupancy listing -- and nothing after it.
-	if len(q.calls) != removeProbes+1+2 {
-		t.Fatalf("the namespace must not be deleted, got %d calls: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != removeProbes+1+2 {
+		t.Fatalf("the namespace must not be deleted, got %d calls: %+v", len(q.Calls()), q.Calls())
 	}
 	for _, want := range []string{"deployment/billing-api", "statefulset/postgres", "persistentvolumeclaim/billing-data", "[warn] namespace solace-connectors was left in place: it still holds"} {
 		if !strings.Contains(stderr, want) {
@@ -1791,7 +1785,7 @@ func TestRemoveNamespaceEmptyPromptsSeparately(t *testing.T) {
 		{"", "", false},
 	} {
 		t.Run("answer="+c.answer+" typed="+c.typed, func(t *testing.T) {
-			q := &queueRunner{resp: removeResp(gateResp()...)}
+			q := queueFake(removeResp(gateResp()...))
 			// Three reads: yes to the teardown, the case's answer to the namespace, and
 			// the name typed after a yes. That separation is the point of the feature.
 			a := testApp(nil)
@@ -1808,11 +1802,11 @@ func TestRemoveNamespaceEmptyPromptsSeparately(t *testing.T) {
 			if c.deleted {
 				want = removeCalls
 			}
-			if len(q.calls) != want {
-				t.Fatalf("want %d calls, got %d: %+v", want, len(q.calls), q.calls)
+			if len(q.Calls()) != want {
+				t.Fatalf("want %d calls, got %d: %+v", want, len(q.Calls()), q.Calls())
 			}
 			if c.deleted {
-				if got, want := q.calls[removeCalls-1].argv, []string{"kubectl", "delete", "namespace", "solace-connectors", "--ignore-not-found", "--timeout=300s"}; !reflect.DeepEqual(got, want) {
+				if got, want := q.Calls()[removeCalls-1].Argv, []string{"kubectl", "delete", "namespace", "solace-connectors", "--ignore-not-found", "--timeout=300s"}; !reflect.DeepEqual(got, want) {
 					t.Errorf("the namespace delete = %v, want %v", got, want)
 				}
 				return
@@ -1829,7 +1823,7 @@ func TestRemoveNamespaceEmptyPromptsSeparately(t *testing.T) {
 // buffered reader, so one write answering all three ("y\ny\n<name>\n") is not half lost
 // to the first question's read-ahead.
 func TestRemoveSharesOneReaderAcrossBothQuestions(t *testing.T) {
-	q := &queueRunner{resp: removeResp(gateResp()...)}
+	q := queueFake(removeResp(gateResp()...))
 	a := testApp(nil)
 	out := withPrompter(&a, true, "y\ny\n"+kubeNS+"\n")
 	env := kubeFixture(t, kubeEnv)
@@ -1843,8 +1837,8 @@ func TestRemoveSharesOneReaderAcrossBothQuestions(t *testing.T) {
 	if !strings.Contains(out.String(), "type the namespace name (solace-connectors) to confirm its removal: ") {
 		t.Errorf("the typed name is asked after the yes, got %q", out.String())
 	}
-	if len(q.calls) != removeCalls {
-		t.Fatalf("every answer must be read, want %d calls (probes, delete, the gate's four), got %d: %+v", removeCalls, len(q.calls), q.calls)
+	if len(q.Calls()) != removeCalls {
+		t.Fatalf("every answer must be read, want %d calls (probes, delete, the gate's four), got %d: %+v", removeCalls, len(q.Calls()), q.Calls())
 	}
 }
 
@@ -1856,7 +1850,7 @@ func TestRemoveSharesOneReaderAcrossBothQuestions(t *testing.T) {
 // does not approve a cascade -- the occupancy check runs first and an occupant of any
 // kind ends it, whatever the flags say.
 func TestRemoveNoPromptNeverRemovesAnOccupiedNamespace(t *testing.T) {
-	q := &queueRunner{resp: removeResp(nsReads(nsEntry("Deployment", "billing-api"))...)}
+	q := queueFake(removeResp(nsReads(nsEntry("Deployment", "billing-api"))...))
 	a := testApp(nil)
 	out := withPrompter(&a, true, "n\nn\n")
 	env := kubeFixture(t, kubeEnv)
@@ -1869,8 +1863,8 @@ func TestRemoveNoPromptNeverRemovesAnOccupiedNamespace(t *testing.T) {
 		t.Errorf("--no-prompt must not prompt at all, got %q", out.String())
 	}
 	// probes, delete, the two reads -- and nothing after them, whatever the flags say.
-	if len(q.calls) != removeProbes+1+2 {
-		t.Fatalf("an occupied namespace must never be deleted, got %d calls: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != removeProbes+1+2 {
+		t.Fatalf("an occupied namespace must never be deleted, got %d calls: %+v", len(q.Calls()), q.Calls())
 	}
 	for _, want := range []string{"deployment/billing-api", "[warn] namespace solace-connectors was left in place: it still holds"} {
 		if !strings.Contains(stderr, want) {
@@ -1884,7 +1878,7 @@ func TestRemoveNoPromptNeverRemovesAnOccupiedNamespace(t *testing.T) {
 // checked and nothing was offered. It is part of what remove does now, not
 // something to opt into.
 func TestRemovePlainRunChecksTheNamespace(t *testing.T) {
-	q := &queueRunner{resp: removeResp(gateResp()...)}
+	q := queueFake(removeResp(gateResp()...))
 	a := testApp(nil)
 	out := withPrompter(&a, true, "y\ny\n"+kubeNS+"\n")
 	env := kubeFixture(t, kubeEnv)
@@ -1900,18 +1894,18 @@ func TestRemovePlainRunChecksTheNamespace(t *testing.T) {
 	if !strings.Contains(asked, "remove the namespace too?") {
 		t.Errorf("the second question should be about the namespace, got %q", asked)
 	}
-	if len(q.calls) != removeCalls {
-		t.Fatalf("want %d calls (probes, delete, the gate's four), got %d: %+v", removeCalls, len(q.calls), q.calls)
+	if len(q.Calls()) != removeCalls {
+		t.Fatalf("want %d calls (probes, delete, the gate's four), got %d: %+v", removeCalls, len(q.Calls()), q.Calls())
 	}
 	first := removeProbes + 1
-	if want := []string{"kubectl", "api-resources", "--verbs=list", "--namespaced", "-o", "name"}; !reflect.DeepEqual(q.calls[first].argv, want) {
-		t.Errorf("call %d should be the list of kinds, got %v, want %v", first, q.calls[first].argv, want)
+	if want := []string{"kubectl", "api-resources", "--verbs=list", "--namespaced", "-o", "name"}; !reflect.DeepEqual(q.Calls()[first].Argv, want) {
+		t.Errorf("call %d should be the list of kinds, got %v, want %v", first, q.Calls()[first].Argv, want)
 	}
-	if got := q.calls[first+1].argv; len(got) < 5 || got[1] != "get" || got[2] != "pods,secrets,configmaps" || got[3] != "-n" || got[4] != kubeNS {
+	if got := q.Calls()[first+1].Argv; len(got) < 5 || got[1] != "get" || got[2] != "pods,secrets,configmaps" || got[3] != "-n" || got[4] != kubeNS {
 		t.Errorf("call %d should be the occupancy listing in %s, got %v", first+1, kubeNS, got)
 	}
-	if want := []string{"kubectl", "auth", "can-i", "delete", "namespaces/solace-connectors", "-n", "solace-connectors"}; !reflect.DeepEqual(q.calls[first+2].argv, want) {
-		t.Errorf("call %d should be the delete probe of the one namespace, got %v, want %v", first+2, q.calls[first+2].argv, want)
+	if want := []string{"kubectl", "auth", "can-i", "delete", "namespaces/solace-connectors", "-n", "solace-connectors"}; !reflect.DeepEqual(q.Calls()[first+2].Argv, want) {
+		t.Errorf("call %d should be the delete probe of the one namespace, got %v, want %v", first+2, q.Calls()[first+2].Argv, want)
 	}
 }
 
@@ -1923,14 +1917,14 @@ func TestRemoveNamespaceRefusesClusterNamespaces(t *testing.T) {
 		t.Run(ns, func(t *testing.T) {
 			env := strings.Replace(kubeEnv, "namespace: solace-connectors", "namespace: "+ns, 1)
 
-			q := &queueRunner{resp: removeResp()}
+			q := queueFake(removeResp())
 			code, stderr := runKube(t, testApp(q), kubeFixture(t, env), "remove", noPromptFlagName)
 			if code != 0 {
 				t.Fatalf("exit=%d, want 0", code)
 			}
 			// Refused before the occupancy listing: the probes and the delete only.
-			if len(q.calls) != removeProbes+1 {
-				t.Fatalf("%s must be refused without even being listed, got %d calls: %+v", ns, len(q.calls), q.calls)
+			if len(q.Calls()) != removeProbes+1 {
+				t.Fatalf("%s must be refused without even being listed, got %d calls: %+v", ns, len(q.Calls()), q.Calls())
 			}
 			if !strings.Contains(stderr, "never removed") {
 				t.Errorf("the refusal should say so, got:\n%s", stderr)
@@ -1952,13 +1946,13 @@ func TestRemoveNamespaceProbeFailureLeavesItAlone(t *testing.T) {
 		{"the listing fails", []queuedResp{nsReads()[0], {"boom", fmt.Errorf("forbidden")}}, 2},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			q := &queueRunner{resp: removeResp(c.reads...)}
+			q := queueFake(removeResp(c.reads...))
 			code, stderr := runKube(t, testApp(q), kubeFixture(t, kubeEnv), "remove", noPromptFlagName, deleteNamespaceFlagName)
 			if code != 0 {
 				t.Fatalf("exit=%d, want 0 -- the teardown itself succeeded", code)
 			}
-			if len(q.calls) != removeProbes+1+c.calls {
-				t.Fatalf("the namespace must not be deleted after a failed listing, got %d calls: %+v", len(q.calls), q.calls)
+			if len(q.Calls()) != removeProbes+1+c.calls {
+				t.Fatalf("the namespace must not be deleted after a failed listing, got %d calls: %+v", len(q.Calls()), q.Calls())
 			}
 			if !strings.Contains(stderr, "namespace solace-connectors was left in place: could not check what is in it") {
 				t.Errorf("stderr should say the namespace was left alone, got:\n%s", stderr)
@@ -1970,13 +1964,13 @@ func TestRemoveNamespaceProbeFailureLeavesItAlone(t *testing.T) {
 // TestRemoveFailedTeardownSkipsTheNamespace: whatever did not come down is still
 // in there, so the namespace is not even considered.
 func TestRemoveFailedTeardownSkipsTheNamespace(t *testing.T) {
-	q := &queueRunner{resp: append(yesProbes(removeProbes), queuedResp{"boom", fmt.Errorf("denied")})}
+	q := queueFake(append(yesProbes(removeProbes), queuedResp{"boom", fmt.Errorf("denied")}))
 	code, _ := runKube(t, testApp(q), kubeFixture(t, kubeEnv), "remove", noPromptFlagName, deleteNamespaceFlagName)
 	if code != 1 {
 		t.Fatalf("exit=%d, want 1", code)
 	}
-	if len(q.calls) != removeProbes+1 {
-		t.Fatalf("a failed teardown must not list or delete the namespace, got %d calls: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != removeProbes+1 {
+		t.Fatalf("a failed teardown must not list or delete the namespace, got %d calls: %+v", len(q.Calls()), q.Calls())
 	}
 }
 
@@ -1989,8 +1983,8 @@ func TestRemoveKubernetesSeamRejectsUnsafeCommand(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("exit=%d, want 2\n%s", code, stderr)
 	}
-	if len(f.calls) != 0 {
-		t.Errorf("nothing may run, got %d calls", len(f.calls))
+	if len(f.Calls()) != 0 {
+		t.Errorf("nothing may run, got %d calls", len(f.Calls()))
 	}
 }
 
@@ -2039,20 +2033,20 @@ func TestRemoveNamespaceDiscountsWhatTheReleaseOwnsByKind(t *testing.T) {
 		// Not ours, though the name is: a ConfigMap is not our Deployment.
 		nsEntry("ConfigMap", "solmq-connector"),
 	}
-	q := &queueRunner{resp: nsReads(items...)}
+	q := queueFake(nsReads(items...))
 	var code int
 	stderr := captureStderr(t, func() {
 		code = removeNamespace(gateClient(t, q), gateBoth, gateKube("prod"), gateOwned)
 	})
-	if code != 0 || len(q.calls) != 2 {
-		t.Fatalf("exit=%d, calls %+v, want 0 and the two reads only", code, q.calls)
+	if code != 0 || len(q.Calls()) != 2 {
+		t.Fatalf("exit=%d, calls %+v, want 0 and the two reads only", code, q.Calls())
 	}
 	if !strings.Contains(stderr, "still holds 1 resource(s)") || !strings.Contains(stderr, "configmap/solmq-connector") ||
 		strings.Contains(stderr, "pod/") || strings.Contains(stderr, "deployment/") {
 		t.Errorf("only the foreign ConfigMap is an occupant, got:\n%s", stderr)
 	}
 
-	q = &queueRunner{resp: nsReads(items...)}
+	q = queueFake(nsReads(items...))
 	stderr = captureStderr(t, func() {
 		removeNamespace(gateClient(t, q), gateBoth, gateKube("prod"), gateOwned[:1])
 	})
@@ -2163,8 +2157,8 @@ func TestRemoveNamespaceWithoutANamespaceSaysSo(t *testing.T) {
 	if !strings.Contains(stderr, "no namespace") {
 		t.Errorf("stderr should say there is no namespace, got:\n%s", stderr)
 	}
-	if len(f.calls) != 0 {
-		t.Errorf("nothing may run, got %d calls", len(f.calls))
+	if len(f.Calls()) != 0 {
+		t.Errorf("nothing may run, got %d calls", len(f.Calls()))
 	}
 }
 
@@ -2184,7 +2178,7 @@ func TestRemoveNamespaceUnreadableProbeLeavesItAlone(t *testing.T) {
 		{"empty", []queuedResp{kinds, {"  ", nil}}, "is not the namespace listing"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			q := &queueRunner{resp: c.reads}
+			q := queueFake(c.reads)
 			var code int
 			stderr := captureStderr(t, func() {
 				code = removeNamespace(gateClient(t, q), gateBoth, gateKube("prod"), gateOwned)
@@ -2192,8 +2186,8 @@ func TestRemoveNamespaceUnreadableProbeLeavesItAlone(t *testing.T) {
 			if code != 0 {
 				t.Fatalf("exit=%d, want 0", code)
 			}
-			if len(q.calls) != len(c.reads) {
-				t.Fatalf("the namespace must not be deleted, got %d calls: %+v", len(q.calls), q.calls)
+			if len(q.Calls()) != len(c.reads) {
+				t.Fatalf("the namespace must not be deleted, got %d calls: %+v", len(q.Calls()), q.Calls())
 			}
 			if !strings.Contains(stderr, "left in place") || !strings.Contains(stderr, c.want) {
 				t.Errorf("stderr should say the namespace was left alone and why (%q), got:\n%s", c.want, stderr)
@@ -2207,7 +2201,7 @@ func TestRemoveNamespaceUnreadableProbeLeavesItAlone(t *testing.T) {
 // remove: the namespace is kept with a warning that names the flags that answer
 // without a terminal, before anything is read or probed, and the exit code stays 0.
 func TestRemoveNamespaceNonTTYKeepsItNamingTheFlag(t *testing.T) {
-	q := &queueRunner{resp: gateResp()}
+	q := queueFake(gateResp())
 	a := testApp(nil)
 	withPrompter(&a, false, "y\n")
 
@@ -2221,8 +2215,8 @@ func TestRemoveNamespaceNonTTYKeepsItNamingTheFlag(t *testing.T) {
 	if want := "[warn] namespace prod was left in place: there is no terminal to ask at; pass --no-prompt --delete-namespace to delete it"; !strings.Contains(stderr, want) {
 		t.Errorf("the warning must name both flags (%q), got:\n%s", want, stderr)
 	}
-	if len(q.calls) != 0 {
-		t.Errorf("a kept namespace spares the reads and the probe, got %d calls: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 0 {
+		t.Errorf("a kept namespace spares the reads and the probe, got %d calls: %+v", len(q.Calls()), q.Calls())
 	}
 }
 
@@ -2240,7 +2234,7 @@ func TestRemoveNamespaceAsksThePermissionBeforeTheQuestion(t *testing.T) {
 		{"unanswered", queuedResp{"error: no context\n", errors.New("exit status 1")}, "cannot check permission to delete namespaces/prod"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			q := &queueRunner{resp: append(nsReads(), c.probe)}
+			q := queueFake(append(nsReads(), c.probe))
 			a := testApp(nil)
 			out := withPrompter(&a, true, "y\n")
 			var code int
@@ -2253,11 +2247,11 @@ func TestRemoveNamespaceAsksThePermissionBeforeTheQuestion(t *testing.T) {
 			if out.Len() != 0 {
 				t.Errorf("nobody is asked a question that would be refused, got %q", out.String())
 			}
-			if len(q.calls) != 3 {
-				t.Fatalf("want the two reads and the probe only, got %+v", q.calls)
+			if len(q.Calls()) != 3 {
+				t.Fatalf("want the two reads and the probe only, got %+v", q.Calls())
 			}
-			if want := []string{"kubectl", "auth", "can-i", "delete", "namespaces/prod", "-n", "prod"}; !reflect.DeepEqual(q.calls[2].argv, want) {
-				t.Errorf("probe argv = %v, want %v", q.calls[2].argv, want)
+			if want := []string{"kubectl", "auth", "can-i", "delete", "namespaces/prod", "-n", "prod"}; !reflect.DeepEqual(q.Calls()[2].Argv, want) {
+				t.Errorf("probe argv = %v, want %v", q.Calls()[2].Argv, want)
 			}
 			for _, want := range []string{"[warn]", "left in place", c.want} {
 				if !strings.Contains(stderr, want) {
@@ -2272,7 +2266,7 @@ func TestRemoveNamespaceAsksThePermissionBeforeTheQuestion(t *testing.T) {
 // fails is a warning that keeps the namespace -- the remove already succeeded, so the
 // exit stays 0.
 func TestRemoveNamespaceDeleteOutcome(t *testing.T) {
-	q := &queueRunner{resp: append(gateResp()[:3], queuedResp{"namespace \"prod\" deleted", nil})}
+	q := queueFake(append(gateResp()[:3], queuedResp{"namespace \"prod\" deleted", nil}))
 	var code int
 	stderr := captureStderr(t, func() {
 		code = removeNamespace(gateClient(t, q), gateBoth, gateKube("prod"), gateOwned)
@@ -2281,7 +2275,7 @@ func TestRemoveNamespaceDeleteOutcome(t *testing.T) {
 		t.Errorf("a deleted namespace reports ok, exit %d:\n%s", code, stderr)
 	}
 
-	q = &queueRunner{resp: append(gateResp()[:3], queuedResp{"Error from server (Forbidden): namespaces \"prod\" is forbidden", errors.New("exit status 1")})}
+	q = queueFake(append(gateResp()[:3], queuedResp{"Error from server (Forbidden): namespaces \"prod\" is forbidden", errors.New("exit status 1")}))
 	stderr = captureStderr(t, func() {
 		code = removeNamespace(gateClient(t, q), gateBoth, gateKube("prod"), gateOwned)
 	})
@@ -2303,18 +2297,18 @@ func TestRemoveNamespaceDeleteOutcome(t *testing.T) {
 // kinds in the namespace being considered -- asked for through a template that prints
 // metadata alone, never as JSON, so no Secret or ConfigMap value leaves kubectl.
 func TestRemoveNamespaceProbeArgvIsReadOnlyAndNamesOnly(t *testing.T) {
-	q := &queueRunner{resp: nsReads(nsEntry("Deployment", "other"))}
+	q := queueFake(nsReads(nsEntry("Deployment", "other")))
 
 	captureStderr(t, func() {
 		removeNamespace(gateClient(t, q), gateBoth, gateKube("prod"), gateOwned)
 	})
-	if len(q.calls) != 2 {
-		t.Fatalf("want 2 reads, got %d", len(q.calls))
+	if len(q.Calls()) != 2 {
+		t.Fatalf("want 2 reads, got %d", len(q.Calls()))
 	}
-	if want := []string{"kubectl", "api-resources", "--verbs=list", "--namespaced", "-o", "name"}; !reflect.DeepEqual(q.calls[0].argv, want) {
-		t.Errorf("kinds argv = %v, want %v", q.calls[0].argv, want)
+	if want := []string{"kubectl", "api-resources", "--verbs=list", "--namespaced", "-o", "name"}; !reflect.DeepEqual(q.Calls()[0].Argv, want) {
+		t.Errorf("kinds argv = %v, want %v", q.Calls()[0].Argv, want)
 	}
-	got := q.calls[1].argv
+	got := q.Calls()[1].Argv
 	if len(got) != 8 || !reflect.DeepEqual(got[:5], []string{"kubectl", "get", "pods,secrets,configmaps", "-n", "prod"}) ||
 		!strings.HasPrefix(got[7], "go-template=") || strings.Contains(strings.Join(got, " "), "json") || strings.Contains(got[7], ".data") {
 		t.Errorf("listing argv = %v, want a get of the kinds in prod through a template that reads no data", got)
@@ -2345,7 +2339,7 @@ func TestRemoveNamespaceGateDecisions(t *testing.T) {
 			wantCalls: 4, wantDeleted: true, wantAsked: "remove the namespace too?"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			q := &queueRunner{resp: gateResp()}
+			q := queueFake(gateResp())
 			a := testApp(nil)
 			out := withPrompter(&a, c.terminal, c.input)
 			var code int
@@ -2356,12 +2350,12 @@ func TestRemoveNamespaceGateDecisions(t *testing.T) {
 			if code != 0 {
 				t.Fatalf("exit=%d, want 0 -- the gate never fails the remove\n%s", code, stderr)
 			}
-			if len(q.calls) != c.wantCalls {
-				t.Fatalf("calls = %d, want %d: %+v", len(q.calls), c.wantCalls, q.calls)
+			if len(q.Calls()) != c.wantCalls {
+				t.Fatalf("calls = %d, want %d: %+v", len(q.Calls()), c.wantCalls, q.Calls())
 			}
-			deleted := len(q.calls) == 4 && reflect.DeepEqual(q.calls[3].argv[:3], []string{"kubectl", "delete", "namespace"})
+			deleted := len(q.Calls()) == 4 && reflect.DeepEqual(q.Calls()[3].Argv[:3], []string{"kubectl", "delete", "namespace"})
 			if deleted != c.wantDeleted {
-				t.Errorf("deleted = %v, want %v: %+v", deleted, c.wantDeleted, q.calls)
+				t.Errorf("deleted = %v, want %v: %+v", deleted, c.wantDeleted, q.Calls())
 			}
 			if c.wantStderr != "" && !strings.Contains(stderr, c.wantStderr) {
 				t.Errorf("stderr lacks %q:\n%s", c.wantStderr, stderr)
@@ -2390,7 +2384,7 @@ func TestRemoveNamespaceQuestionsHaveTheirOwnWayOut(t *testing.T) {
 		{"the name is never typed", "y\n", "no name was typed; " + instead},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			q := &queueRunner{resp: gateResp()}
+			q := queueFake(gateResp())
 			a := testApp(nil)
 			withPrompter(&a, true, c.input)
 			var code int
@@ -2403,8 +2397,8 @@ func TestRemoveNamespaceQuestionsHaveTheirOwnWayOut(t *testing.T) {
 			if !strings.Contains(stderr, c.want) || !strings.Contains(stderr, instead) || !strings.Contains(stderr, "left in place") {
 				t.Errorf("stderr should carry %q and %q and say the namespace was left in place, got:\n%s", c.want, instead, stderr)
 			}
-			if len(q.calls) != 3 {
-				t.Errorf("want the reads and the probe only, got %d calls: %+v", len(q.calls), q.calls)
+			if len(q.Calls()) != 3 {
+				t.Errorf("want the reads and the probe only, got %d calls: %+v", len(q.Calls()), q.Calls())
 			}
 		})
 	}
@@ -2452,8 +2446,8 @@ func TestValidateChecksDockerHost(t *testing.T) {
 	if code != 1 {
 		t.Errorf("exit = %d, want 1", code)
 	}
-	if len(f.calls) != 0 {
-		t.Errorf("validate must run nothing, got %+v", f.calls)
+	if len(f.Calls()) != 0 {
+		t.Errorf("validate must run nothing, got %+v", f.Calls())
 	}
 }
 
@@ -2502,8 +2496,8 @@ func TestValidateWarnsAboutHostMountsTheConnectorCannotRead(t *testing.T) {
 			t.Errorf("validate does not warn %q:\n%s", want, stdout)
 		}
 	}
-	if len(f.calls) != 0 {
-		t.Errorf("validate must run nothing, got %+v", f.calls)
+	if len(f.Calls()) != 0 {
+		t.Errorf("validate must run nothing, got %+v", f.Calls())
 	}
 }
 
@@ -2602,7 +2596,7 @@ func TestDownloadMissingAndUnknownWordsRejected(t *testing.T) {
 			f := &fakeDownload{}
 			a := testApp(nil)
 			useFakeDownload(&a, f)
-			r := &fakeRunner{}
+			r := newFake()
 			var code int
 			stderr := captureStderr(t, func() { code = dispatch(c.args, a.withRunner(r)) })
 			if code != 2 {
@@ -2614,8 +2608,8 @@ func TestDownloadMissingAndUnknownWordsRejected(t *testing.T) {
 			if len(f.calls) != 0 {
 				t.Errorf("dispatch(%v): the downloader must not be invoked on a rejection, got %d calls", c.args, len(f.calls))
 			}
-			if len(r.calls) != 0 {
-				t.Errorf("dispatch(%v): runner must not be invoked, got %d calls", c.args, len(r.calls))
+			if len(r.Calls()) != 0 {
+				t.Errorf("dispatch(%v): runner must not be invoked, got %d calls", c.args, len(r.Calls()))
 			}
 		})
 	}
@@ -2637,7 +2631,7 @@ func TestDownloadDirDefaultAndPositionalOverride(t *testing.T) {
 			f := &fakeDownload{}
 			a := testApp(nil)
 			useFakeDownload(&a, f)
-			if code := dispatch(c.args, a.withRunner(&fakeRunner{})); code != 0 {
+			if code := dispatch(c.args, a.withRunner(newFake())); code != 0 {
 				t.Fatalf("dispatch(%v) = %d, want 0", c.args, code)
 			}
 			if len(f.calls) != 1 {
@@ -2667,7 +2661,7 @@ func TestDownloadSetReachesInput(t *testing.T) {
 			a := testApp(nil)
 			useFakeDownload(&a, f)
 			args := []string{"download", "jar", c.set}
-			if code := dispatch(args, a.withRunner(&fakeRunner{})); code != 0 {
+			if code := dispatch(args, a.withRunner(newFake())); code != 0 {
 				t.Fatalf("dispatch(%v) = %d, want 0", args, code)
 			}
 			if f.calls[0].Set != c.want {
@@ -2684,7 +2678,7 @@ func TestDownloadURLFlagRepeatable(t *testing.T) {
 	a := testApp(nil)
 	useFakeDownload(&a, f)
 	args := []string{"download", "jar", "mq", "--url", "https://example.com/a.jar", "--url", "https://example.com/b.jar"}
-	if code := dispatch(args, a.withRunner(&fakeRunner{})); code != 0 {
+	if code := dispatch(args, a.withRunner(newFake())); code != 0 {
 		t.Fatalf("dispatch(%v) = %d, want 0", args, code)
 	}
 	want := []string{"https://example.com/a.jar", "https://example.com/b.jar"}
@@ -2710,7 +2704,7 @@ func TestDownloadForceFlagReachesInput(t *testing.T) {
 			f := &fakeDownload{}
 			a := testApp(nil)
 			useFakeDownload(&a, f)
-			if code := dispatch(c.args, a.withRunner(&fakeRunner{})); code != 0 {
+			if code := dispatch(c.args, a.withRunner(newFake())); code != 0 {
 				t.Fatalf("dispatch(%v) = %d, want 0", c.args, code)
 			}
 			if f.calls[0].Force != c.want {
@@ -2737,7 +2731,7 @@ func TestDownloadVersionFlagReachesInput(t *testing.T) {
 			f := &fakeDownload{}
 			a := testApp(nil)
 			useFakeDownload(&a, f)
-			if code := dispatch(c.args, a.withRunner(&fakeRunner{})); code != 0 {
+			if code := dispatch(c.args, a.withRunner(newFake())); code != 0 {
 				t.Fatalf("dispatch(%v) = %d, want 0", c.args, code)
 			}
 			if f.calls[0].Version != c.want {
@@ -2764,7 +2758,7 @@ func TestDownloadOmitLibFileFlagReachesInput(t *testing.T) {
 			f := &fakeDownload{}
 			a := testApp(nil)
 			useFakeDownload(&a, f)
-			if code := dispatch(c.args, a.withRunner(&fakeRunner{})); code != 0 {
+			if code := dispatch(c.args, a.withRunner(newFake())); code != 0 {
 				t.Fatalf("dispatch(%v) = %d, want 0", c.args, code)
 			}
 			if f.calls[0].OmitLibFile != c.want {
@@ -2790,7 +2784,7 @@ func TestDownloadIncludeProvidedFlagReachesInput(t *testing.T) {
 			f := &fakeDownload{}
 			a := testApp(nil)
 			useFakeDownload(&a, f)
-			if code := dispatch(c.args, a.withRunner(&fakeRunner{})); code != 0 {
+			if code := dispatch(c.args, a.withRunner(newFake())); code != 0 {
 				t.Fatalf("dispatch(%v) = %d, want 0", c.args, code)
 			}
 			if f.calls[0].IncludeProvided != c.want {
@@ -2835,7 +2829,7 @@ func TestDownloadReportExitCode(t *testing.T) {
 			a := testApp(nil)
 			useFakeDownload(&a, f)
 			var code int
-			stderr := captureStderr(t, func() { code = dispatch([]string{"download", "jar", "mq"}, a.withRunner(&fakeRunner{})) })
+			stderr := captureStderr(t, func() { code = dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
 			if code != c.want {
 				t.Errorf("dispatch = %d, want %d\nstderr:\n%s", code, c.want, stderr)
 			}
@@ -2857,7 +2851,7 @@ func TestDownloadReportPrintsWrittenSkippedFailedAndFallback(t *testing.T) {
 	a := testApp(nil)
 	useFakeDownload(&a, f)
 	var code int
-	stderr := captureStderr(t, func() { code = dispatch([]string{"download", "jar", "mq"}, a.withRunner(&fakeRunner{})) })
+	stderr := captureStderr(t, func() { code = dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
 	if code != 1 {
 		t.Errorf("dispatch = %d, want 1 (Report.Failed non-empty)", code)
 	}
@@ -2892,7 +2886,7 @@ func TestDownloadReportPrintsOmittedBlockDistinctFromFallback(t *testing.T) {
 	a := testApp(nil)
 	useFakeDownload(&a, f)
 	var code int
-	stderr := captureStderr(t, func() { code = dispatch([]string{"download", "jar", "mq"}, a.withRunner(&fakeRunner{})) })
+	stderr := captureStderr(t, func() { code = dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
 	if code != 0 {
 		t.Errorf("dispatch = %d, want 0 (no Failed entries)", code)
 	}
@@ -2933,7 +2927,7 @@ func TestDownloadReportExitZeroWhenEverythingOmitted(t *testing.T) {
 	useFakeDownload(&a, f)
 	var code int
 	stderr := captureStderr(t, func() {
-		code = dispatch([]string{"download", "jar", "mq", "--version", "9.4.2.0"}, a.withRunner(&fakeRunner{}))
+		code = dispatch([]string{"download", "jar", "mq", "--version", "9.4.2.0"}, a.withRunner(newFake()))
 	})
 	if code != 0 {
 		t.Fatalf("dispatch = %d, want 0 when every artifact was omitted, stderr:\n%s", code, stderr)
@@ -2963,7 +2957,7 @@ func TestDownloadReportNextHint(t *testing.T) {
 		f := &fakeDownload{resp: libs.Report{Written: []string{"libs/a.jar"}}}
 		a := testApp(nil)
 		useFakeDownload(&a, f)
-		stderr := captureStderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(&fakeRunner{})) })
+		stderr := captureStderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
 		if !strings.Contains(stderr, base) {
 			t.Errorf("stderr missing base next: hint, got:\n%s", stderr)
 		}
@@ -2979,7 +2973,7 @@ func TestDownloadReportNextHint(t *testing.T) {
 		}}
 		a := testApp(nil)
 		useFakeDownload(&a, f)
-		stderr := captureStderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(&fakeRunner{})) })
+		stderr := captureStderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
 		if !strings.Contains(stderr, base) {
 			t.Errorf("stderr missing base next: hint, got:\n%s", stderr)
 		}
@@ -3008,7 +3002,7 @@ func TestDownloadReportPrintsOmitListProvenance(t *testing.T) {
 		}}
 		a := testApp(nil)
 		useFakeDownload(&a, f)
-		stderr := captureStderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(&fakeRunner{})) })
+		stderr := captureStderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
 		want := "omit list: solace-pubsub-connector-ibmmq-2.13.0 (built in; describes 2.10.0 and later, before 3.0.0)"
 		if !strings.Contains(stderr, want) {
 			t.Errorf("stderr missing %q, got:\n%s", want, stderr)
@@ -3025,7 +3019,7 @@ func TestDownloadReportPrintsOmitListProvenance(t *testing.T) {
 		a := testApp(nil)
 		useFakeDownload(&a, f)
 		args := []string{"download", "jar", "mq", "--omit-lib-file", "./my-image-libs.txt"}
-		stderr := captureStderr(t, func() { dispatch(args, a.withRunner(&fakeRunner{})) })
+		stderr := captureStderr(t, func() { dispatch(args, a.withRunner(newFake())) })
 		if !strings.Contains(stderr, "omit list: ./my-image-libs.txt") {
 			t.Errorf("stderr missing the explicit-file provenance line, got:\n%s", stderr)
 		}
@@ -3049,13 +3043,13 @@ func TestDownloadReportPrintsSeedChoice(t *testing.T) {
 	const why = "logstash-logback-encoder 8.1, the newest 8.x: connector 2.14.1 ships Jackson 2"
 	a := testApp(nil)
 	useFakeDownload(&a, &fakeDownload{resp: libs.Report{Written: []string{"libs/a.jar"}, SeedChoice: why}})
-	stderr := captureStderr(t, func() { dispatch([]string{"download", "jar", "syslog"}, a.withRunner(&fakeRunner{})) })
+	stderr := captureStderr(t, func() { dispatch([]string{"download", "jar", "syslog"}, a.withRunner(newFake())) })
 	if !strings.Contains(stderr, "seed: "+why+"\n") {
 		t.Errorf("stderr missing the seed line, got:\n%s", stderr)
 	}
 
 	useFakeDownload(&a, &fakeDownload{resp: libs.Report{Written: []string{"libs/a.jar"}}})
-	stderr = captureStderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(&fakeRunner{})) })
+	stderr = captureStderr(t, func() { dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())) })
 	if strings.Contains(stderr, "seed:") {
 		t.Errorf("a report with no SeedChoice printed a seed line:\n%s", stderr)
 	}
@@ -3091,7 +3085,7 @@ func TestDownloadJMSFlagIsGone(t *testing.T) {
 		f := &fakeDownload{}
 		a := testApp(nil)
 		useFakeDownload(&a, f)
-		if code := dispatch(args, a.withRunner(&fakeRunner{})); code != 2 {
+		if code := dispatch(args, a.withRunner(newFake())); code != 2 {
 			t.Errorf("dispatch(%v) = %d, want 2 (unknown flag)", args, code)
 		}
 		if len(f.calls) != 0 {
@@ -3128,7 +3122,7 @@ func TestDownloadReadsDeployedImageFromEnv(t *testing.T) {
 		a := testApp(nil)
 		useFakeDownload(&a, f)
 		t.Chdir(dir)
-		if code := dispatch([]string{"download", "jar", "mq"}, a.withRunner(&fakeRunner{})); code != 0 {
+		if code := dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())); code != 0 {
 			t.Fatalf("exit=%d, want 0", code)
 		}
 		if got := f.calls[0].DeployedImage; got != wantRef {
@@ -3141,7 +3135,7 @@ func TestDownloadReadsDeployedImageFromEnv(t *testing.T) {
 		a := testApp(nil)
 		useFakeDownload(&a, f)
 		t.Chdir(t.TempDir())
-		if code := dispatch([]string{"download", "jar", "mq"}, a.withRunner(&fakeRunner{})); code != 0 {
+		if code := dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())); code != 0 {
 			t.Fatalf("exit=%d, want 0: download must work with no config at all", code)
 		}
 		if got := f.calls[0].DeployedImage; got != "" {
@@ -3154,7 +3148,7 @@ func TestDownloadReadsDeployedImageFromEnv(t *testing.T) {
 		a := testApp(nil)
 		useFakeDownload(&a, f)
 		args := []string{"download", "jar", "mq", "-e", filepath.Join(t.TempDir(), "nope.yaml")}
-		if code := dispatch(args, a.withRunner(&fakeRunner{})); code != 2 {
+		if code := dispatch(args, a.withRunner(newFake())); code != 2 {
 			t.Errorf("exit=%d, want 2: the operator named this file", code)
 		}
 		if len(f.calls) != 0 {
@@ -3169,7 +3163,7 @@ func TestDownloadReadsDeployedImageFromEnv(t *testing.T) {
 		a := testApp(nil)
 		useFakeDownload(&a, f)
 		t.Chdir(dir)
-		if code := dispatch([]string{"download", "jar", "mq"}, a.withRunner(&fakeRunner{})); code != 0 {
+		if code := dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())); code != 0 {
 			t.Fatalf("exit=%d, want 0: a broken config must not break a download that does not need it", code)
 		}
 		if got := f.calls[0].DeployedImage; got != "" {
@@ -3184,7 +3178,7 @@ func TestDownloadReadsDeployedImageFromEnv(t *testing.T) {
 		a := testApp(nil)
 		useFakeDownload(&a, f)
 		t.Chdir(dir)
-		if code := dispatch([]string{"download", "jar", "mq"}, a.withRunner(&fakeRunner{})); code != 0 {
+		if code := dispatch([]string{"download", "jar", "mq"}, a.withRunner(newFake())); code != 0 {
 			t.Fatalf("exit=%d, want 0", code)
 		}
 		if got := f.calls[0].DeployedImage; got != "" {
@@ -3420,8 +3414,8 @@ tls:
 			if !strings.Contains(stderr, c.want) {
 				t.Errorf("the error should name %q, got %q", c.want, stderr)
 			}
-			if len(f.calls) != 1 || !reflect.DeepEqual(f.calls[0].argv, []string{"podman", "info"}) {
-				t.Errorf("only the preflight probe may run before the inputs are resolved, got %+v", f.calls)
+			if len(f.Calls()) != 1 || !reflect.DeepEqual(f.Calls()[0].Argv, []string{"podman", "info"}) {
+				t.Errorf("only the preflight probe may run before the inputs are resolved, got %+v", f.Calls())
 			}
 			// The directory is only created by a write, so "does not exist" is
 			// the strongest form of "nothing was written".
@@ -3461,8 +3455,8 @@ func TestDeployPodmanSetButEmptyCredentialFailsBeforeAnyWrite(t *testing.T) {
 	if want := "environment variable " + emptyVar + ", which is set but empty"; !strings.Contains(stderr, want) {
 		t.Errorf("the error should say %q, got %q", want, stderr)
 	}
-	if len(f.calls) != 1 || !reflect.DeepEqual(f.calls[0].argv, []string{"podman", "info"}) {
-		t.Errorf("only the preflight probe may run before the inputs are resolved, got %+v", f.calls)
+	if len(f.Calls()) != 1 || !reflect.DeepEqual(f.Calls()[0].Argv, []string{"podman", "info"}) {
+		t.Errorf("only the preflight probe may run before the inputs are resolved, got %+v", f.Calls())
 	}
 	if ents, rerr := os.ReadDir(quadletDir); rerr != nil && !os.IsNotExist(rerr) {
 		t.Fatal(rerr)
@@ -3500,13 +3494,12 @@ func TestDeployPodmanFailureStopsBeforeSystemctl(t *testing.T) {
 		{"credential create", 6, false, "podman secret create: boom", 7},
 		{"document", 13, false, "podman secret rm: boom", 14},
 		{"unmounted file secret", 17, false, "podman secret rm: boom", 18},
-		{"unit write", -1, true, "creating ", 3},
+		{"unit write", -1, true, "writing the quadlet unit ", 3},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := useFakeRunner(t)
 			if c.failFrom >= 0 {
-				f.err = fmt.Errorf("boom")
-				f.failFrom = c.failFrom
+				f = failingFake(fmt.Errorf("boom"), c.failFrom)
 			}
 			a := testApp(nil)
 			quadletDir := podmanQuadletHome(t, &a)
@@ -3533,14 +3526,14 @@ func TestDeployPodmanFailureStopsBeforeSystemctl(t *testing.T) {
 			if !strings.Contains(stderr, want) {
 				t.Errorf("the error should name the failed step %q, got %q", want, stderr)
 			}
-			if len(f.calls) != c.wantCalls {
-				t.Errorf("deploy must stop after %d calls, got %d: %+v", c.wantCalls, len(f.calls), f.calls)
+			if len(f.Calls()) != c.wantCalls {
+				t.Errorf("deploy must stop after %d calls, got %d: %+v", c.wantCalls, len(f.Calls()), f.Calls())
 			}
-			for _, call := range f.calls {
+			for _, call := range f.Calls() {
 				// The state probe and, once the unit is written, the reload and the
 				// program read run; nothing is ever started after a failed step.
-				if call.argv[0] == "systemctl" && (containsToken(call.argv, "start") || containsToken(call.argv, "restart")) {
-					t.Errorf("systemctl must not start after a failed step, got %v", call.argv)
+				if call.Argv[0] == "systemctl" && (containsToken(call.Argv, "start") || containsToken(call.Argv, "restart")) {
+					t.Errorf("systemctl must not start after a failed step, got %v", call.Argv)
 				}
 			}
 			// A failed secret leaves the unit written and loaded; a failed unit write
@@ -3574,24 +3567,24 @@ func TestDeployDockerSeamPipesComposeAndRuns(t *testing.T) {
 	// Call 0 is the read-only preflight probe (docker info), call 1 the
 	// listing that says whether the container is running (it is not: the fake
 	// answers no row), call 2 compose up.
-	if len(f.calls) != 3 {
-		t.Fatalf("want 3 runner calls (preflight, ps, up), got %d: %+v", len(f.calls), f.calls)
+	if len(f.Calls()) != 3 {
+		t.Fatalf("want 3 runner calls (preflight, ps, up), got %d: %+v", len(f.Calls()), f.Calls())
 	}
-	if want := []string{"docker", "info"}; !reflect.DeepEqual(f.calls[0].argv, want) {
-		t.Errorf("preflight argv = %v, want %v", f.calls[0].argv, want)
+	if want := []string{"docker", "info"}; !reflect.DeepEqual(f.Calls()[0].Argv, want) {
+		t.Errorf("preflight argv = %v, want %v", f.Calls()[0].Argv, want)
 	}
-	if want := []string{"docker", "ps", "--all", "--no-trunc", "--filter", "status=running", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}"}; !reflect.DeepEqual(f.calls[1].argv, want) {
-		t.Errorf("running probe argv = %v, want %v", f.calls[1].argv, want)
+	if want := []string{"docker", "ps", "--all", "--no-trunc", "--filter", "status=running", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}"}; !reflect.DeepEqual(f.Calls()[1].Argv, want) {
+		t.Errorf("running probe argv = %v, want %v", f.Calls()[1].Argv, want)
 	}
 	// The module's client names the project with -p, the same name the file's own
 	// top-level name: key carries (docker.projectName, defaulted), and
 	// --project-directory is env.yaml's directory, the one compose took from the
 	// file's location when it was written there.
 	want := []string{"docker", "compose", "-f", "-", "-p", spec.DefaultComposeProject, "--project-directory", dir, "up", "-d"}
-	if !reflect.DeepEqual(f.calls[2].argv, want) {
-		t.Errorf("argv = %v, want %v", f.calls[2].argv, want)
+	if !reflect.DeepEqual(f.Calls()[2].Argv, want) {
+		t.Errorf("argv = %v, want %v", f.Calls()[2].Argv, want)
 	}
-	in := f.calls[2].stdin
+	in := string(f.Calls()[2].Stdin)
 	if !strings.Contains(in, "\nservices:\n") || strings.Contains(in, "content: |") || strings.Contains(in, "\nconfigs:\n") {
 		t.Errorf("the compose file must reach compose on stdin, holding no file text, got:\n%s", in)
 	}
@@ -3600,7 +3593,7 @@ func TestDeployDockerSeamPipesComposeAndRuns(t *testing.T) {
 	if !strings.Contains(in, "      \""+spec.LabelDeployDigestKey+"\": \"${"+dockergen.DeployDigestVar+":-}\"\n") {
 		t.Errorf("the compose file lacks the deploy digest label:\n%s", in)
 	}
-	env := f.calls[2].env
+	env := f.Calls()[2].Env
 	digest, ok := envValue(env, dockergen.DeployDigestVar)
 	if !ok || env[len(env)-1] != dockergen.DeployDigestVar+"="+digest {
 		t.Fatalf("the digest is the last entry of the child env, got %v", env)
@@ -3615,9 +3608,7 @@ func TestDeployDockerSeamPipesComposeAndRuns(t *testing.T) {
 // afresh anyway. failFrom: 2 lets the preflight probe (call 0) and the running
 // probe (call 1) succeed and fails only the real `up` call (call 2).
 func TestDeployDockerSeamFailedRunLeavesNoComposeFile(t *testing.T) {
-	f := useFakeRunner(t)
-	f.err = fmt.Errorf("boom")
-	f.failFrom = 2
+	f := failingFake(fmt.Errorf("boom"), 2)
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
 	write(t, dir, "10.yaml", validWF)
@@ -3628,8 +3619,8 @@ func TestDeployDockerSeamFailedRunLeavesNoComposeFile(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "docker-compose.yml")); !os.IsNotExist(err) {
 		t.Errorf("a failed run must leave no compose file behind, stat err=%v", err)
 	}
-	if len(f.calls) != 3 || f.calls[2].stdin == "" {
-		t.Errorf("the failed up still had its file on stdin: %+v", f.calls)
+	if len(f.Calls()) != 3 || string(f.Calls()[2].Stdin) == "" {
+		t.Errorf("the failed up still had its file on stdin: %+v", f.Calls())
 	}
 }
 
@@ -3656,8 +3647,8 @@ func TestDeployDockerSeamChildEnvCarriesCredentials(t *testing.T) {
 	// Call 0 is the preflight probe (no Env), call 1 the running probe; call 2 is
 	// the real `up`, which carries the resolved credentials and, last, the deploy
 	// digest.
-	if len(f.calls) != 3 {
-		t.Fatalf("want 3 runner calls, got %d: %+v", len(f.calls), f.calls)
+	if len(f.Calls()) != 3 {
+		t.Fatalf("want 3 runner calls, got %d: %+v", len(f.Calls()), f.Calls())
 	}
 	want := []string{
 		"_GEN_MQ_CONN_1_USER=app",
@@ -3665,7 +3656,7 @@ func TestDeployDockerSeamChildEnvCarriesCredentials(t *testing.T) {
 		"SOLACE_USER=envuser",
 		"SOLACE_PASS=envpass",
 	}
-	env := f.calls[2].env
+	env := f.Calls()[2].Env
 	// Then the text of each generated file under its variable, and last the digest.
 	if len(env) != len(want)+3 || !reflect.DeepEqual(env[:len(want)], want) ||
 		!strings.HasPrefix(env[len(want)], "_GEN_APPLICATION_YML=") || !strings.HasPrefix(env[len(want)+1], "_GEN_STATUS_SCRIPT=") ||
@@ -3700,13 +3691,13 @@ func TestDeployDockerSeamKeepsFileTextOutOfEveryPrintedPlace(t *testing.T) {
 	out := captureStderr(t, func() {
 		code = dispatch([]string{"deploy", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 	})
-	if code != 0 || len(f.calls) != 3 {
-		t.Fatalf("exit=%d, calls=%d\n%s", code, len(f.calls), out)
+	if code != 0 || len(f.Calls()) != 3 {
+		t.Fatalf("exit=%d, calls=%d\n%s", code, len(f.Calls()), out)
 	}
-	up := f.calls[2]
-	yml, ok := envValue(up.env, dockergen.AppYAMLVar)
+	up := f.Calls()[2]
+	yml, ok := envValue(up.Env, dockergen.AppYAMLVar)
 	if !ok {
-		t.Fatalf("the child env lacks %s: %v", dockergen.AppYAMLVar, envKeys(up.env))
+		t.Fatalf("the child env lacks %s: %v", dockergen.AppYAMLVar, envKeys(up.Env))
 	}
 	m := regexp.MustCompile(`name: ` + spec.StatusUserName + `\n\s+password: (\S+)\n`).FindStringSubmatch(yml)
 	if m == nil {
@@ -3714,12 +3705,12 @@ func TestDeployDockerSeamKeepsFileTextOutOfEveryPrintedPlace(t *testing.T) {
 	}
 	password := m[1]
 	var echoed strings.Builder
-	cmd := gdurunner.Cmd{Argv: up.argv, Stdin: []byte(up.stdin), Env: up.env}
+	cmd := gdurunner.Cmd{Argv: up.Argv, Stdin: up.Stdin, Env: up.Env}
 	if err := (gdurunner.Echo{W: &echoed}).Run(context.Background(), cmd, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	for place, text := range map[string]string{
-		"the compose document": up.stdin, "the arguments": strings.Join(up.argv, " "), "the echoed command": echoed.String(),
+		"the compose document": string(up.Stdin), "the arguments": strings.Join(up.Argv, " "), "the echoed command": echoed.String(),
 		"the deploy's output": out,
 	} {
 		if strings.Contains(text, password) {
@@ -3730,15 +3721,15 @@ func TestDeployDockerSeamKeepsFileTextOutOfEveryPrintedPlace(t *testing.T) {
 		t.Errorf("the echoed command should name %s with its value masked: %s", dockergen.AppYAMLVar, echoed.String())
 	}
 	// The digest covers the files: a different application.yml changes it.
-	digest, _ := envValue(up.env, dockergen.DeployDigestVar)
-	rest := up.env[:len(up.env)-1]
+	digest, _ := envValue(up.Env, dockergen.DeployDigestVar)
+	rest := up.Env[:len(up.Env)-1]
 	changed := append([]string(nil), rest...)
 	for i, kv := range changed {
 		if strings.HasPrefix(kv, dockergen.AppYAMLVar+"=") {
 			changed[i] += "x"
 		}
 	}
-	if containercli.ComposeDigest([]byte(up.stdin), changed) == digest {
+	if containercli.ComposeDigest([]byte(string(up.Stdin)), changed) == digest {
 		t.Error("the deploy digest does not change with application.yml")
 	}
 }
@@ -3799,8 +3790,8 @@ tls:
 			t.Errorf("stderr should carry %q, got:\n%s", want, stderr)
 		}
 	}
-	if len(f.calls) != 3 {
-		t.Errorf("want the preflight, the running probe and the up call, got %+v", f.calls)
+	if len(f.Calls()) != 3 {
+		t.Errorf("want the preflight, the running probe and the up call, got %+v", f.Calls())
 	}
 }
 
@@ -3821,12 +3812,12 @@ func TestRemoveDockerSeam(t *testing.T) {
 		{"docker", "info"},
 		{"docker", "compose", "-f", "-", "-p", spec.DefaultComposeProject, "--project-directory", dir, "down"},
 	}
-	if len(f.calls) != len(wantCalls) {
-		t.Fatalf("calls = %+v, want %v", f.calls, wantCalls)
+	if len(f.Calls()) != len(wantCalls) {
+		t.Fatalf("calls = %+v, want %v", f.Calls(), wantCalls)
 	}
 	for i, w := range wantCalls {
-		if !reflect.DeepEqual(f.calls[i].argv, w) {
-			t.Errorf("call %d argv = %v, want %v", i, f.calls[i].argv, w)
+		if !reflect.DeepEqual(f.Calls()[i].Argv, w) {
+			t.Errorf("call %d argv = %v, want %v", i, f.Calls()[i].Argv, w)
 		}
 	}
 	// down reads the file the module's compose.Teardown renders -- the project and
@@ -3836,12 +3827,12 @@ func TestRemoveDockerSeam(t *testing.T) {
 	if terr != nil {
 		t.Fatal(terr)
 	}
-	if down := f.calls[1]; down.stdin != string(teardown) || len(down.env) != 0 {
-		t.Errorf("down read %q with env %v, want %q and no environment", down.stdin, down.env, teardown)
+	if down := f.Calls()[1]; string(down.Stdin) != string(teardown) || len(down.Env) != 0 {
+		t.Errorf("down read %q with env %v, want %q and no environment", string(down.Stdin), down.Env, teardown)
 	}
 	for _, w := range []string{"solmq-conn", spec.DefaultComposeProject} {
-		if !strings.Contains(f.calls[1].stdin, w) {
-			t.Errorf("the teardown file should name %q, got:\n%s", w, f.calls[1].stdin)
+		if !strings.Contains(string(f.Calls()[1].Stdin), w) {
+			t.Errorf("the teardown file should name %q, got:\n%s", w, string(f.Calls()[1].Stdin))
 		}
 	}
 }
@@ -3872,7 +3863,7 @@ tls:
 	if err := os.MkdirAll(quadletDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// It is 0644 as deploy writes it: os.WriteFile keeps an existing file's mode.
+	// An older deploy left it 0644; the install replaces it by rename, so the new unit is 0600.
 	write(t, quadletDir, "solmq-conn.container", "[Container]\nSecret=solmq-conn-tls-old-ca,type=mount,target=/app/external/classpath/truststores/old-ca\n")
 	if err := os.Chmod(filepath.Join(quadletDir, "solmq-conn.container"), 0o644); err != nil {
 		t.Fatal(err)
@@ -3882,14 +3873,14 @@ tls:
 		t.Fatalf("exit=%d", code)
 	}
 	// The unit is the one file deploy writes, to the quadlet dir the invoking
-	// user resolves to; it carries only secret names, so 0644.
+	// user resolves to, at quadlet.FileMode (0600) over the 0644 unit that was there.
 	info, err := os.Stat(filepath.Join(quadletDir, "solmq-conn.container"))
 	if err != nil {
 		t.Fatalf("unit not written to %s: %v", quadletDir, err)
 	}
 	// Unix perms are not faithfully reproduced on the windows-2025 CI runner.
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o644 {
-		t.Errorf("unit mode = %v, want 0644", info.Mode().Perm())
+	if runtime.GOOS != "windows" && info.Mode().Perm() != quadlet.FileMode {
+		t.Errorf("unit mode = %v, want 0600", info.Mode().Perm())
 	}
 	if ents, _ := os.ReadDir(quadletDir); len(ents) != 1 {
 		t.Errorf("the quadlet dir should hold only the unit, got %d entries", len(ents))
@@ -3935,20 +3926,20 @@ tls:
 		[]string{"podman", "secret", "rm", "--ignore", "solmq-conn-logback-spring.xml"},
 		[]string{"systemctl", "--user", "start", "solmq-conn.service"},
 	)
-	if len(f.calls) != len(wantCalls) {
-		t.Fatalf("want %d runner calls, got %+v", len(wantCalls), f.calls)
+	if len(f.Calls()) != len(wantCalls) {
+		t.Fatalf("want %d runner calls, got %+v", len(wantCalls), f.Calls())
 	}
 	for i, w := range wantCalls {
-		if !reflect.DeepEqual(f.calls[i].argv, w) {
-			t.Errorf("call %d argv = %v, want %v", i, f.calls[i].argv, w)
+		if !reflect.DeepEqual(f.Calls()[i].Argv, w) {
+			t.Errorf("call %d argv = %v, want %v", i, f.Calls()[i].Argv, w)
 		}
 	}
 	// The values travel on stdin, never argv: the rendered application.yml, and
 	// the truststore byte for byte.
-	if app := f.calls[first+2*5+1].stdin; !strings.Contains(app, "solace:") || !strings.Contains(app, "conn-name: mqhost(1414)") {
+	if app := string(f.Calls()[first+2*5+1].Stdin); !strings.Contains(app, "solace:") || !strings.Contains(app, "conn-name: mqhost(1414)") {
 		t.Errorf("application.yml secret should carry the rendered document, got %q", app)
 	}
-	if got := f.calls[first+2*6+1].stdin; got != truststore {
+	if got := string(f.Calls()[first+2*6+1].Stdin); got != truststore {
 		t.Errorf("truststore secret = %q, want the file's bytes %q", got, truststore)
 	}
 }
@@ -3973,13 +3964,13 @@ func TestDeployPodmanRemovesACredentialSecretTheNewUnitDropped(t *testing.T) {
 	}
 	want := []string{"podman", "secret", "rm", "--ignore", "solmq-conn-_GEN_MQ_CONN_9_PASSWORD"}
 	n := 0
-	for _, c := range f.calls {
-		if reflect.DeepEqual(c.argv, want) {
+	for _, c := range f.Calls() {
+		if reflect.DeepEqual(c.Argv, want) {
 			n++
 		}
 	}
 	if n != 1 {
-		t.Errorf("the dropped credential secret is removed once by %v, got %d in %+v", want, n, f.calls)
+		t.Errorf("the dropped credential secret is removed once by %v, got %d in %+v", want, n, f.Calls())
 	}
 }
 
@@ -4028,7 +4019,7 @@ func TestRemovePodmanSeamStopsRemovesReloads(t *testing.T) {
 	write(t, dir, "10.yaml", validWF)
 	// Pre-seed the unit a deploy would have written. The quadlet dir is under a
 	// redirected HOME that does not exist yet, and write() does not create
-	// parents -- deploy gets that for free from runner.WriteFile's MkdirAll. It
+	// parents -- deploy gets that for free from atomicfile.Install's MkdirAll. It
 	// mounts the credentials of an earlier config, a store this spec no longer
 	// names, a secret not named after the container and one name that is not a
 	// safe argv token.
@@ -4070,12 +4061,12 @@ Secret=solmq-conn-bad;rm,type=mount,target=/app/external/var/secrets/bad
 			"solmq-conn-_GEN_SOL_CONN_1_CLIENT_USERNAME", "solmq-conn-_GEN_SOL_CONN_1_CLIENT_PASSWORD",
 			"solmq-conn-tls-old-ca"},
 	}
-	if len(f.calls) != len(wantCalls) {
-		t.Fatalf("want %d runner calls, got %+v", len(wantCalls), f.calls)
+	if len(f.Calls()) != len(wantCalls) {
+		t.Fatalf("want %d runner calls, got %+v", len(wantCalls), f.Calls())
 	}
 	for i, w := range wantCalls {
-		if !reflect.DeepEqual(f.calls[i].argv, w) {
-			t.Errorf("call %d argv = %v, want %v", i, f.calls[i].argv, w)
+		if !reflect.DeepEqual(f.Calls()[i].Argv, w) {
+			t.Errorf("call %d argv = %v, want %v", i, f.Calls()[i].Argv, w)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(quadletDir, "solmq-conn.container")); !os.IsNotExist(err) {
@@ -4103,7 +4094,7 @@ func TestCommandFlagsAreGone(t *testing.T) {
 		for _, flagName := range []string{"--allow-command", "--command"} {
 			args := append(append([]string(nil), verb...), "--platform", "kubernetes", "-e", envPath, flagName, "lima")
 			t.Run(strings.Join(verb, " ")+" "+flagName, func(t *testing.T) {
-				f := &fakeRunner{}
+				f := newFake()
 				var code int
 				stderr := captureStderr(t, func() { code = dispatch(args, testApp(f)) })
 				if code != 2 {
@@ -4112,8 +4103,8 @@ func TestCommandFlagsAreGone(t *testing.T) {
 				if !strings.Contains(stderr, "not defined") {
 					t.Errorf("%v: stderr should say the flag is not defined, got:\n%s", args, stderr)
 				}
-				if len(f.calls) != 0 {
-					t.Errorf("%v: runner must not be invoked, got %d calls", args, len(f.calls))
+				if len(f.Calls()) != 0 {
+					t.Errorf("%v: runner must not be invoked, got %d calls", args, len(f.Calls()))
 				}
 			})
 		}
@@ -4153,8 +4144,8 @@ func TestCliKeysRefuseEscalatorsAndMultiWordCommands(t *testing.T) {
 					t.Errorf("%v: stderr should carry %q, got:\n%s", args, want, stderr)
 				}
 			}
-			if len(f.calls) != 0 {
-				t.Errorf("%v: runner must not be invoked, got %d calls", args, len(f.calls))
+			if len(f.Calls()) != 0 {
+				t.Errorf("%v: runner must not be invoked, got %d calls", args, len(f.Calls()))
 			}
 		})
 	}
@@ -4203,8 +4194,8 @@ func TestCliKeysTakeAnyProgramAndSayWhich(t *testing.T) {
 			if n := strings.Count(stderr, "[info] "); c.note == "" && n != 0 || c.note != "" && strings.Count(stderr, c.note+"\n") != 1 {
 				t.Errorf("want %q said once (none when empty), got:\n%s", c.note, stderr)
 			}
-			if len(f.calls) == 0 || f.calls[0].argv[0] != c.cli {
-				t.Errorf("the first command should run %q, got %+v", c.cli, f.calls)
+			if len(f.Calls()) == 0 || f.Calls()[0].Argv[0] != c.cli {
+				t.Errorf("the first command should run %q, got %+v", c.cli, f.Calls())
 			}
 		})
 	}
@@ -4246,8 +4237,7 @@ func TestClientNoticesNameEachKeyOfThePlatform(t *testing.T) {
 // runner.
 
 func TestDeployKubernetesPreflightFailureStopsBeforeApply(t *testing.T) {
-	f := useFakeRunner(t)
-	f.err = fmt.Errorf("not logged in")
+	f := failingFake(fmt.Errorf("not logged in"), 0)
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
 	write(t, dir, "10.yaml", validWF)
@@ -4255,18 +4245,17 @@ func TestDeployKubernetesPreflightFailureStopsBeforeApply(t *testing.T) {
 	if code := dispatch([]string{"deploy", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, testApp(f)); code != 1 {
 		t.Fatalf("exit=%d, want 1", code)
 	}
-	if len(f.calls) != 1 {
-		t.Fatalf("want exactly 1 runner call (the preflight probe), got %d: %+v", len(f.calls), f.calls)
+	if len(f.Calls()) != 1 {
+		t.Fatalf("want exactly 1 runner call (the preflight probe), got %d: %+v", len(f.Calls()), f.Calls())
 	}
 	want := []string{"kubectl", "auth", "can-i", "create", "deployments", "-n", "solace-connectors"}
-	if !reflect.DeepEqual(f.calls[0].argv, want) {
-		t.Errorf("preflight argv = %v, want %v", f.calls[0].argv, want)
+	if !reflect.DeepEqual(f.Calls()[0].Argv, want) {
+		t.Errorf("preflight argv = %v, want %v", f.Calls()[0].Argv, want)
 	}
 }
 
 func TestDeployDockerPreflightFailureStopsBeforeWrite(t *testing.T) {
-	f := useFakeRunner(t)
-	f.err = fmt.Errorf("daemon unreachable")
+	f := failingFake(fmt.Errorf("daemon unreachable"), 0)
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
 	write(t, dir, "10.yaml", validWF)
@@ -4278,17 +4267,16 @@ func TestDeployDockerPreflightFailureStopsBeforeWrite(t *testing.T) {
 	if _, err := os.Stat(compose); !os.IsNotExist(err) {
 		t.Errorf("compose file must not be written when preflight fails, stat err=%v", err)
 	}
-	if len(f.calls) != 1 {
-		t.Fatalf("want exactly 1 runner call (the preflight probe), got %d: %+v", len(f.calls), f.calls)
+	if len(f.Calls()) != 1 {
+		t.Fatalf("want exactly 1 runner call (the preflight probe), got %d: %+v", len(f.Calls()), f.Calls())
 	}
-	if want := []string{"docker", "info"}; !reflect.DeepEqual(f.calls[0].argv, want) {
-		t.Errorf("preflight argv = %v, want %v", f.calls[0].argv, want)
+	if want := []string{"docker", "info"}; !reflect.DeepEqual(f.Calls()[0].Argv, want) {
+		t.Errorf("preflight argv = %v, want %v", f.Calls()[0].Argv, want)
 	}
 }
 
 func TestDeployPodmanPreflightFailureStopsBeforeWrite(t *testing.T) {
-	f := useFakeRunner(t)
-	f.err = fmt.Errorf("podman unreachable")
+	f := failingFake(fmt.Errorf("podman unreachable"), 0)
 	a := testApp(nil)
 	quadletDir := podmanQuadletHome(t, &a)
 	dir := t.TempDir()
@@ -4302,11 +4290,11 @@ func TestDeployPodmanPreflightFailureStopsBeforeWrite(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(quadletDir, "solmq-conn.container")); !os.IsNotExist(err) {
 		t.Errorf("the unit must not be written when preflight fails")
 	}
-	if len(f.calls) != 1 {
-		t.Fatalf("want exactly 1 runner call (the preflight probe), got %d: %+v", len(f.calls), f.calls)
+	if len(f.Calls()) != 1 {
+		t.Fatalf("want exactly 1 runner call (the preflight probe), got %d: %+v", len(f.Calls()), f.Calls())
 	}
-	if want := []string{"podman", "info"}; !reflect.DeepEqual(f.calls[0].argv, want) {
-		t.Errorf("preflight argv = %v, want %v", f.calls[0].argv, want)
+	if want := []string{"podman", "info"}; !reflect.DeepEqual(f.Calls()[0].Argv, want) {
+		t.Errorf("preflight argv = %v, want %v", f.Calls()[0].Argv, want)
 	}
 }
 
@@ -4329,8 +4317,8 @@ func TestPlatformFlagHitOverridesInference(t *testing.T) {
 	if code := dispatch([]string{"deploy", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(f)); code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if want := []string{"docker", "info"}; len(f.calls) == 0 || !reflect.DeepEqual(f.calls[0].argv, want) {
-		t.Errorf("explicit --platform docker should be used even though kubernetes is also present, got %+v", f.calls)
+	if want := []string{"docker", "info"}; len(f.Calls()) == 0 || !reflect.DeepEqual(f.Calls()[0].Argv, want) {
+		t.Errorf("explicit --platform docker should be used even though kubernetes is also present, got %+v", f.Calls())
 	}
 }
 
@@ -4362,10 +4350,10 @@ func TestPlatformAliasesResolveToCanonical(t *testing.T) {
 			if code := dispatch([]string{"deploy", "--platform", c.alias, "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 0 {
 				t.Fatalf("--platform %s: exit=%d, want 0", c.alias, code)
 			}
-			if len(f.calls) == 0 {
+			if len(f.Calls()) == 0 {
 				t.Fatalf("--platform %s reached no command", c.alias)
 			}
-			if got := f.calls[0].argv[0]; got != c.wantBinary {
+			if got := f.Calls()[0].Argv[0]; got != c.wantBinary {
 				t.Errorf("--platform %s reached %q, want %q", c.alias, got, c.wantBinary)
 			}
 		})
@@ -4378,7 +4366,7 @@ func TestPlatformAliasesResolveToCanonical(t *testing.T) {
 func TestPlatformAliasMissingSectionNamesCanonicalSection(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	f := &fakeRunner{}
+	f := newFake()
 	stderr := captureStderr(t, func() {
 		code := dispatch([]string{"deploy", "--platform", "kube", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 		if code != 2 {
@@ -4388,8 +4376,8 @@ func TestPlatformAliasMissingSectionNamesCanonicalSection(t *testing.T) {
 	if !strings.Contains(stderr, "kubernetes") {
 		t.Errorf("error should name the kubernetes section, not just the alias, got:\n%s", stderr)
 	}
-	if len(f.calls) != 0 {
-		t.Errorf("runner must not be invoked, got %d calls", len(f.calls))
+	if len(f.Calls()) != 0 {
+		t.Errorf("runner must not be invoked, got %d calls", len(f.Calls()))
 	}
 }
 
@@ -4399,7 +4387,7 @@ func TestPlatformAliasMissingSectionNamesCanonicalSection(t *testing.T) {
 func TestPlatformUnknownValueListsEverySpelling(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	f := &fakeRunner{}
+	f := newFake()
 	stderr := captureStderr(t, func() {
 		code := dispatch([]string{"deploy", "--platform", "k8s", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 		if code != 2 {
@@ -4411,8 +4399,8 @@ func TestPlatformUnknownValueListsEverySpelling(t *testing.T) {
 			t.Errorf("rejection should list %q, got:\n%s", want, stderr)
 		}
 	}
-	if len(f.calls) != 0 {
-		t.Errorf("runner must not be invoked, got %d calls", len(f.calls))
+	if len(f.Calls()) != 0 {
+		t.Errorf("runner must not be invoked, got %d calls", len(f.Calls()))
 	}
 }
 
@@ -4509,7 +4497,7 @@ func TestAliasDeclarationsFollowTheSharedRules(t *testing.T) {
 func TestPlatformFlagMissingSectionIsLoudError(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+dockerEnv)
-	f := &fakeRunner{}
+	f := newFake()
 	stderr := captureStderr(t, func() {
 		code := dispatch([]string{"deploy", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 		if code != 2 {
@@ -4519,8 +4507,8 @@ func TestPlatformFlagMissingSectionIsLoudError(t *testing.T) {
 	if !strings.Contains(stderr, "kubernetes") || !strings.Contains(stderr, "docker") {
 		t.Errorf("stderr should name both the requested and the present sections, got:\n%s", stderr)
 	}
-	if len(f.calls) != 0 {
-		t.Errorf("runner must not be invoked, got %d calls", len(f.calls))
+	if len(f.Calls()) != 0 {
+		t.Errorf("runner must not be invoked, got %d calls", len(f.Calls()))
 	}
 }
 
@@ -4541,8 +4529,8 @@ func TestPlatformSingleSectionInferred(t *testing.T) {
 	if !strings.Contains(stderr, "platform: kubernetes") {
 		t.Errorf("stderr should echo the inferred platform, got:\n%s", stderr)
 	}
-	if len(f.calls) != kubeProbes+3 {
-		t.Errorf("want %d runner calls (probes, namespace read, apply, rollout wait), got %d: %+v", kubeProbes+3, len(f.calls), f.calls)
+	if len(f.Calls()) != kubeProbes+3 {
+		t.Errorf("want %d runner calls (probes, namespace read, apply, rollout wait), got %d: %+v", kubeProbes+3, len(f.Calls()), f.Calls())
 	}
 }
 
@@ -4560,8 +4548,8 @@ func TestPlatformMenuOnMultipleSections(t *testing.T) {
 	if code := dispatch([]string{"deploy", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if want := []string{"docker", "info"}; len(f.calls) == 0 || !reflect.DeepEqual(f.calls[0].argv, want) {
-		t.Errorf("menu choice 2 should select docker, got %+v", f.calls)
+	if want := []string{"docker", "info"}; len(f.Calls()) == 0 || !reflect.DeepEqual(f.Calls()[0].Argv, want) {
+		t.Errorf("menu choice 2 should select docker, got %+v", f.Calls())
 	}
 }
 
@@ -4578,7 +4566,7 @@ func TestPlatformMenuNonTTYRefusesWithPlatformHint(t *testing.T) {
 	a := testApp(nil)
 	withPrompter(&a, false, "")
 
-	f := &fakeRunner{}
+	f := newFake()
 	stderr := captureStderr(t, func() {
 		code := dispatch([]string{"deploy", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
 		if code != 2 {
@@ -4588,8 +4576,8 @@ func TestPlatformMenuNonTTYRefusesWithPlatformHint(t *testing.T) {
 	if !strings.Contains(stderr, "--platform") {
 		t.Errorf("non-tty menu error should mention --platform, got:\n%s", stderr)
 	}
-	if len(f.calls) != 0 {
-		t.Errorf("runner must not be invoked, got %d calls", len(f.calls))
+	if len(f.Calls()) != 0 {
+		t.Errorf("runner must not be invoked, got %d calls", len(f.Calls()))
 	}
 }
 
@@ -4598,7 +4586,7 @@ func TestPlatformMenuNonTTYRefusesWithPlatformHint(t *testing.T) {
 func TestPlatformZeroSectionsIsLoudError(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", bareEnv)
-	f := &fakeRunner{}
+	f := newFake()
 	stderr := captureStderr(t, func() {
 		code := dispatch([]string{"deploy", "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 		if code != 2 {
@@ -4610,8 +4598,8 @@ func TestPlatformZeroSectionsIsLoudError(t *testing.T) {
 			t.Errorf("stderr should name %q, got:\n%s", want, stderr)
 		}
 	}
-	if len(f.calls) != 0 {
-		t.Errorf("runner must not be invoked, got %d calls", len(f.calls))
+	if len(f.Calls()) != 0 {
+		t.Errorf("runner must not be invoked, got %d calls", len(f.Calls()))
 	}
 }
 
@@ -4626,7 +4614,7 @@ func TestOldPositionalFormsRejectedWithPlatformHint(t *testing.T) {
 	}
 	for _, args := range cases {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
-			f := &fakeRunner{}
+			f := newFake()
 			stderr := captureStderr(t, func() {
 				code := dispatch(args, testApp(f))
 				if code != 2 {
@@ -4636,8 +4624,8 @@ func TestOldPositionalFormsRejectedWithPlatformHint(t *testing.T) {
 			if !strings.Contains(stderr, "--platform") {
 				t.Errorf("%v: stderr should hint at --platform, got:\n%s", args, stderr)
 			}
-			if len(f.calls) != 0 {
-				t.Errorf("%v: runner must not be invoked, got %d calls", args, len(f.calls))
+			if len(f.Calls()) != 0 {
+				t.Errorf("%v: runner must not be invoked, got %d calls", args, len(f.Calls()))
 			}
 		})
 	}
@@ -4697,7 +4685,7 @@ const appReport = "leader-election mode: active_standby\nleader-election state: 
 // views answer different questions, so neither is a safe default and a bare
 // `status` prints the verb's own usage instead of guessing.
 func TestStatusTargetWordIsRequired(t *testing.T) {
-	f := &fakeRunner{}
+	f := newFake()
 	var code int
 	stderr := captureStderr(t, func() { code = dispatch([]string{"status"}, testApp(f)) })
 	if code != 2 {
@@ -4717,8 +4705,8 @@ func TestStatusTargetWordIsRequired(t *testing.T) {
 			t.Errorf("the help page should not show alias %q, got:\n%s", strings.TrimSpace(alias), stderr)
 		}
 	}
-	if len(f.calls) != 0 {
-		t.Errorf("nothing must run, got %d calls", len(f.calls))
+	if len(f.Calls()) != 0 {
+		t.Errorf("nothing must run, got %d calls", len(f.Calls()))
 	}
 }
 
@@ -4733,7 +4721,7 @@ func TestStatusUnknownAndExtraTargetWords(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			f := &fakeRunner{}
+			f := newFake()
 			var code int
 			stderr := captureStderr(t, func() { code = dispatch(c.args, testApp(f)) })
 			if code != 2 {
@@ -4742,8 +4730,8 @@ func TestStatusUnknownAndExtraTargetWords(t *testing.T) {
 			if !strings.Contains(stderr, c.want) {
 				t.Errorf("stderr should say %q, got:\n%s", c.want, stderr)
 			}
-			if len(f.calls) != 0 {
-				t.Errorf("nothing must run, got %d calls", len(f.calls))
+			if len(f.Calls()) != 0 {
+				t.Errorf("nothing must run, got %d calls", len(f.Calls()))
 			}
 		})
 	}
@@ -4786,7 +4774,7 @@ func TestStatusTargetAliasesResolve(t *testing.T) {
 	}
 	// And an alias really drives the view: cnt runs the container half, which
 	// never execs into anything.
-	q := &queueRunner{resp: []queuedResp{{podsJSON, nil}}}
+	q := queueFake([]queuedResp{{podsJSON, nil}})
 	var code int
 	captureStdout(t, func() {
 		code = dispatch([]string{"sts", "cnt", "--platform", "kubernetes", "--pod", "pod-a", "--pod", "pod-b"}, testApp(q))
@@ -4794,8 +4782,8 @@ func TestStatusTargetAliasesResolve(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("exit=%d, want 1 (pod-b is a crash loop, which needs a person)", code)
 	}
-	if len(q.calls) != 1 {
-		t.Errorf("the container view should cost one get, got %d calls: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 1 {
+		t.Errorf("the container view should cost one get, got %d calls: %+v", len(q.Calls()), q.Calls())
 	}
 }
 
@@ -4820,7 +4808,7 @@ func TestStatusRejectsImpossibleFlagCombinations(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			f := &fakeRunner{}
+			f := newFake()
 			var code int
 			stderr := captureStderr(t, func() { code = dispatch(c.args, testApp(f)) })
 			if code != 2 {
@@ -4829,8 +4817,8 @@ func TestStatusRejectsImpossibleFlagCombinations(t *testing.T) {
 			if !strings.Contains(stderr, c.want) {
 				t.Errorf("stderr should explain the conflict (%q), got:\n%s", c.want, stderr)
 			}
-			if len(f.calls) != 0 {
-				t.Errorf("nothing must run, got %d calls", len(f.calls))
+			if len(f.Calls()) != 0 {
+				t.Errorf("nothing must run, got %d calls", len(f.Calls()))
 			}
 		})
 	}
@@ -4875,42 +4863,20 @@ func watchTestCollector(r gdurunner.Runner, view statusreport.View) (*statusColl
 	return &statusCollector{opts: o, platform: validate.PlatformDocker, cont: cc, r: r, host: a.host, prompter: a.prompter, workers: a.statusWorkers, now: a.now, what: "status docker", stderr: a.errw}, o
 }
 
-// inspectRunner answers every call with the same inspect document, or fails
-// every call with err.
-type inspectRunner struct {
-	noAttach
-	err   error
-	calls int
-
-	// onRun, when set, runs at the start of every call, so a test can look at
-	// what the loop has written by the time a collection begins, or interrupt it.
-	onRun func()
-}
-
-func (i *inspectRunner) Run(_ context.Context, _ gdurunner.Cmd, stdout, _ io.Writer) error {
-	i.calls++
-	if i.onRun != nil {
-		i.onRun()
-	}
-	if i.err != nil {
-		return i.err
-	}
-	scriptOut(stdout, dockerInspect)
-	return nil
-}
-
-// sleepAfter returns a sleep seam that records each interval it is asked for and
-// cancels the context once it has been called n times, which is what ends the
-// loop in a test.
-func sleepAfter(n int, cancel context.CancelFunc, got *[]time.Duration) func(context.Context, time.Duration) error {
-	return func(ctx context.Context, d time.Duration) error {
-		*got = append(*got, d)
-		if len(*got) >= n {
-			cancel()
-			return ctx.Err()
+// newInspect is a fake that answers every call with the same inspect document, or fails
+// every call with err. onRun, when set, runs at the start of every call, so a test can look
+// at what the loop has written by the time a collection begins, or interrupt it. The number
+// of collections is len(Calls()).
+func newInspect(err error, onRun func()) *runnertest.Fake {
+	return &runnertest.Fake{NoAttach: true, Script: func(int, runnertest.Call) runnertest.Reply {
+		if onRun != nil {
+			onRun()
 		}
-		return nil
-	}
+		if err != nil {
+			return runnertest.Reply{Err: err}
+		}
+		return runnertest.Reply{Stdout: dockerInspect}
+	}}
 }
 
 // TestWatchStatusRedrawsUnderTheHeader covers a terminal: each refresh starts
@@ -4919,11 +4885,11 @@ func sleepAfter(n int, cancel context.CancelFunc, got *[]time.Duration) func(con
 func TestWatchStatusRedrawsUnderTheHeader(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var slept []time.Duration
-	c, o := watchTestCollector(&inspectRunner{}, statusreport.ViewContainer)
+	sleep, _ := watchtest.StopAfter(1, cancel)
+	c, o := watchTestCollector(newInspect(nil, nil), statusreport.ViewContainer)
 	o.view = statusreport.ViewAll // the title only; the collector stays on the engine view
 	var out bytes.Buffer
-	code := watchStatus(ctx, o, c, watchIO{redraw: true, out: &out, sleep: sleepAfter(1, cancel, &slept)})
+	code := watchStatus(ctx, o, c, watchIO{redraw: true, out: &out, sleep: sleep})
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
@@ -4942,10 +4908,10 @@ func TestWatchStatusRedrawsUnderTheHeader(t *testing.T) {
 func TestWatchStatusAppendsSectionsWhenNotATerminal(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var slept []time.Duration
-	c, o := watchTestCollector(&inspectRunner{}, statusreport.ViewContainer)
+	sleep, _ := watchtest.StopAfter(2, cancel)
+	c, o := watchTestCollector(newInspect(nil, nil), statusreport.ViewContainer)
 	var out bytes.Buffer
-	code := watchStatus(ctx, o, c, watchIO{out: &out, sleep: sleepAfter(2, cancel, &slept)})
+	code := watchStatus(ctx, o, c, watchIO{out: &out, sleep: sleep})
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
@@ -4969,16 +4935,16 @@ func TestWatchStatusAppendsSectionsWhenNotATerminal(t *testing.T) {
 func TestWatchStatusSleepsTheIntervalAfterEachRefresh(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var slept []time.Duration
-	r := &inspectRunner{}
+	sleep, slept := watchtest.StopAfter(3, cancel)
+	r := newInspect(nil, nil)
 	c, o := watchTestCollector(r, statusreport.ViewContainer)
 	o.watch.interval = 7 * time.Second
-	watchStatus(ctx, o, c, watchIO{out: io.Discard, sleep: sleepAfter(3, cancel, &slept)})
-	if !reflect.DeepEqual(slept, []time.Duration{7 * time.Second, 7 * time.Second, 7 * time.Second}) {
-		t.Errorf("slept %v, want 7s after each of 3 refreshes", slept)
+	watchStatus(ctx, o, c, watchIO{out: io.Discard, sleep: sleep})
+	if !reflect.DeepEqual(slept(), []time.Duration{7 * time.Second, 7 * time.Second, 7 * time.Second}) {
+		t.Errorf("slept %v, want 7s after each of 3 refreshes", slept())
 	}
-	if r.calls != 3 {
-		t.Errorf("want one collection per refresh (3), got %d", r.calls)
+	if len(r.Calls()) != 3 {
+		t.Errorf("want one collection per refresh (3), got %d", len(r.Calls()))
 	}
 }
 
@@ -4989,12 +4955,12 @@ func TestWatchStatusSleepsTheIntervalAfterEachRefresh(t *testing.T) {
 func TestWatchStatusReportsAFailedCollectionOnceAndCarriesOn(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var slept []time.Duration
-	r := &inspectRunner{err: errors.New("engine down")}
+	sleep, _ := watchtest.StopAfter(2, cancel)
+	r := newInspect(errors.New("engine down"), nil)
 	c, o := watchTestCollector(r, statusreport.ViewContainer)
 	var code int
 	stderr := captureStderr(t, func() {
-		code = watchStatus(ctx, o, c, watchIO{out: io.Discard, sleep: sleepAfter(2, cancel, &slept)})
+		code = watchStatus(ctx, o, c, watchIO{out: io.Discard, sleep: sleep})
 	})
 	if code != 0 {
 		t.Errorf("exit=%d, want 0: a watch ended on purpose did not fail", code)
@@ -5008,8 +4974,8 @@ func TestWatchStatusReportsAFailedCollectionOnceAndCarriesOn(t *testing.T) {
 	if strings.Contains(stderr, "[fail]") {
 		t.Errorf("a failed refresh is a warning, not a failure, got:\n%s", stderr)
 	}
-	if r.calls != 2 {
-		t.Errorf("the loop should carry on after a failure, got %d collections", r.calls)
+	if len(r.Calls()) != 2 {
+		t.Errorf("the loop should carry on after a failure, got %d collections", len(r.Calls()))
 	}
 }
 
@@ -5018,7 +4984,7 @@ func TestWatchStatusReportsAFailedCollectionOnceAndCarriesOn(t *testing.T) {
 func TestWatchStatusCancelledContextExitsZero(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	c, o := watchTestCollector(&inspectRunner{}, statusreport.ViewContainer)
+	c, o := watchTestCollector(newInspect(nil, nil), statusreport.ViewContainer)
 	if code := watchStatus(ctx, o, c, watchIO{out: io.Discard}); code != 0 {
 		t.Errorf("exit=%d, want 0", code)
 	}
@@ -5030,13 +4996,12 @@ func TestWatchStatusCancelledContextExitsZero(t *testing.T) {
 func TestWatchStatusKeepsTheLastReportUntilTheNextIsCollected(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var slept []time.Duration
+	sleep, _ := watchtest.StopAfter(2, cancel)
 	var out bytes.Buffer
 	var onScreen []string
-	r := &inspectRunner{}
-	r.onRun = func() { onScreen = append(onScreen, out.String()) }
+	r := newInspect(nil, func() { onScreen = append(onScreen, out.String()) })
 	c, o := watchTestCollector(r, statusreport.ViewContainer)
-	if code := watchStatus(ctx, o, c, watchIO{redraw: true, out: &out, sleep: sleepAfter(2, cancel, &slept)}); code != 0 {
+	if code := watchStatus(ctx, o, c, watchIO{redraw: true, out: &out, sleep: sleep}); code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
 	if len(onScreen) != 2 {
@@ -5066,7 +5031,7 @@ func TestWatchStatusKeepsTheLastReportUntilTheNextIsCollected(t *testing.T) {
 func TestWatchStatusDrawsNothingForARefreshCutShort(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	r := &inspectRunner{onRun: cancel}
+	r := newInspect(nil, cancel)
 	c, o := watchTestCollector(r, statusreport.ViewContainer)
 	var out bytes.Buffer
 	if code := watchStatus(ctx, o, c, watchIO{redraw: true, out: &out}); code != 0 {
@@ -5075,8 +5040,8 @@ func TestWatchStatusDrawsNothingForARefreshCutShort(t *testing.T) {
 	if out.Len() != 0 {
 		t.Errorf("a refresh cut short must draw nothing, got:\n%q", out.String())
 	}
-	if r.calls != 1 {
-		t.Errorf("want the one interrupted collection, got %d", r.calls)
+	if len(r.Calls()) != 1 {
+		t.Errorf("want the one interrupted collection, got %d", len(r.Calls()))
 	}
 }
 
@@ -5084,15 +5049,15 @@ func TestWatchStatusDrawsNothingForARefreshCutShort(t *testing.T) {
 // loop refuses before any refresh: the error goes through errExit and nothing
 // is collected.
 func TestWatchStatusRejectsAnIntervalTheLoopCannotUse(t *testing.T) {
-	r := &inspectRunner{}
+	r := newInspect(nil, nil)
 	c, o := watchTestCollector(r, statusreport.ViewContainer)
 	o.watch.interval = 0
 	var code int
 	stderr := captureStderr(t, func() {
 		code = watchStatus(context.Background(), o, c, watchIO{out: io.Discard})
 	})
-	if code == 0 || !strings.Contains(stderr, "[fail] status docker: ") || r.calls != 0 {
-		t.Errorf("exit=%d, collections=%d, stderr:\n%s", code, r.calls, stderr)
+	if code == 0 || !strings.Contains(stderr, "[fail] status docker: ") || len(r.Calls()) != 0 {
+		t.Errorf("exit=%d, collections=%d, stderr:\n%s", code, len(r.Calls()), stderr)
 	}
 }
 
@@ -5125,9 +5090,9 @@ func TestWatchTitleNamesTheViewAndItsFlags(t *testing.T) {
 // view: one read-only query answers discovery and the whole table, and nothing
 // is ever exec'd into -- the in-container script is not involved at all.
 func TestStatusContainerViewReadsEngineFactsWithoutExecing(t *testing.T) {
-	q := &queueRunner{resp: []queuedResp{
+	q := queueFake([]queuedResp{
 		{podsJSON, nil}, // get pods -o json: discovery and facts together; no permission probe first
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "kubernetes", "--pod", "pod-a", "--pod", "pod-b"}, testApp(q))
@@ -5154,18 +5119,18 @@ func TestStatusContainerViewReadsEngineFactsWithoutExecing(t *testing.T) {
 	if strings.Contains(stdout, "NAMESPACE") {
 		t.Errorf("one namespace belongs in the heading, not in a column, got:\n%s", stdout)
 	}
-	if len(q.calls) != 1 {
-		t.Fatalf("want 1 call (get pods), got %d: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 1 {
+		t.Fatalf("want 1 call (get pods), got %d: %+v", len(q.Calls()), q.Calls())
 	}
 	// Nothing was exec'd: no probe, no install, no script run.
-	for _, c := range q.calls {
-		for _, tok := range c.argv {
+	for _, c := range q.Calls() {
+		for _, tok := range c.Argv {
 			if tok == "exec" {
-				t.Errorf("the container view must not exec into anything: %v", c.argv)
+				t.Errorf("the container view must not exec into anything: %v", c.Argv)
 			}
 		}
 	}
-	if got := q.calls[0].argv; got[len(got)-1] != "json" {
+	if got := q.Calls()[0].Argv; got[len(got)-1] != "json" {
 		t.Errorf("discovery should ask for json, got %v", got)
 	}
 }
@@ -5175,11 +5140,11 @@ func TestStatusContainerViewReadsEngineFactsWithoutExecing(t *testing.T) {
 // check per distinct referenced object -- deduplicated, since every pod of a
 // deployment references the same ones.
 func TestStatusContainerDetailsSamplesAndChecksComponents(t *testing.T) {
-	q := &queueRunner{resp: []queuedResp{
+	q := queueFake([]queuedResp{
 		{podsJSON, nil}, // get pods
 		{"pod-a   connector   120m   512Mi\n", nil},                                // top pod --containers
 		{`{"kind":"ConfigMap","metadata":{"name":"solmq-connector-config"}}`, nil}, // get configmap (pod-a's only reference)
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "container", "-d", "--platform", "kubernetes", "--pod", "pod-a", "--pod", "pod-b"}, testApp(q))
@@ -5198,11 +5163,11 @@ func TestStatusContainerDetailsSamplesAndChecksComponents(t *testing.T) {
 			t.Errorf("details view is missing %q, got:\n%s", want, stdout)
 		}
 	}
-	if len(q.calls) != 3 {
-		t.Fatalf("want 3 calls (get pods, top, one component check), got %d: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 3 {
+		t.Fatalf("want 3 calls (get pods, top, one component check), got %d: %+v", len(q.Calls()), q.Calls())
 	}
-	if !containsToken(q.calls[1].argv, "--containers") {
-		t.Errorf("the sample must be per container, got %v", q.calls[1].argv)
+	if !containsToken(q.Calls()[1].Argv, "--containers") {
+		t.Errorf("the sample must be per container, got %v", q.Calls()[1].Argv)
 	}
 }
 
@@ -5214,14 +5179,14 @@ func TestStatusContainerDetailsSamplesAndChecksComponents(t *testing.T) {
 // is the one that says what to install.
 func TestStatusContainerDetailsWithoutMetricsServerDegradesToANote(t *testing.T) {
 	pod := strings.Replace(onePodJSON, `"name":"pod-a"`, `"name":"pod-a","namespace":"prod"`, 1)
-	f := &funcRunner{fn: func(c gdurunner.Cmd, stdout, stderr io.Writer) error {
+	f := funcFake(func(c gdurunner.Cmd, stdout, stderr io.Writer) error {
 		if containsToken(c.Argv, "top") {
 			scriptOut(stderr, "error: Metrics API not available\n")
 			return exitCodeErr(1)
 		}
 		scriptOut(stdout, pod)
 		return nil
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "container", "-d", "--platform", "kubernetes", "--pod", "pod-a"}, testApp(f))
@@ -5245,14 +5210,14 @@ func TestStatusContainerDetailsWithoutMetricsServerDegradesToANote(t *testing.T)
 // under --all each namespace is a call of its own and one can fail alone.
 func TestStatusContainerDetailsTopFailureNamesTheNamespace(t *testing.T) {
 	pod := strings.Replace(onePodJSON, `"name":"pod-a"`, `"name":"pod-a","namespace":"prod"`, 1)
-	f := &funcRunner{fn: func(c gdurunner.Cmd, stdout, stderr io.Writer) error {
+	f := funcFake(func(c gdurunner.Cmd, stdout, stderr io.Writer) error {
 		if containsToken(c.Argv, "top") {
 			scriptOut(stderr, "error: the server is currently unable to handle the request\n")
 			return exitCodeErr(1)
 		}
 		scriptOut(stdout, pod)
 		return nil
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "container", "-d", "--platform", "kubernetes", "--pod", "pod-a"}, testApp(f))
@@ -5275,7 +5240,7 @@ func TestStatusTopIsReadOneNamespaceAtATime(t *testing.T) {
 		  "spec":{"containers":[{"name":"connector","image":"` + img + `"}]},
 		  "status":{"phase":"Running","containerStatuses":[{"name":"connector","ready":true,"state":{"running":{"startedAt":"2026-08-18T04:12:07Z"}}}]}}`
 	}
-	f := &funcRunner{fn: func(c gdurunner.Cmd, stdout, _ io.Writer) error {
+	f := funcFake(func(c gdurunner.Cmd, stdout, _ io.Writer) error {
 		switch {
 		case containsToken(c.Argv, "top") && containsToken(c.Argv, "prod"):
 			scriptOut(stdout, "pod-a   connector   120m   512Mi\n")
@@ -5285,7 +5250,7 @@ func TestStatusTopIsReadOneNamespaceAtATime(t *testing.T) {
 			scriptOut(stdout, `{"items":[`+pod("prod")+`,`+pod("dev")+`]}`)
 		}
 		return nil
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "container", "-d", "--all", "--platform", "kubernetes"}, testApp(f))
@@ -5293,14 +5258,14 @@ func TestStatusTopIsReadOneNamespaceAtATime(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	tops := f.callsWith("top")
+	tops := f.CallsWith("top")
 	if len(tops) != 2 {
 		t.Fatalf("want one top call per namespace (2), got %d: %+v", len(tops), tops)
 	}
 	for _, ns := range []string{"prod", "dev"} {
 		found := false
 		for _, c := range tops {
-			found = found || containsToken(c.argv, ns)
+			found = found || containsToken(c.Argv, ns)
 		}
 		if !found {
 			t.Errorf("no top call for namespace %s: %+v", ns, tops)
@@ -5323,7 +5288,7 @@ func TestStatusComponentSecretsAreReadAsNamesOnly(t *testing.T) {
 	   "volumes":[{"name":"creds","secret":{"secretName":"solmq-connector-credentials"}},
 	              {"name":"gone","secret":{"secretName":"solmq-connector-gone"}}]},
 	  "status":{"phase":"Running","containerStatuses":[{"name":"connector","ready":true,"state":{"running":{"startedAt":"2026-08-18T04:12:07Z"}}}]}}]}`
-	f := &funcRunner{fn: func(c gdurunner.Cmd, stdout, _ io.Writer) error {
+	f := funcFake(func(c gdurunner.Cmd, stdout, _ io.Writer) error {
 		switch {
 		case containsToken(c.Argv, "secret") && containsToken(c.Argv, "solmq-connector-credentials"):
 			scriptOut(stdout, "secret/solmq-connector-credentials\n")
@@ -5333,7 +5298,7 @@ func TestStatusComponentSecretsAreReadAsNamesOnly(t *testing.T) {
 			scriptOut(stdout, pod)
 		}
 		return nil
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "container", "-d", "--platform", "kubernetes", "--pod", "pod-a"}, testApp(f))
@@ -5341,17 +5306,17 @@ func TestStatusComponentSecretsAreReadAsNamesOnly(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	secrets := f.callsWith("secret")
+	secrets := f.CallsWith("secret")
 	if len(secrets) != 2 {
 		t.Fatalf("want one presence read per distinct Secret (2), got %d: %+v", len(secrets), secrets)
 	}
 	for _, c := range secrets {
-		if containsToken(c.argv, "json") || containsToken(c.argv, "yaml") {
-			t.Errorf("a Secret must never be read as a document, got %v", c.argv)
+		if containsToken(c.Argv, "json") || containsToken(c.Argv, "yaml") {
+			t.Errorf("a Secret must never be read as a document, got %v", c.Argv)
 		}
 		for _, want := range []string{"--ignore-not-found", "name"} {
-			if !containsToken(c.argv, want) {
-				t.Errorf("the Secret read should carry %q, got %v", want, c.argv)
+			if !containsToken(c.Argv, want) {
+				t.Errorf("the Secret read should carry %q, got %v", want, c.Argv)
 			}
 		}
 	}
@@ -5364,10 +5329,10 @@ func TestStatusComponentSecretsAreReadAsNamesOnly(t *testing.T) {
 // every target, and the compose project comes off the container's own label in
 // that same call rather than costing a second lookup per target.
 func TestStatusDockerContainerViewIsOneInspect(t *testing.T) {
-	q := &queueRunner{resp: []queuedResp{
+	q := queueFake([]queuedResp{
 		{"", nil},            // preflight: docker info
 		{dockerInspect, nil}, // inspect
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "docker", "--container", "solmq-connector"}, testApp(q))
@@ -5384,8 +5349,8 @@ func TestStatusDockerContainerViewIsOneInspect(t *testing.T) {
 	if strings.Contains(stdout, "READY") {
 		t.Errorf("docker has no readiness concept, got:\n%s", stdout)
 	}
-	if len(q.calls) != 2 {
-		t.Fatalf("want 2 calls (preflight, inspect), got %d: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 2 {
+		t.Fatalf("want 2 calls (preflight, inspect), got %d: %+v", len(q.Calls()), q.Calls())
 	}
 }
 
@@ -5396,11 +5361,11 @@ func TestStatusPodmanRestartCountComesFromSystemd(t *testing.T) {
 	podmanInspect := `[{"Name":"solmq-connector","State":{"Status":"running","StartedAt":"2026-08-18T04:12:07Z",
 	  "Health":{"Status":"healthy","FailingStreak":0,"Log":[{"ExitCode":0,"Output":"UP\n"}]}},
 	  "RestartCount":0,"Config":{"Image":"solace/x:2.14.1"},"HostConfig":{}}]`
-	q := &queueRunner{resp: []queuedResp{
+	q := queueFake([]queuedResp{
 		{"", nil},                                // preflight: podman info
 		{podmanInspect, nil},                     // inspect
 		{"LoadState=loaded\nNRestarts=7\n", nil}, // systemctl show ... LoadState NRestarts
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "podman", "--container", "solmq-connector"}, testApp(q))
@@ -5417,7 +5382,7 @@ func TestStatusPodmanRestartCountComesFromSystemd(t *testing.T) {
 	if !strings.Contains(stdout, "healthy") {
 		t.Errorf("the podman healthcheck verdict should reach the HEALTH column, got:\n%s", stdout)
 	}
-	last := q.calls[len(q.calls)-1].argv
+	last := q.Calls()[len(q.Calls())-1].Argv
 	if last[0] != "systemctl" || !containsToken(last, "NRestarts") {
 		t.Errorf("last call = %v, want a systemctl NRestarts read", last)
 	}
@@ -5432,12 +5397,12 @@ func TestStatusPodmanRestartCountIsUnknownWhenSystemdCannotAnswer(t *testing.T) 
 	podmanInspect := `[{"Name":"solmq-connector","State":{"Status":"running","StartedAt":"2026-08-18T04:12:07Z"},
 	  "RestartCount":3,"Config":{"Image":"solace/x:2.14.1"},"HostConfig":{}}]`
 	run := func(extra ...string) (int, string) {
-		q := &queueRunner{resp: []queuedResp{
+		q := queueFake([]queuedResp{
 			{"", nil},
 			{podmanInspect, nil},
 			{"", fmt.Errorf("systemctl: not found")},
 			{"", nil},
-		}}
+		})
 		var code int
 		stdout := captureStdout(t, func() {
 			code = dispatch(append([]string{"status", "container", "--platform", "podman", "--container", "solmq-connector"}, extra...), testApp(q))
@@ -5478,7 +5443,7 @@ func TestStatusAllKeepsTheEnginesCountForAContainerTheEnvFileDoesNotName(t *test
 		{Name: "other", Container: &statusreport.Container{Restarts: &three}},
 		{Name: "noengine"},
 	}}
-	c.r = &queueRunner{resp: []queuedResp{{"", fmt.Errorf("systemctl: not found")}, {"", fmt.Errorf("systemctl: not found")}}}
+	c.r = queueFake([]queuedResp{{"", fmt.Errorf("systemctl: not found")}, {"", fmt.Errorf("systemctl: not found")}})
 	c.applyPodmanRestarts(rep)
 	if rep.Instances[0].Container.Restarts != nil {
 		t.Errorf("the deployment's own instance is unknown, got %d", *rep.Instances[0].Container.Restarts)
@@ -5493,7 +5458,7 @@ func TestStatusAllKeepsTheEnginesCountForAContainerTheEnvFileDoesNotName(t *test
 // deployment's own instance has no count; an instance with no container facts is left as
 // it is.
 func TestStatusPodmanRestartCountIsUnknownWhenTheScopeIsRefused(t *testing.T) {
-	q := &queueRunner{}
+	q := queueFake(nil)
 	c := &statusCollector{platform: validate.PlatformPodman, r: q, host: ordinaryHost(),
 		env: &spec.Env{Podman: &spec.Podman{Name: "mine", Rootful: true}}}
 	two := 2
@@ -5508,8 +5473,8 @@ func TestStatusPodmanRestartCountIsUnknownWhenTheScopeIsRefused(t *testing.T) {
 	if rep.Instances[1].Container != nil {
 		t.Error("an instance with no container facts stays as it is")
 	}
-	if len(q.calls) != 0 {
-		t.Errorf("systemd must not be asked without a scope, got %v", q.calls)
+	if len(q.Calls()) != 0 {
+		t.Errorf("systemd must not be asked without a scope, got %v", q.Calls())
 	}
 }
 
@@ -5529,7 +5494,7 @@ func TestStatusAllSearchesByImage(t *testing.T) {
 		  {"kind":"Pod","metadata":{"name":"theirs","namespace":"other"},
 		   "spec":{"containers":[{"name":"app","image":"nginx:1.27"}]},
 		   "status":{"phase":"Running"}}]}`
-		q := &queueRunner{resp: []queuedResp{{pods, nil}}}
+		q := queueFake([]queuedResp{{pods, nil}})
 		var code int
 		stdout := captureStdout(t, func() {
 			code = dispatch([]string{"status", "container", "--platform", "kubernetes", "--all"}, testApp(q))
@@ -5537,8 +5502,8 @@ func TestStatusAllSearchesByImage(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("exit=%d, want 0", code)
 		}
-		if !containsToken(q.calls[0].argv, "--all-namespaces") {
-			t.Errorf("--all must search the whole cluster, got %v", q.calls[0].argv)
+		if !containsToken(q.Calls()[0].Argv, "--all-namespaces") {
+			t.Errorf("--all must search the whole cluster, got %v", q.Calls()[0].Argv)
 		}
 		for _, want := range []string{"ours", "another-teams"} {
 			if !strings.Contains(stdout, want) {
@@ -5565,7 +5530,7 @@ func TestStatusAllSearchesByImage(t *testing.T) {
 		inspect := `[{"Name":"/solmq-connector","State":{"Status":"running","StartedAt":"2026-08-18T04:12:07Z"},
 		  "Config":{"Image":"solace/solace-pubsub-connector-ibmmq:2.14.1"},"HostConfig":{}}]`
 		// preflight, the name and image listing, the label listing (nothing more), inspect
-		q := &queueRunner{resp: []queuedResp{{"", nil}, {list, nil}, {"", nil}, {inspect, nil}}}
+		q := queueFake([]queuedResp{{"", nil}, {list, nil}, {"", nil}, {inspect, nil}})
 		var code int
 		stdout := captureStdout(t, func() {
 			code = dispatch([]string{"status", "container", "--platform", "docker", "--all"}, testApp(q))
@@ -5573,15 +5538,15 @@ func TestStatusAllSearchesByImage(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("exit=%d, want 0", code)
 		}
-		if len(q.calls) != 4 {
-			t.Fatalf("want 4 calls (preflight, two listings, inspect), got %d: %+v", len(q.calls), q.calls)
+		if len(q.Calls()) != 4 {
+			t.Fatalf("want 4 calls (preflight, two listings, inspect), got %d: %+v", len(q.Calls()), q.Calls())
 		}
-		if !containsToken(q.calls[1].argv, "ps") || !containsToken(q.calls[1].argv, "--all") {
-			t.Errorf("discovery should list every container, got %v", q.calls[1].argv)
+		if !containsToken(q.Calls()[1].Argv, "ps") || !containsToken(q.Calls()[1].Argv, "--all") {
+			t.Errorf("discovery should list every container, got %v", q.Calls()[1].Argv)
 		}
 		// Only the matching name reaches the inspect argv.
-		if !containsToken(q.calls[3].argv, "solmq-connector") || containsToken(q.calls[3].argv, "redis") {
-			t.Errorf("only matches should be inspected, got %v", q.calls[3].argv)
+		if !containsToken(q.Calls()[3].Argv, "solmq-connector") || containsToken(q.Calls()[3].Argv, "redis") {
+			t.Errorf("only matches should be inspected, got %v", q.Calls()[3].Argv)
 		}
 		if !strings.Contains(stdout, "solmq-connector") {
 			t.Errorf("got:\n%s", stdout)
@@ -5592,7 +5557,7 @@ func TestStatusAllSearchesByImage(t *testing.T) {
 // TestStatusAllWithNoMatchIsActionable covers the empty search: it names what
 // it looked for, since there is no env.yaml in play to point at.
 func TestStatusAllWithNoMatchIsActionable(t *testing.T) {
-	q := &queueRunner{resp: []queuedResp{{`{"items":[]}`, nil}}}
+	q := queueFake([]queuedResp{{`{"items":[]}`, nil}})
 	var code int
 	stderr := captureStderr(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "kubernetes", "--all"}, testApp(q))
@@ -5639,7 +5604,7 @@ func TestStatusAllAndNamedReadsFailActionably(t *testing.T) {
 			}, "listing pods:"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			f := &funcRunner{fn: c.fn}
+			f := funcFake(c.fn)
 			var code int
 			stderr := captureStderr(t, func() {
 				code = dispatch(append([]string{"status", "container"}, c.args...), testApp(f))
@@ -5673,8 +5638,8 @@ func TestLifecycleRefusesUnsafeNamesBeforeAnyCommand(t *testing.T) {
 			stderr := captureStderr(t, func() {
 				code = dispatch([]string{"start", "--platform", c.platform, "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
 			})
-			if code != 2 || !strings.Contains(stderr, c.name) || len(f.calls) != 0 {
-				t.Errorf("exit=%d, calls=%d, want 2, the key %s named and no command run:\n%s", code, len(f.calls), c.name, stderr)
+			if code != 2 || !strings.Contains(stderr, c.name) || len(f.Calls()) != 0 {
+				t.Errorf("exit=%d, calls=%d, want 2, the key %s named and no command run:\n%s", code, len(f.Calls()), c.name, stderr)
 			}
 		})
 	}
@@ -5684,13 +5649,13 @@ func TestLifecycleRefusesUnsafeNamesBeforeAnyCommand(t *testing.T) {
 // read) is an error that says the index needed the list and why it failed, not a pick of
 // nothing.
 func TestIndexNeedsTheListOfInstances(t *testing.T) {
-	f := &funcRunner{fn: func(c gdurunner.Cmd, stdout, stderr io.Writer) error {
+	f := funcFake(func(c gdurunner.Cmd, stdout, stderr io.Writer) error {
 		if containsToken(c.Argv, "get") {
 			scriptOut(stderr, "Error from server (Forbidden): pods is forbidden\n")
 			return exitCodeErr(1)
 		}
 		return nil
-	}}
+	})
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
 	var code int
@@ -5720,38 +5685,20 @@ type exitCodeErr int
 func (e exitCodeErr) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
 func (e exitCodeErr) ExitCode() int { return int(e) }
 
-// funcRunner answers each call from fn, which writes to the two streams the call
-// was given and returns the command's error. Every call is recorded; it is safe
-// for the status workers to share.
-type funcRunner struct {
-	noAttach
-	mu    sync.Mutex
-	calls []fakeCall
-	fn    func(c gdurunner.Cmd, stdout, stderr io.Writer) error
-}
-
-func (f *funcRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, stderr io.Writer) error {
-	f.mu.Lock()
-	f.calls = append(f.calls, fakeCall{argv: c.Argv, stdin: string(c.Stdin), env: c.Env})
-	f.mu.Unlock()
-	return f.fn(c, stdout, stderr)
-}
-
-// callsWith is the recorded calls whose argv holds every one of the tokens.
-func (f *funcRunner) callsWith(tokens ...string) []fakeCall {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []fakeCall
-	for _, c := range f.calls {
-		all := true
-		for _, t := range tokens {
-			all = all && containsToken(c.argv, t)
-		}
-		if all {
-			out = append(out, c)
-		}
+// funcScript answers each call from fn, which writes to the two streams the call was given
+// and returns the command's error. What fn wrote becomes the reply's Stdout and Stderr, and
+// the error its Err. The Fake's own lock makes it safe for the status workers to share.
+func funcScript(fn func(c gdurunner.Cmd, stdout, stderr io.Writer) error) runnertest.Script {
+	return func(_ int, c runnertest.Call) runnertest.Reply {
+		var out, errw strings.Builder
+		err := fn(gdurunner.Cmd{Argv: c.Argv, Stdin: c.Stdin, Env: c.Env}, &out, &errw)
+		return runnertest.Reply{Stdout: out.String(), Stderr: errw.String(), Err: err}
 	}
-	return out
+}
+
+// funcFake is a fake that answers by funcScript. It refuses Attach.
+func funcFake(fn func(c gdurunner.Cmd, stdout, stderr io.Writer) error) *runnertest.Fake {
+	return &runnertest.Fake{Script: funcScript(fn), NoAttach: true}
 }
 
 // forbiddenRead is what kubectl prints for a read RBAC refuses.
@@ -5780,10 +5727,10 @@ func TestStatusAllFindsByAnyOfThreeKeys(t *testing.T) {
 		podOf("by-image", "prod", "reg.example/solace/"+statusreport.ImageMatch+":2.14.1", ""),
 		podOf("unrelated", "prod", "nginx:1.27", `"app.kubernetes.io/managed-by":"helm"`),
 	}, ",") + `]}`
-	f := &funcRunner{fn: func(_ gdurunner.Cmd, stdout, _ io.Writer) error {
+	f := funcFake(func(_ gdurunner.Cmd, stdout, _ io.Writer) error {
 		scriptOut(stdout, list)
 		return nil
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "kubernetes", "--all"}, testApp(f))
@@ -5799,10 +5746,10 @@ func TestStatusAllFindsByAnyOfThreeKeys(t *testing.T) {
 	if strings.Contains(stdout, "unrelated") {
 		t.Errorf("a pod that matches no key must be left out, got:\n%s", stdout)
 	}
-	if len(f.calls) != 1 {
-		t.Fatalf("want one read, got %d: %+v", len(f.calls), f.calls)
+	if len(f.Calls()) != 1 {
+		t.Fatalf("want one read, got %d: %+v", len(f.Calls()), f.Calls())
 	}
-	argv := f.calls[0].argv
+	argv := f.Calls()[0].Argv
 	for _, want := range []string{"get", "pod", "--all-namespaces", "json"} {
 		if !containsToken(argv, want) {
 			t.Errorf("the find should be `get pod --all-namespaces -o json`, got %v", argv)
@@ -5824,7 +5771,7 @@ func TestStatusAllFindsContainersByAnyOfThreeKeys(t *testing.T) {
 		return `{"Name":"/` + name + `","State":{"Status":"running","StartedAt":"2026-08-18T04:12:07Z"},
 		  "RestartCount":0,"Config":{"Image":"` + img + `"},"HostConfig":{}}`
 	}
-	f := &funcRunner{fn: func(c gdurunner.Cmd, stdout, _ io.Writer) error {
+	f := funcFake(func(c gdurunner.Cmd, stdout, _ io.Writer) error {
 		switch {
 		case containsToken(c.Argv, "info"):
 		case containsToken(c.Argv, "inspect"):
@@ -5835,7 +5782,7 @@ func TestStatusAllFindsContainersByAnyOfThreeKeys(t *testing.T) {
 			scriptOut(stdout, "my-connector-x\tother/img:1\tUp 3 days\nby-image\t"+img+"\tUp 3 days\nunrelated\tnginx:1.27\tUp 3 days\n")
 		}
 		return nil
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "docker", "--all"}, testApp(f))
@@ -5843,23 +5790,23 @@ func TestStatusAllFindsContainersByAnyOfThreeKeys(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if got := len(f.callsWith("ps")); got != 2 {
+	if got := len(f.CallsWith("ps")); got != 2 {
 		t.Errorf("want two listings (name and image, then the label filter), got %d", got)
 	}
-	if got := len(f.callsWith("--filter", "label="+allLabel)); got != 1 {
+	if got := len(f.CallsWith("--filter", "label="+allLabel)); got != 1 {
 		t.Errorf("want one listing on the ownership label %q, got %d", allLabel, got)
 	}
-	ins := f.callsWith("inspect")
+	ins := f.CallsWith("inspect")
 	if len(ins) != 1 {
 		t.Fatalf("want one inspect of everything found, got %d: %+v", len(ins), ins)
 	}
 	for _, want := range []string{"by-image", "by-label", "my-connector-x"} {
-		if !containsToken(ins[0].argv, want) {
-			t.Errorf("%s was found by a key and should be inspected, got %v", want, ins[0].argv)
+		if !containsToken(ins[0].Argv, want) {
+			t.Errorf("%s was found by a key and should be inspected, got %v", want, ins[0].Argv)
 		}
 	}
-	if containsToken(ins[0].argv, "unrelated") {
-		t.Errorf("a container that matches no key must not be inspected, got %v", ins[0].argv)
+	if containsToken(ins[0].Argv, "unrelated") {
+		t.Errorf("a container that matches no key must not be inspected, got %v", ins[0].Argv)
 	}
 	if strings.Contains(stdout, "unrelated") {
 		t.Errorf("got:\n%s", stdout)
@@ -5871,15 +5818,15 @@ func TestStatusAllFindsContainersByAnyOfThreeKeys(t *testing.T) {
 // kube.IsForbidden, said out loud, and the find is repeated in the namespace the run
 // resolved. With no namespace to fall back on the refusal is the error.
 func TestStatusAllFallsBackToTheNamespaceWhenEveryNamespaceIsRefused(t *testing.T) {
-	newRunner := func() *funcRunner {
-		return &funcRunner{fn: func(c gdurunner.Cmd, stdout, stderr io.Writer) error {
+	newRunner := func() *runnertest.Fake {
+		return funcFake(func(c gdurunner.Cmd, stdout, stderr io.Writer) error {
 			if containsToken(c.Argv, "--all-namespaces") {
 				scriptOut(stderr, forbiddenRead)
 				return exitCodeErr(1)
 			}
 			scriptOut(stdout, `{"items":[`+podOf("pod-a", "prod", "reg/"+statusreport.ImageMatch+":2.14.1", "")+`]}`)
 			return nil
-		}}
+		})
 	}
 
 	t.Run("a namespace to look in", func(t *testing.T) {
@@ -5891,9 +5838,9 @@ func TestStatusAllFallsBackToTheNamespaceWhenEveryNamespaceIsRefused(t *testing.
 		if code != 0 {
 			t.Fatalf("exit=%d, want 0", code)
 		}
-		if len(f.calls) != 2 || !containsToken(f.calls[0].argv, "--all-namespaces") ||
-			containsToken(f.calls[1].argv, "--all-namespaces") || !containsToken(f.calls[1].argv, "-n") || !containsToken(f.calls[1].argv, "prod") {
-			t.Fatalf("want the every-namespace read, then one in prod, got %+v", f.calls)
+		if len(f.Calls()) != 2 || !containsToken(f.Calls()[0].Argv, "--all-namespaces") ||
+			containsToken(f.Calls()[1].Argv, "--all-namespaces") || !containsToken(f.Calls()[1].Argv, "-n") || !containsToken(f.Calls()[1].Argv, "prod") {
+			t.Fatalf("want the every-namespace read, then one in prod, got %+v", f.Calls())
 		}
 		if !strings.Contains(stdout, `[warn] listing pods in every namespace is refused; looking in namespace "prod" only`) {
 			t.Errorf("the fallback should be said in the report, got:\n%s", stdout)
@@ -5915,16 +5862,16 @@ func TestStatusAllFallsBackToTheNamespaceWhenEveryNamespaceIsRefused(t *testing.
 		if !strings.Contains(stderr, "listing pods:") || !strings.Contains(stderr, "forbidden") {
 			t.Errorf("the refusal should be the error, got:\n%s", stderr)
 		}
-		if len(f.calls) != 1 {
-			t.Errorf("nothing to fall back on: want one read, got %d", len(f.calls))
+		if len(f.Calls()) != 1 {
+			t.Errorf("nothing to fall back on: want one read, got %d", len(f.Calls()))
 		}
 	})
 
 	t.Run("another failure is not a refusal", func(t *testing.T) {
-		f := &funcRunner{fn: func(_ gdurunner.Cmd, _, stderr io.Writer) error {
+		f := funcFake(func(_ gdurunner.Cmd, _, stderr io.Writer) error {
 			scriptOut(stderr, "Unable to connect to the server: dial tcp: i/o timeout\n")
 			return exitCodeErr(1)
-		}}
+		})
 		var code int
 		captureStderr(t, func() {
 			code = dispatch([]string{"status", "container", "--platform", "kubernetes", "--all", "--namespace", "prod"}, testApp(f))
@@ -5932,8 +5879,8 @@ func TestStatusAllFallsBackToTheNamespaceWhenEveryNamespaceIsRefused(t *testing.
 		if code != 1 {
 			t.Fatalf("exit=%d, want 1", code)
 		}
-		if len(f.calls) != 1 {
-			t.Errorf("only a refusal falls back to the namespace, got %d calls", len(f.calls))
+		if len(f.Calls()) != 1 {
+			t.Errorf("only a refusal falls back to the namespace, got %d calls", len(f.Calls()))
 		}
 	})
 }
@@ -5946,14 +5893,14 @@ func TestStatusPodsComeFromTheDeploymentNameNotASelector(t *testing.T) {
 	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 	envPath := filepath.Join(dir, "env.yaml")
 	const mine = "solmq-connector-6f7d8b9c5-x2n4q"
-	f := &funcRunner{fn: func(c gdurunner.Cmd, stdout, _ io.Writer) error {
+	f := funcFake(func(c gdurunner.Cmd, stdout, _ io.Writer) error {
 		if containsToken(c.Argv, "name") {
 			scriptOut(stdout, "pod/"+mine+"\npod/other-app-6f7d8b9c5-abcde\npod/solmq-connector-extra\n")
 			return nil
 		}
 		scriptOut(stdout, strings.Replace(onePodJSON, `"name":"pod-a"`, `"name":"`+mine+`"`, 1))
 		return nil
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "container", "-e", envPath, "--platform", "kubernetes"}, testApp(f))
@@ -5961,10 +5908,10 @@ func TestStatusPodsComeFromTheDeploymentNameNotASelector(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if len(f.calls) < 2 {
-		t.Fatalf("want a name listing and then a read of the pods named, got %+v", f.calls)
+	if len(f.Calls()) < 2 {
+		t.Fatalf("want a name listing and then a read of the pods named, got %+v", f.Calls())
 	}
-	list, read := f.calls[0].argv, f.calls[1].argv
+	list, read := f.Calls()[0].Argv, f.Calls()[1].Argv
 	for _, want := range []string{"get", "pods", "-n", "prod", "name"} {
 		if !containsToken(list, want) {
 			t.Errorf("the first call should list pod names in prod, got %v", list)
@@ -5973,10 +5920,10 @@ func TestStatusPodsComeFromTheDeploymentNameNotASelector(t *testing.T) {
 	if !containsToken(read, mine) || containsToken(read, "other-app-6f7d8b9c5-abcde") || containsToken(read, "solmq-connector-extra") {
 		t.Errorf("only the pods that fit the deployment's name are read, got %v", read)
 	}
-	for _, c := range f.calls {
-		for _, tok := range c.argv {
+	for _, c := range f.Calls() {
+		for _, tok := range c.Argv {
 			if tok == "-l" || tok == "--selector" || strings.HasPrefix(tok, "app=") {
-				t.Errorf("no call may use a selector, got %v", c.argv)
+				t.Errorf("no call may use a selector, got %v", c.Argv)
 			}
 		}
 	}
@@ -5995,10 +5942,10 @@ func TestStatusPodsByNameEmptyAndRefused(t *testing.T) {
 	envPath := filepath.Join(dir, "env.yaml")
 
 	t.Run("no pod fits the name", func(t *testing.T) {
-		f := &funcRunner{fn: func(_ gdurunner.Cmd, stdout, _ io.Writer) error {
+		f := funcFake(func(_ gdurunner.Cmd, stdout, _ io.Writer) error {
 			scriptOut(stdout, "pod/other-app-6f7d8b9c5-abcde\n")
 			return nil
-		}}
+		})
 		var code int
 		stderr := captureStderr(t, func() {
 			code = dispatch([]string{"status", "container", "-e", envPath, "--platform", "kubernetes"}, testApp(f))
@@ -6014,16 +5961,16 @@ func TestStatusPodsByNameEmptyAndRefused(t *testing.T) {
 		if strings.Contains(stderr, "does not exist") || strings.Contains(stderr, "no deployment") {
 			t.Errorf("a name listing cannot tell no pods from no deployment, got:\n%s", stderr)
 		}
-		if len(f.calls) != 1 {
-			t.Errorf("nothing is read when no pod fits, got %d calls", len(f.calls))
+		if len(f.Calls()) != 1 {
+			t.Errorf("nothing is read when no pod fits, got %d calls", len(f.Calls()))
 		}
 	})
 
 	t.Run("the read is refused", func(t *testing.T) {
-		f := &funcRunner{fn: func(_ gdurunner.Cmd, _, stderr io.Writer) error {
+		f := funcFake(func(_ gdurunner.Cmd, _, stderr io.Writer) error {
 			scriptOut(stderr, forbiddenRead)
 			return exitCodeErr(1)
-		}}
+		})
 		var code int
 		stderr := captureStderr(t, func() {
 			code = dispatch([]string{"status", "container", "-e", envPath, "--platform", "kubernetes"}, testApp(f))
@@ -6039,7 +5986,7 @@ func TestStatusPodsByNameEmptyAndRefused(t *testing.T) {
 	t.Run("no namespace to list in", func(t *testing.T) {
 		bare := t.TempDir()
 		write(t, bare, "env.yaml", sharedEnv+"\nkubernetes:\n  name: solmq-connector\n")
-		f := &funcRunner{fn: func(_ gdurunner.Cmd, _, _ io.Writer) error { return nil }}
+		f := funcFake(func(_ gdurunner.Cmd, _, _ io.Writer) error { return nil })
 		var code int
 		stderr := captureStderr(t, func() {
 			code = dispatch([]string{"status", "container", "-e", filepath.Join(bare, "env.yaml"), "--platform", "kubernetes"}, testApp(f))
@@ -6050,8 +5997,8 @@ func TestStatusPodsByNameEmptyAndRefused(t *testing.T) {
 		if !strings.Contains(stderr, "no namespace") || !strings.Contains(stderr, namespaceFlagName) {
 			t.Errorf("the error should say how to name a namespace, got:\n%s", stderr)
 		}
-		if len(f.calls) != 0 {
-			t.Errorf("nothing may run, got %d calls", len(f.calls))
+		if len(f.Calls()) != 0 {
+			t.Errorf("nothing may run, got %d calls", len(f.Calls()))
 		}
 	})
 }
@@ -6062,10 +6009,10 @@ func TestStatusPodsByNameEmptyAndRefused(t *testing.T) {
 // verb has always had, now rendered from the parsed model rather than echoed
 // verbatim: the values line up, and the banner is unchanged.
 func TestStatusApplicationViewRunsTheScriptAndRendersItsFacts(t *testing.T) {
-	q := &queueRunner{resp: []queuedResp{
+	q := queueFake([]queuedResp{
 		{onePodJSON, nil}, // get pods
 		{appReport + "workflows:\n   0: running\n  10: stopped\n", nil}, // run
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "application", "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q))
@@ -6104,13 +6051,13 @@ func TestStatusApplicationDetailsAddsTheEnrichmentLines(t *testing.T) {
 
 	// report returns what was printed and the argv the script was run with.
 	report := func(args ...string) (string, []string) {
-		q := &queueRunner{resp: []queuedResp{{onePodJSON, nil}, {full, nil}}}
+		q := queueFake([]queuedResp{{onePodJSON, nil}, {full, nil}})
 		out := captureStdout(t, func() {
 			if code := dispatch(args, testApp(q)); code != 0 {
 				t.Fatalf("%v: exit=%d, want 0", args, code)
 			}
 		})
-		return out, q.calls[len(q.calls)-1].argv
+		return out, q.Calls()[len(q.Calls())-1].Argv
 	}
 
 	details, argv := report("status", "app", "-d", "--platform", "kubernetes", "--pod", "pod-a")
@@ -6154,11 +6101,11 @@ func TestStatusApplicationDetailsAddsTheEnrichmentLines(t *testing.T) {
 func TestStatusFailedScriptRunStillGetsItsOwnBlock(t *testing.T) {
 	a := testApp(nil)
 	withScriptWorkers(&a, 1) // the answers below are in report order
-	q := &queueRunner{resp: []queuedResp{
+	q := queueFake([]queuedResp{
 		{podsJSON, nil},  // get pods: pod-a fine, pod-b crash looping
 		{appReport, nil}, // pod-a run
 		{"command terminated with exit code 126\n", fmt.Errorf("exit status 126")}, // pod-b run
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "all", "--platform", "kubernetes", "--pod", "pod-a", "--pod", "pod-b"}, a.withRunner(q))
@@ -6183,11 +6130,11 @@ func TestStatusFailedScriptRunStillGetsItsOwnBlock(t *testing.T) {
 }
 
 func TestStatusInstallPaths(t *testing.T) {
-	base := func(extra ...queuedResp) *queueRunner {
-		return &queueRunner{resp: append([]queuedResp{
+	base := func(extra ...queuedResp) *runnertest.Fake {
+		return queueFake(append([]queuedResp{
 			{onePodJSON, nil},                       // get pods
 			{runner.ScriptAbsentMarker + "\n", nil}, // run: the script is absent
-		}, extra...)}
+		}, extra...))
 	}
 
 	t.Run("--install installs without asking", func(t *testing.T) {
@@ -6197,8 +6144,8 @@ func TestStatusInstallPaths(t *testing.T) {
 				t.Fatalf("exit=%d, want 0", code)
 			}
 		})
-		if len(q.calls) != 4 {
-			t.Fatalf("want 4 calls (get, run finding it absent, install, run), got %d: %+v", len(q.calls), q.calls)
+		if len(q.Calls()) != 4 {
+			t.Fatalf("want 4 calls (get, run finding it absent, install, run), got %d: %+v", len(q.Calls()), q.Calls())
 		}
 	})
 
@@ -6211,8 +6158,8 @@ func TestStatusInstallPaths(t *testing.T) {
 				t.Fatalf("exit=%d, want 0", code)
 			}
 		})
-		if len(q.calls) != 4 {
-			t.Fatalf("want 4 calls, got %d: %+v", len(q.calls), q.calls)
+		if len(q.Calls()) != 4 {
+			t.Fatalf("want 4 calls, got %d: %+v", len(q.Calls()), q.Calls())
 		}
 	})
 
@@ -6232,8 +6179,8 @@ func TestStatusInstallPaths(t *testing.T) {
 		if !strings.Contains(stdout, "[skip] the status script is not installed") || strings.Contains(stdout, "[fail]") {
 			t.Errorf("the skip should be reported in the block, got:\n%s", stdout)
 		}
-		if len(q.calls) != 2 {
-			t.Fatalf("nothing should be installed or run, got %d calls: %+v", len(q.calls), q.calls)
+		if len(q.Calls()) != 2 {
+			t.Fatalf("nothing should be installed or run, got %d calls: %+v", len(q.Calls()), q.Calls())
 		}
 	})
 }
@@ -6246,10 +6193,10 @@ func TestStatusInstallPromptNonTTYRefusesWithInstallHint(t *testing.T) {
 	a := testApp(nil)
 	withPrompter(&a, false, "")
 
-	q := &queueRunner{resp: []queuedResp{
+	q := queueFake([]queuedResp{
 		{onePodJSON, nil},
 		{runner.ScriptAbsentMarker + "\n", nil},
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "app", "--platform", "kubernetes", "--pod", "pod-a"}, a.withRunner(q))
@@ -6260,8 +6207,8 @@ func TestStatusInstallPromptNonTTYRefusesWithInstallHint(t *testing.T) {
 	if !strings.Contains(stdout, "pass --install") {
 		t.Errorf("the refusal should give the way out, pass --install, got:\n%s", stdout)
 	}
-	if len(q.calls) != 2 {
-		t.Fatalf("nothing installed or run, got %d calls: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 2 {
+		t.Fatalf("nothing installed or run, got %d calls: %+v", len(q.Calls()), q.Calls())
 	}
 }
 
@@ -6329,12 +6276,12 @@ func TestConfirmInstallWaysOut(t *testing.T) {
 // says so in its block and the run exits 1, rather than being offered the same
 // install again.
 func TestStatusScriptStillMissingAfterInstallFails(t *testing.T) {
-	q := &queueRunner{resp: []queuedResp{
+	q := queueFake([]queuedResp{
 		{onePodJSON, nil},
 		{runner.ScriptAbsentMarker + "\n", nil}, // run: absent
 		{"", nil},                               // install
 		{runner.ScriptAbsentMarker + "\n", nil}, // run: still absent
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "app", "--install", "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q))
@@ -6345,8 +6292,8 @@ func TestStatusScriptStillMissingAfterInstallFails(t *testing.T) {
 	if !strings.Contains(stdout, "[fail] the status script is still missing after the install") {
 		t.Errorf("the instance should say the install did not take, got:\n%s", stdout)
 	}
-	if len(q.calls) != 4 {
-		t.Fatalf("want 4 calls (get, run, install, run) and no second install, got %d: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 4 {
+		t.Fatalf("want 4 calls (get, run, install, run) and no second install, got %d: %+v", len(q.Calls()), q.Calls())
 	}
 }
 
@@ -6356,11 +6303,11 @@ func TestStatusScriptStillMissingAfterInstallFails(t *testing.T) {
 func TestStatusStandbyIsAnAnswerNotAFailure(t *testing.T) {
 	a := testApp(nil)
 	withScriptWorkers(&a, 1) // the answers below are in report order
-	q := &queueRunner{resp: []queuedResp{
+	q := queueFake([]queuedResp{
 		{podsJSON, nil},
 		{"leader-election mode: active_standby\nleader-election state: standby\n", nil},
 		{"leader-election mode: active_standby\nleader-election state: active\n", nil},
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "app", "--platform", "kubernetes", "--pod", "pod-a", "--pod", "pod-b"}, a.withRunner(q))
@@ -6395,7 +6342,7 @@ func reconnectingReport(leState, wfState string) string {
 func TestStatusRunningWorkflowNotConnectedFailsTheRun(t *testing.T) {
 	run := func(t *testing.T, leState, wfState string) (string, int) {
 		t.Helper()
-		q := &queueRunner{resp: []queuedResp{{onePodJSON, nil}, {reconnectingReport(leState, wfState), nil}}}
+		q := queueFake([]queuedResp{{onePodJSON, nil}, {reconnectingReport(leState, wfState), nil}})
 		var code int
 		stdout := captureStdout(t, func() {
 			code = dispatch([]string{"status", "app", "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q))
@@ -6437,7 +6384,7 @@ func TestStatusRunningWorkflowNotConnectedFailsTheRun(t *testing.T) {
 func TestStatusRawPrintsTheHealthDocumentInFull(t *testing.T) {
 	run := func(t *testing.T, report string, args ...string) (string, int) {
 		t.Helper()
-		q := &queueRunner{resp: []queuedResp{{onePodJSON, nil}, {report, nil}}}
+		q := queueFake([]queuedResp{{onePodJSON, nil}, {report, nil}})
 		var code int
 		stdout := captureStdout(t, func() {
 			code = dispatch(append([]string{"status", "app", "--platform", "kubernetes", "--pod", "pod-a"}, args...), testApp(q))
@@ -6511,55 +6458,53 @@ func podListJSON(names ...string) string {
 	return `{"items":[` + strings.Join(items, ",") + `]}`
 }
 
-// targetRunner answers each exec with a report naming the pod it reached, and
-// any other call with its pod list. It is safe to call from several goroutines
-// at once and counts how many execs are in flight together. It holds the first
-// `together` execs until that many have arrived, which a serial run never
-// reaches, and records a timeout instead of hanging when they do not.
-type targetRunner struct {
-	noAttach
-	pods     string
-	together int
-	met      chan struct{}
-
-	mu                sync.Mutex
-	arrived, inFlight int
-	maxInFlight       int
-	timedOut          bool
-}
-
-func newTargetRunner(pods string, together int) *targetRunner {
-	return &targetRunner{pods: pods, together: together, met: make(chan struct{})}
-}
-
-func (r *targetRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ io.Writer) error {
-	if len(c.Argv) < 3 || c.Argv[1] != "exec" {
-		scriptOut(stdout, r.pods)
-		return nil
-	}
-	pod := c.Argv[2]
-	r.mu.Lock()
-	r.arrived++
-	r.inFlight++
-	r.maxInFlight = max(r.maxInFlight, r.inFlight)
-	if r.arrived == r.together {
-		close(r.met)
-	}
-	r.mu.Unlock()
-	if r.together > 0 {
-		select {
-		case <-r.met:
-		case <-time.After(5 * time.Second):
-			r.mu.Lock()
-			r.timedOut = true
-			r.mu.Unlock()
+// newTargetFake is a fake that answers each exec with a report naming the pod it reached,
+// and any other call with its pod list. It is safe to call from several goroutines at once
+// and counts how many execs are in flight together. It holds the first `together` execs
+// until that many have arrived, which a serial run never reaches, and records a timeout
+// instead of hanging when they do not. seen reports the most execs in flight at once and
+// whether the rendezvous timed out.
+func newTargetFake(pods string, together int) (f *runnertest.Fake, seen func() (maxInFlight int, timedOut bool)) {
+	var (
+		mu                sync.Mutex
+		arrived, inFlight int
+		maxSeen           int
+		timedOut          bool
+	)
+	met := make(chan struct{})
+	f = &runnertest.Fake{NoAttach: true, Script: func(_ int, c runnertest.Call) runnertest.Reply {
+		if len(c.Argv) < 3 || c.Argv[1] != "exec" {
+			return runnertest.Reply{Stdout: pods}
 		}
+		pod := c.Argv[2]
+		mu.Lock()
+		arrived++
+		inFlight++
+		maxSeen = max(maxSeen, inFlight)
+		if arrived == together {
+			close(met)
+		}
+		mu.Unlock()
+		if together > 0 {
+			select {
+			case <-met:
+			case <-time.After(5 * time.Second):
+				mu.Lock()
+				timedOut = true
+				mu.Unlock()
+			}
+		}
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		return runnertest.Reply{Stdout: "leader-election mode: mode-" + pod + "\nleader-election state: active\n"}
+	}}
+	seen = func() (int, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return maxSeen, timedOut
 	}
-	r.mu.Lock()
-	r.inFlight--
-	r.mu.Unlock()
-	scriptOut(stdout, "leader-election mode: mode-"+pod+"\nleader-election state: active\n")
-	return nil
+	return f, seen
 }
 
 // TestStatusRunsTheScriptsConcurrently covers the batch the application half
@@ -6569,7 +6514,7 @@ func TestStatusRunsTheScriptsConcurrently(t *testing.T) {
 	names := []string{"pod-a", "pod-b", "pod-c", "pod-d", "pod-e"}
 	a := testApp(nil)
 	withScriptWorkers(&a, 2)
-	r := newTargetRunner(podListJSON(names...), 2)
+	r, seen := newTargetFake(podListJSON(names...), 2)
 	args := []string{"status", "app", "--output", "json", "--platform", "kubernetes"}
 	for _, n := range names {
 		args = append(args, "--pod", n)
@@ -6579,11 +6524,12 @@ func TestStatusRunsTheScriptsConcurrently(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if r.timedOut {
+	maxInFlight, timedOut := seen()
+	if timedOut {
 		t.Error("the first two execs never overlapped: the scripts ran one after another")
 	}
-	if r.maxInFlight != 2 {
-		t.Errorf("%d execs were in flight at once, want exactly the 2-worker limit", r.maxInFlight)
+	if maxInFlight != 2 {
+		t.Errorf("%d execs were in flight at once, want exactly the 2-worker limit", maxInFlight)
 	}
 	var doc struct {
 		Instances []struct {
@@ -6631,7 +6577,7 @@ func TestStatusContainerFailRowsExitOne(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			q := &queueRunner{resp: []queuedResp{{"", nil}, {dockerInspectWith(c.state, c.health), nil}}}
+			q := queueFake([]queuedResp{{"", nil}, {dockerInspectWith(c.state, c.health), nil}})
 			var code int
 			stdout := captureStdout(t, func() {
 				code = dispatch([]string{"status", "container", "--platform", "docker", "--container", "solmq-connector"}, testApp(q))
@@ -6650,7 +6596,7 @@ func TestStatusContainerFailRowsExitOne(t *testing.T) {
 // the exit code follows the [fail] rows the table would have printed, while stdout stays
 // the one document, with no row and no summary line in it.
 func TestStatusJSONCountsTheRowsButPrintsNoneOfThem(t *testing.T) {
-	q := &queueRunner{resp: []queuedResp{{podsJSON, nil}}}
+	q := queueFake([]queuedResp{{podsJSON, nil}})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "container", "--output", "json", "--platform", "kubernetes", "--pod", "pod-a", "--pod", "pod-b"}, testApp(q))
@@ -6672,11 +6618,11 @@ func TestStatusJSONCountsTheRowsButPrintsNoneOfThem(t *testing.T) {
 func TestWatchStatusEndsWithZeroWhateverTheRowsSay(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var slept []time.Duration
-	r := &queueRunner{resp: []queuedResp{{dockerInspectWith("exited", "healthy"), nil}}}
+	sleep, _ := watchtest.StopAfter(1, cancel)
+	r := queueFake([]queuedResp{{dockerInspectWith("exited", "healthy"), nil}})
 	c, o := watchTestCollector(r, statusreport.ViewContainer)
 	var out bytes.Buffer
-	code := watchStatus(ctx, o, c, watchIO{out: &out, sleep: sleepAfter(1, cancel, &slept)})
+	code := watchStatus(ctx, o, c, watchIO{out: &out, sleep: sleep})
 	if code != 0 {
 		t.Errorf("exit=%d, want 0", code)
 	}
@@ -6752,10 +6698,10 @@ func TestPrintNodesPrintsEveryKindThroughTheSink(t *testing.T) {
 // TestStatusJSONOutputIsOneDocument covers --output json: the same model the
 // tables render, as one parseable document on stdout.
 func TestStatusJSONOutputIsOneDocument(t *testing.T) {
-	q := &queueRunner{resp: []queuedResp{
+	q := queueFake([]queuedResp{
 		{onePodJSON, nil},
 		{appReport, nil},
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "all", "--output", "json", "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q))
@@ -6800,7 +6746,7 @@ func TestStatusImageMismatchIsReportedAtBothLevels(t *testing.T) {
 	deployment := `{"kind":"Deployment","metadata":{"name":"solmq-connector"},"spec":{"replicas":1},"status":{"readyReplicas":1,"updatedReplicas":1,"availableReplicas":1}}`
 
 	t.Run("basic reports it as a note", func(t *testing.T) {
-		q := &queueRunner{resp: []queuedResp{{onePodJSON, nil}, {deployment, nil}}}
+		q := queueFake([]queuedResp{{onePodJSON, nil}, {deployment, nil}})
 		var code int
 		stdout := captureStdout(t, func() {
 			code = dispatch([]string{"status", "container", "-e", envPath, "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q))
@@ -6816,10 +6762,10 @@ func TestStatusImageMismatchIsReportedAtBothLevels(t *testing.T) {
 	})
 
 	t.Run("details reports it per instance", func(t *testing.T) {
-		q := &queueRunner{resp: []queuedResp{
+		q := queueFake([]queuedResp{
 			{onePodJSON, nil}, {deployment, nil},
 			{"pod-a   connector   120m   512Mi\n", nil}, // top
-		}}
+		})
 		var code int
 		stdout := captureStdout(t, func() {
 			code = dispatch([]string{"status", "container", "-d", "-e", envPath, "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q))
@@ -6842,7 +6788,7 @@ func TestStatusImageMismatchIsReportedAtBothLevels(t *testing.T) {
 		if err := os.WriteFile(matchPath, []byte(matching), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		q := &queueRunner{resp: []queuedResp{{onePodJSON, nil}, {deployment, nil}}}
+		q := queueFake([]queuedResp{{onePodJSON, nil}, {deployment, nil}})
 		var code int
 		stdout := captureStdout(t, func() {
 			code = dispatch([]string{"status", "container", "-e", matchPath, "--platform", "kubernetes", "--pod", "pod-a"}, testApp(q))
@@ -6878,7 +6824,7 @@ func TestStatusDockerProjectMismatchIsReported(t *testing.T) {
 
 	t.Run("a different project is a note", func(t *testing.T) {
 		envPath := writeEnv(t, "other.yaml", "solace-ibmmq-connectors")
-		q := &queueRunner{resp: []queuedResp{{"", nil}, {dockerInspect, nil}}}
+		q := queueFake([]queuedResp{{"", nil}, {dockerInspect, nil}})
 		var code int
 		stdout := captureStdout(t, func() {
 			code = dispatch([]string{"status", "container", "-e", envPath, "--platform", "docker", "--container", "solmq-connector"}, testApp(q))
@@ -6897,7 +6843,7 @@ func TestStatusDockerProjectMismatchIsReported(t *testing.T) {
 
 	t.Run("the configured project says nothing at all", func(t *testing.T) {
 		envPath := writeEnv(t, "match.yaml", "eg")
-		q := &queueRunner{resp: []queuedResp{{"", nil}, {dockerInspect, nil}}}
+		q := queueFake([]queuedResp{{"", nil}, {dockerInspect, nil}})
 		var code int
 		stdout := captureStdout(t, func() {
 			code = dispatch([]string{"status", "container", "-e", envPath, "--platform", "docker", "--container", "solmq-connector"}, testApp(q))
@@ -6917,7 +6863,7 @@ func TestStatusDockerProjectMismatchIsReported(t *testing.T) {
 		envPath := writeEnv(t, "nolabel.yaml", "solace-ibmmq-connectors")
 		bare := `[{"Name":"/solmq-connector","State":{"Status":"running","StartedAt":"2026-08-18T04:12:07Z"},
 		  "RestartCount":0,"Config":{"Image":"solace/x:2.14.1"},"HostConfig":{}}]`
-		q := &queueRunner{resp: []queuedResp{{"", nil}, {bare, nil}}}
+		q := queueFake([]queuedResp{{"", nil}, {bare, nil}})
 		var code int
 		stdout := captureStdout(t, func() {
 			code = dispatch([]string{"status", "container", "-e", envPath, "--platform", "docker", "--container", "solmq-connector"}, testApp(q))
@@ -6937,12 +6883,12 @@ func TestStatusDockerProjectMismatchIsReported(t *testing.T) {
 func TestStatusDockerDetailsAddsDigestAndStats(t *testing.T) {
 	imageInspect := `[{"Id":"sha256:local","RepoDigests":["solace/x@sha256:9f2a1c4d8e"]}]`
 	stats := "solmq-connector\t0.15%\t512MiB / 1GiB\t50.00%\n"
-	q := &queueRunner{resp: []queuedResp{
+	q := queueFake([]queuedResp{
 		{"", nil},            // preflight: docker info
 		{dockerInspect, nil}, // inspect
 		{imageInspect, nil},  // image inspect: the registry digest
 		{stats, nil},         // stats --no-stream
-	}}
+	})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "container", "-d", "--platform", "docker", "--container", "solmq-connector"}, testApp(q))
@@ -6955,11 +6901,11 @@ func TestStatusDockerDetailsAddsDigestAndStats(t *testing.T) {
 			t.Errorf("details block is missing %q, got:\n%s", want, stdout)
 		}
 	}
-	if len(q.calls) != 4 {
-		t.Fatalf("want 4 calls (preflight, inspect, image inspect, stats), got %d: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 4 {
+		t.Fatalf("want 4 calls (preflight, inspect, image inspect, stats), got %d: %+v", len(q.Calls()), q.Calls())
 	}
-	if !containsToken(q.calls[3].argv, "--no-stream") {
-		t.Errorf("the sample must not stream, got %v", q.calls[3].argv)
+	if !containsToken(q.Calls()[3].Argv, "--no-stream") {
+		t.Errorf("the sample must not stream, got %v", q.Calls()[3].Argv)
 	}
 }
 
@@ -6971,13 +6917,13 @@ func TestStatusDockerDetailsAddsDigestAndStats(t *testing.T) {
 // than silently producing an unauthenticated request.
 func TestStatusRejectsUnsafeUserBeforeAnyExec(t *testing.T) {
 	for _, user := range []string{"bad/user", "who$e", "a b", "quote'd"} {
-		f := &fakeRunner{}
+		f := newFake()
 		code := dispatch([]string{"status", "app", "--platform", "docker", "--container", "c1", "--user", user}, testApp(f))
 		if code != 2 {
 			t.Errorf("--user %q: exit=%d, want 2", user, code)
 		}
-		if len(f.calls) != 0 {
-			t.Errorf("--user %q: runner must not be invoked, got %d calls", user, len(f.calls))
+		if len(f.Calls()) != 0 {
+			t.Errorf("--user %q: runner must not be invoked, got %d calls", user, len(f.Calls()))
 		}
 	}
 }
@@ -6995,12 +6941,12 @@ func TestStatusTargetValidationRejectsBadPodAndNamespace(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			f := &fakeRunner{}
+			f := newFake()
 			if code := dispatch(c.args, testApp(f)); code != 2 {
 				t.Errorf("%s: exit=%d, want 2", c.name, code)
 			}
-			if len(f.calls) != 0 {
-				t.Errorf("%s: runner must not be invoked, got %d calls", c.name, len(f.calls))
+			if len(f.Calls()) != 0 {
+				t.Errorf("%s: runner must not be invoked, got %d calls", c.name, len(f.Calls()))
 			}
 		})
 	}
@@ -7012,13 +6958,13 @@ func TestStatusTargetValidationRejectsBadPodAndNamespace(t *testing.T) {
 func TestStatusManagementPortBounds(t *testing.T) {
 	for _, p := range []string{"-1", "65536"} {
 		t.Run(p, func(t *testing.T) {
-			f := &fakeRunner{}
+			f := newFake()
 			args := []string{"status", "app", "--platform", "kubernetes", "--pod", "pod-a", "--management-port", p}
 			if code := dispatch(args, testApp(f)); code != 2 {
 				t.Errorf("--management-port %s: exit=%d, want 2", p, code)
 			}
-			if len(f.calls) != 0 {
-				t.Errorf("--management-port %s: runner must not be invoked, got %d calls", p, len(f.calls))
+			if len(f.Calls()) != 0 {
+				t.Errorf("--management-port %s: runner must not be invoked, got %d calls", p, len(f.Calls()))
 			}
 		})
 	}
@@ -7034,7 +6980,7 @@ func TestStatusNoPodsFoundNamesTheSelector(t *testing.T) {
 	if err := os.WriteFile(envPath, []byte("kubernetes:\n  name: solmq-connector\n  namespace: prod\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	q := &queueRunner{resp: []queuedResp{{"", nil}}} // the name listing: no pod
+	q := queueFake([]queuedResp{{"", nil}}) // the name listing: no pod
 	var code int
 	stderr := captureStderr(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "kubernetes", "-e", envPath}, testApp(q))
@@ -7075,7 +7021,7 @@ func TestStatusAllSkipsAnUnsafeNameOutLoud(t *testing.T) {
 	inspect := `[{"Name":"/solmq-connector","State":{"Status":"running","StartedAt":"2026-08-18T04:12:07Z"},
 	  "RestartCount":0,"Config":{"Image":"` + img + `"},"HostConfig":{}}]`
 	// preflight, the name and image listing, the label listing (nothing more), inspect
-	q := &queueRunner{resp: []queuedResp{{"", nil}, {list, nil}, {"", nil}, {inspect, nil}}}
+	q := queueFake([]queuedResp{{"", nil}, {list, nil}, {"", nil}, {inspect, nil}})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "docker", "--all"}, testApp(q))
@@ -7088,9 +7034,9 @@ func TestStatusAllSkipsAnUnsafeNameOutLoud(t *testing.T) {
 			t.Errorf("the skip should name the container and why, got:\n%s", want+"\n"+stdout)
 		}
 	}
-	for _, c := range q.calls {
-		if containsToken(c.argv, "bad;name") || containsToken(c.argv, "ev\x1b[2Jil") {
-			t.Errorf("an unsafe name must never reach an argv: %v", c.argv)
+	for _, c := range q.Calls() {
+		if containsToken(c.Argv, "bad;name") || containsToken(c.Argv, "ev\x1b[2Jil") {
+			t.Errorf("an unsafe name must never reach an argv: %v", c.Argv)
 		}
 	}
 	// A name carrying a terminal escape is skipped too (containercli.ValidName),
@@ -7114,7 +7060,7 @@ func TestStatusAllSortsRowsAlphabetically(t *testing.T) {
 	  "RestartCount":0,"Config":{"Image":"` + img + `"},"HostConfig":{}},
 	 {"Name":"/alpha","State":{"Status":"running","StartedAt":"2026-08-18T04:12:07Z"},
 	  "RestartCount":0,"Config":{"Image":"` + img + `"},"HostConfig":{}}]`
-	q := &queueRunner{resp: []queuedResp{{"", nil}, {list, nil}, {"", nil}, {inspect, nil}}}
+	q := queueFake([]queuedResp{{"", nil}, {list, nil}, {"", nil}, {inspect, nil}})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"status", "container", "--platform", "docker", "--all"}, testApp(q))
@@ -7167,7 +7113,7 @@ func withProgressFrameRate(a *app, d time.Duration) {
 }
 
 // withScriptWorkers sets how many instances the status script runs on at once.
-// 1 pins the calls to report order, which a queueRunner's ordered answers need
+// 1 pins the calls to report order, which a queued fake's ordered answers need
 // once a test has more than one instance.
 func withScriptWorkers(a *app, n int) {
 	a.statusWorkers = n
@@ -7525,11 +7471,11 @@ func TestStatusVerboseNamesEverySlowCall(t *testing.T) {
 	withProgressClock(&a, 600*time.Millisecond)
 	withStderrTerminal(&a, false) // --verbose prints whether or not there is a screen
 	withScriptWorkers(&a, 1)      // one worker reads the clock in a fixed order
-	q := &queueRunner{resp: []queuedResp{
+	q := queueFake([]queuedResp{
 		{podsJSON, nil},  // get pods
 		{appReport, nil}, // pod-a run
 		{appReport, nil}, // pod-b run
-	}}
+	})
 	var code int
 	var stderr string
 	stdout := captureStdout(t, func() {
@@ -7572,7 +7518,7 @@ func TestStatusVerboseNamesEverySlowCall(t *testing.T) {
 func TestStatusVerboseUnderWatchIsAUsageError(t *testing.T) {
 	for _, spelling := range []string{"-v", "--verbose"} {
 		t.Run(spelling, func(t *testing.T) {
-			f := &fakeRunner{err: fmt.Errorf("no engine")}
+			f := failingFake(fmt.Errorf("no engine"), 0)
 			var code int
 			stderr := captureStderr(t, func() {
 				code = dispatch([]string{"status", "container", "-w", spelling, "--platform", "docker", "--container", "solmq-connector"}, testApp(f))
@@ -7583,8 +7529,8 @@ func TestStatusVerboseUnderWatchIsAUsageError(t *testing.T) {
 			if !strings.Contains(stderr, "[fail] status: --verbose prints no steps under --watch") {
 				t.Errorf("the refusal should name the pair, got:\n%s", stderr)
 			}
-			if len(f.calls) != 0 {
-				t.Errorf("nothing may run before the refusal, got %d calls", len(f.calls))
+			if len(f.Calls()) != 0 {
+				t.Errorf("nothing may run before the refusal, got %d calls", len(f.Calls()))
 			}
 		})
 	}
@@ -7600,10 +7546,10 @@ func TestStatusStdoutIsIdenticalWithAndWithoutTheSpinner(t *testing.T) {
 	run := func(t *testing.T, tty bool) (string, string) {
 		a := a // a copy, so each run sets its own terminal answer
 		withStderrTerminal(&a, tty)
-		q := &queueRunner{resp: []queuedResp{
+		q := queueFake([]queuedResp{
 			{onePodJSON, nil},
 			{appReport, nil},
-		}}
+		})
 		var out string
 		errs := captureStderr(t, func() {
 			out = captureStdout(t, func() {
@@ -7652,58 +7598,64 @@ type streamed struct {
 	interrupt bool
 }
 
-// streamRunner is the fake logs needs: logs reads every log with Run writing to
-// the process's own stdout and stderr (so the platform's own diagnostics stay on
-// stderr rather than landing in a redirected log), while the preflight probe and
-// discovery capture theirs. Both kinds of call are recorded in one ordered slice,
-// while the canned answers are queued per kind, told apart by the stdout writer
-// the call carries: captured calls are served from resp, reads from streams.
-type streamRunner struct {
-	noAttach
-	calls []fakeCall
-
-	resp []queuedResp
-	runN int
-
-	streams []streamed
-	streamN int
+// streamFake is the fake logs needs: logs reads every log with Run writing to the process's
+// own stdout and stderr (so the platform's own diagnostics stay on stderr rather than
+// landing in a redirected log), while the preflight probe and discovery capture theirs.
+// Both kinds of call are recorded in one ordered list, while the canned answers are queued
+// per kind, told apart by the stdout writer the call carries (Call.Streamed): captured
+// calls are served from resp (as queueFake serves them), reads from streams. It refuses
+// Attach. A read past the end of streams succeeds with no output.
+//
+// The answer is a ContextScript only because an interrupt has to wait for the context of
+// the read; the captured calls go through runnertest.ByKind.
+func streamFake(resp []queuedResp, streams []streamed) *runnertest.Fake {
+	captured := runnertest.ByKind(queueScript(resp), nil, nil)
+	var (
+		mu      sync.Mutex
+		streamN int
+	)
+	return &runnertest.Fake{NoAttach: true, ContextScript: func(ctx context.Context, n int, c runnertest.Call) runnertest.Reply {
+		if !c.Streamed() {
+			return captured(n, c)
+		}
+		mu.Lock()
+		i := streamN
+		streamN++
+		mu.Unlock()
+		if i >= len(streams) {
+			return runnertest.Reply{}
+		}
+		st := streams[i]
+		rep := runnertest.Reply{Stdout: st.stdout, Stderr: st.stderr, Err: st.err}
+		if st.interrupt {
+			p, err := os.FindProcess(os.Getpid())
+			if err == nil {
+				err = p.Signal(os.Interrupt)
+			}
+			if err != nil {
+				rep.Err = fmt.Errorf("sending the interrupt: %w", err)
+				return rep
+			}
+			select {
+			case <-ctx.Done():
+				rep.Err = fmt.Errorf("%s: stopped: %w", c.Argv[0], ctx.Err())
+			case <-time.After(5 * time.Second):
+				rep.Err = errors.New("the interrupt never ended the follow")
+			}
+		}
+		return rep
+	}}
 }
 
-func (s *streamRunner) Run(ctx context.Context, c gdurunner.Cmd, stdout, stderr io.Writer) error {
-	s.calls = append(s.calls, fakeCall{argv: c.Argv, stdin: string(c.Stdin), env: c.Env})
-	if stdout != io.Writer(os.Stdout) {
-		i := s.runN
-		s.runN++
-		if i < len(s.resp) {
-			scriptOut(stdout, s.resp[i].out)
-			return s.resp[i].err
-		}
-		return nil
-	}
-	i := s.streamN
-	s.streamN++
-	if i >= len(s.streams) {
-		return nil
-	}
-	st := s.streams[i]
-	scriptOut(stdout, st.stdout)
-	scriptOut(stderr, st.stderr)
-	if st.interrupt {
-		p, err := os.FindProcess(os.Getpid())
-		if err == nil {
-			err = p.Signal(os.Interrupt)
-		}
-		if err != nil {
-			return fmt.Errorf("sending the interrupt: %w", err)
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("%s: stopped: %w", c.Argv[0], ctx.Err())
-		case <-time.After(5 * time.Second):
-			return errors.New("the interrupt never ended the follow")
+// streamedCalls is how many of f's calls were log reads (streamed to the process's stdout).
+func streamedCalls(f *runnertest.Fake) int {
+	n := 0
+	for _, c := range f.Calls() {
+		if c.Streamed() {
+			n++
 		}
 	}
-	return st.err
+	return n
 }
 
 // logsImage is an image reference carrying statusreport.ImageMatch, for the
@@ -7718,10 +7670,7 @@ var logsImage = "registry.example/solace/" + statusreport.ImageMatch + ":2.14.1"
 // reaches the argv in the form the client writes (whole seconds), never the
 // operator's spelling.
 func TestLogsDockerArgvShape(t *testing.T) {
-	q := &streamRunner{
-		resp:    []queuedResp{{"", nil}},
-		streams: []streamed{{stdout: "one line\n"}},
-	}
+	q := streamFake([]queuedResp{{"", nil}}, []streamed{{stdout: "one line\n"}})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"logs", "--platform", "docker", "--container", "solmq-conn",
@@ -7730,12 +7679,12 @@ func TestLogsDockerArgvShape(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if len(q.calls) != 2 {
-		t.Fatalf("want 2 calls (preflight, one log read), got %d: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 2 {
+		t.Fatalf("want 2 calls (preflight, one log read), got %d: %+v", len(q.Calls()), q.Calls())
 	}
 	want := []string{"docker", "logs", "--timestamps", "--tail", "100", "--since", "600s", "solmq-conn"}
-	if !reflect.DeepEqual(q.calls[1].argv, want) {
-		t.Errorf("log argv = %v, want %v", q.calls[1].argv, want)
+	if !reflect.DeepEqual(q.Calls()[1].Argv, want) {
+		t.Errorf("log argv = %v, want %v", q.Calls()[1].Argv, want)
 	}
 	// One instance prints its log and nothing else, so the output pipes cleanly.
 	if stdout != "one line\n" {
@@ -7747,18 +7696,18 @@ func TestLogsDockerArgvShape(t *testing.T) {
 // no new binary: podman logs reads a quadlet-managed container's output like any
 // other, so journalctl never enters the picture.
 func TestLogsPodmanReadsTheContainerNotTheJournal(t *testing.T) {
-	q := &streamRunner{resp: []queuedResp{{"", nil}}, streams: []streamed{{stdout: "p\n"}}}
+	q := streamFake([]queuedResp{{"", nil}}, []streamed{{stdout: "p\n"}})
 	if code := dispatch([]string{"logs", "--platform", "podman", "--container", "solmq-conn"}, testApp(q)); code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
 	want := []string{"podman", "logs", "solmq-conn"}
-	if !reflect.DeepEqual(q.calls[1].argv, want) {
-		t.Errorf("log argv = %v, want %v", q.calls[1].argv, want)
+	if !reflect.DeepEqual(q.Calls()[1].Argv, want) {
+		t.Errorf("log argv = %v, want %v", q.Calls()[1].Argv, want)
 	}
-	for _, c := range q.calls {
-		for _, tok := range c.argv {
+	for _, c := range q.Calls() {
+		for _, tok := range c.Argv {
 			if tok == "journalctl" || tok == "systemctl" {
-				t.Errorf("logs must read the container, not the unit journal: %v", c.argv)
+				t.Errorf("logs must read the container, not the unit journal: %v", c.Argv)
 			}
 		}
 	}
@@ -7778,13 +7727,13 @@ func TestLogsTailAllAndZero(t *testing.T) {
 		{"zero", []string{"--tail", "0"}, []string{"docker", "logs", "--tail", "0", "solmq-conn"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			q := &streamRunner{resp: []queuedResp{{"", nil}}}
+			q := streamFake([]queuedResp{{"", nil}}, nil)
 			args := append([]string{"logs", "--platform", "docker", "--container", "solmq-conn"}, c.args...)
 			if code := dispatch(args, testApp(q)); code != 0 {
 				t.Fatalf("exit=%d, want 0", code)
 			}
-			if !reflect.DeepEqual(q.calls[1].argv, c.want) {
-				t.Errorf("log argv = %v, want %v", q.calls[1].argv, c.want)
+			if !reflect.DeepEqual(q.Calls()[1].Argv, c.want) {
+				t.Errorf("log argv = %v, want %v", q.Calls()[1].Argv, c.want)
 			}
 		})
 	}
@@ -7800,7 +7749,7 @@ func TestLogsTailAllAndZero(t *testing.T) {
 func TestLogsPreviousIsKubernetesOnly(t *testing.T) {
 	for _, platform := range []string{"docker", "podman"} {
 		t.Run(platform, func(t *testing.T) {
-			q := &streamRunner{}
+			q := streamFake(nil, nil)
 			var code int
 			stderr := captureStderr(t, func() {
 				code = dispatch([]string{"logs", "--platform", platform, "--container", "solmq-conn", "--previous"}, testApp(q))
@@ -7814,8 +7763,8 @@ func TestLogsPreviousIsKubernetesOnly(t *testing.T) {
 					t.Errorf("stderr should name %q, got:\n%s", w, stderr)
 				}
 			}
-			if len(q.calls) != 0 {
-				t.Errorf("nothing may run, got %d calls: %+v", len(q.calls), q.calls)
+			if len(q.Calls()) != 0 {
+				t.Errorf("nothing may run, got %d calls: %+v", len(q.Calls()), q.Calls())
 			}
 		})
 	}
@@ -7824,22 +7773,19 @@ func TestLogsPreviousIsKubernetesOnly(t *testing.T) {
 // TestLogsPreviousReachesTheKubernetesArgv is the other half of the rule: where
 // the concept exists, the flag arrives as kubectl's own -p.
 func TestLogsPreviousReachesTheKubernetesArgv(t *testing.T) {
-	q := &streamRunner{}
+	q := streamFake(nil, nil)
 	if code := dispatch([]string{"logs", "--platform", "kubernetes", "--pod", "pod-a", "--previous"}, testApp(q)); code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if !containsToken(q.calls[0].argv, "-p") {
-		t.Errorf("--previous should reach the argv as -p, got %v", q.calls[0].argv)
+	if !containsToken(q.Calls()[0].Argv, "-p") {
+		t.Errorf("--previous should reach the argv as -p, got %v", q.Calls()[0].Argv)
 	}
 }
 
 // TestLogsFollowReadsTheOneInstance is the accepted case, pinning that -f
 // reaches the argv and that a clean end is exit 0.
 func TestLogsFollowReadsTheOneInstance(t *testing.T) {
-	q := &streamRunner{
-		resp:    []queuedResp{{"", nil}},
-		streams: []streamed{{stdout: "tailing\n"}},
-	}
+	q := streamFake([]queuedResp{{"", nil}}, []streamed{{stdout: "tailing\n"}})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"logs", "--platform", "docker", "--container", "solmq-conn", "--follow"}, testApp(q))
@@ -7848,8 +7794,8 @@ func TestLogsFollowReadsTheOneInstance(t *testing.T) {
 		t.Fatalf("exit=%d, want 0", code)
 	}
 	want := []string{"docker", "logs", "-f", "solmq-conn"}
-	if !reflect.DeepEqual(q.calls[1].argv, want) {
-		t.Errorf("log argv = %v, want %v", q.calls[1].argv, want)
+	if !reflect.DeepEqual(q.Calls()[1].Argv, want) {
+		t.Errorf("log argv = %v, want %v", q.Calls()[1].Argv, want)
 	}
 	if stdout != "tailing\n" {
 		t.Errorf("stdout = %q, want the streamed log", stdout)
@@ -7864,10 +7810,7 @@ func TestLogsFollowCancelledByTheOperatorEndsClean(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("a process cannot be sent os.Interrupt on windows")
 	}
-	q := &streamRunner{
-		resp:    []queuedResp{{"", nil}},
-		streams: []streamed{{interrupt: true}},
-	}
+	q := streamFake([]queuedResp{{"", nil}}, []streamed{{interrupt: true}})
 	var code int
 	stderr := captureStderr(t, func() {
 		code = dispatch([]string{"logs", "--platform", "docker", "--container", "solmq-conn", "--follow"}, testApp(q))
@@ -7895,10 +7838,7 @@ func TestLogsFollowFailureIsNotACleanEnd(t *testing.T) {
 		{"one-shot read, canceled error", nil, fmt.Errorf("docker: %w", context.Canceled)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			q := &streamRunner{
-				resp:    []queuedResp{{"", nil}},
-				streams: []streamed{{stderr: "daemon said no\n", err: c.err}},
-			}
+			q := streamFake([]queuedResp{{"", nil}}, []streamed{{stderr: "daemon said no\n", err: c.err}})
 			args := append([]string{"logs", "--platform", "docker", "--container", "solmq-conn"}, c.args...)
 			var code int
 			stderr := captureStderr(t, func() { code = dispatch(args, testApp(q)) })
@@ -7927,7 +7867,7 @@ func TestLogsRejectsUnsafeNamesBeforeAnyCall(t *testing.T) {
 		{"namespace", []string{"logs", "--platform", "kubernetes", "--pod", "pod-a", "--namespace", "prod$(id)"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			q := &streamRunner{}
+			q := streamFake(nil, nil)
 			var code int
 			stderr := captureStderr(t, func() { code = dispatch(c.args, testApp(q)) })
 			if code != 2 {
@@ -7936,8 +7876,8 @@ func TestLogsRejectsUnsafeNamesBeforeAnyCall(t *testing.T) {
 			if !strings.Contains(stderr, "unsafe character") {
 				t.Errorf("stderr should say why, got:\n%s", stderr)
 			}
-			if len(q.calls) != 0 {
-				t.Errorf("nothing may run, got %d calls: %+v", len(q.calls), q.calls)
+			if len(q.Calls()) != 0 {
+				t.Errorf("nothing may run, got %d calls: %+v", len(q.Calls()), q.Calls())
 			}
 		})
 	}
@@ -7957,7 +7897,7 @@ func TestLogsSinceAndTailAreValidatedAtParse(t *testing.T) {
 		{"tail negative", "--tail", "-3"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			q := &streamRunner{}
+			q := streamFake(nil, nil)
 			var code int
 			captureStderr(t, func() {
 				code = dispatch([]string{"logs", "--platform", "docker", "--container", "solmq-conn", c.flag, c.value}, testApp(q))
@@ -7965,8 +7905,8 @@ func TestLogsSinceAndTailAreValidatedAtParse(t *testing.T) {
 			if code != 2 {
 				t.Fatalf("exit=%d, want 2", code)
 			}
-			if len(q.calls) != 0 {
-				t.Errorf("nothing may run, got %d calls: %+v", len(q.calls), q.calls)
+			if len(q.Calls()) != 0 {
+				t.Errorf("nothing may run, got %d calls: %+v", len(q.Calls()), q.Calls())
 			}
 		})
 	}
@@ -7978,7 +7918,7 @@ func TestLogsSinceAndTailAreValidatedAtParse(t *testing.T) {
 // instance is named with a flag, so a bare word is a mistake worth naming rather
 // than a name to guess at.
 func TestLogsUnexpectedPositionalArgument(t *testing.T) {
-	q := &streamRunner{}
+	q := streamFake(nil, nil)
 	var code int
 	stderr := captureStderr(t, func() { code = dispatch([]string{"logs", "pod-a"}, testApp(q)) })
 	if code != 2 {
@@ -7989,8 +7929,8 @@ func TestLogsUnexpectedPositionalArgument(t *testing.T) {
 			t.Errorf("stderr should name %q, got:\n%s", w, stderr)
 		}
 	}
-	if len(q.calls) != 0 {
-		t.Errorf("nothing may run, got %d calls: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 0 {
+		t.Errorf("nothing may run, got %d calls: %+v", len(q.Calls()), q.Calls())
 	}
 }
 
@@ -8006,7 +7946,7 @@ func TestLogsPlatformMenuWhenSeveralSectionsArePresent(t *testing.T) {
 	a := testApp(nil)
 	withPrompter(&a, true, "1\n") // kubernetes, the first section present
 
-	q := &streamRunner{resp: []queuedResp{{deployPodNames, nil}, {onePodJSON, nil}}}
+	q := streamFake([]queuedResp{{deployPodNames, nil}, {onePodJSON, nil}}, nil)
 	var code int
 	captureStdout(t, func() {
 		captureStderr(t, func() {
@@ -8016,20 +7956,20 @@ func TestLogsPlatformMenuWhenSeveralSectionsArePresent(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if got := q.calls[0].argv[0]; got != "kubectl" {
+	if got := q.Calls()[0].Argv[0]; got != "kubectl" {
 		t.Errorf("the menu answer should select kubernetes, got %q", got)
 	}
 	// Discovery came from the deployment in env.yaml, not from a guess: a listing
 	// of pod names in its namespace, and no selector.
-	if !containsToken(q.calls[0].argv, "pods") || !containsToken(q.calls[0].argv, "name") {
-		t.Errorf("discovery should list the pod names, got %v", q.calls[0].argv)
+	if !containsToken(q.Calls()[0].Argv, "pods") || !containsToken(q.Calls()[0].Argv, "name") {
+		t.Errorf("discovery should list the pod names, got %v", q.Calls()[0].Argv)
 	}
-	if !containsToken(q.calls[0].argv, "solace-connectors") {
-		t.Errorf("discovery should use the deployment namespace, got %v", q.calls[0].argv)
+	if !containsToken(q.Calls()[0].Argv, "solace-connectors") {
+		t.Errorf("discovery should use the deployment namespace, got %v", q.Calls()[0].Argv)
 	}
-	for _, tok := range q.calls[0].argv {
+	for _, tok := range q.Calls()[0].Argv {
 		if tok == "-l" || strings.HasPrefix(tok, "app=") {
-			t.Errorf("discovery must not use a selector, got %v", q.calls[0].argv)
+			t.Errorf("discovery must not use a selector, got %v", q.Calls()[0].Argv)
 		}
 	}
 }
@@ -8044,7 +7984,7 @@ func TestLogsPlatformFlagSkipsTheMenu(t *testing.T) {
 	a := testApp(nil)
 	withPrompter(&a, true, "1\n")
 
-	q := &streamRunner{resp: []queuedResp{{"", nil}}}
+	q := streamFake([]queuedResp{{"", nil}}, nil)
 	var code int
 	captureStdout(t, func() {
 		code = dispatch([]string{"logs", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(q))
@@ -8052,11 +7992,11 @@ func TestLogsPlatformFlagSkipsTheMenu(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if got := q.calls[0].argv[0]; got != "docker" {
+	if got := q.Calls()[0].Argv[0]; got != "docker" {
 		t.Errorf("--platform docker should win over the menu, got %q", got)
 	}
 	// The container name still comes from the docker: section.
-	if got := q.calls[1].argv; got[len(got)-1] != "solmq-conn" {
+	if got := q.Calls()[1].Argv; got[len(got)-1] != "solmq-conn" {
 		t.Errorf("the instance should come from the docker section, got %v", got)
 	}
 }
@@ -8068,17 +8008,17 @@ func TestLogsPlatformFlagSkipsTheMenu(t *testing.T) {
 func TestLogsWithoutEnvFileNeedsAnExplicitPlatform(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "no-such-env.yaml")
 
-	q := &streamRunner{resp: []queuedResp{{"", nil}}, streams: []streamed{{stdout: "x\n"}}}
+	q := streamFake([]queuedResp{{"", nil}}, []streamed{{stdout: "x\n"}})
 	if code := dispatch([]string{"logs", "--platform", "docker", "--container", "foreign", "-e", missing}, testApp(q)); code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if got := q.calls[1].argv; got[len(got)-1] != "foreign" {
+	if got := q.Calls()[1].Argv; got[len(got)-1] != "foreign" {
 		t.Errorf("log argv should name the container given, got %v", got)
 	}
 
 	// Without --platform there is nothing to fall back on, and the missing file
 	// is reported rather than shrugged off.
-	q2 := &streamRunner{}
+	q2 := streamFake(nil, nil)
 	var code int
 	stderr := captureStderr(t, func() {
 		code = dispatch([]string{"logs", "--container", "foreign", "-e", missing}, testApp(q2))
@@ -8089,8 +8029,8 @@ func TestLogsWithoutEnvFileNeedsAnExplicitPlatform(t *testing.T) {
 	if !strings.Contains(stderr, "no-such-env.yaml") {
 		t.Errorf("the error should name the file it could not read, got:\n%s", stderr)
 	}
-	if len(q2.calls) != 0 {
-		t.Errorf("nothing may run, got %d calls: %+v", len(q2.calls), q2.calls)
+	if len(q2.Calls()) != 0 {
+		t.Errorf("nothing may run, got %d calls: %+v", len(q2.Calls()), q2.Calls())
 	}
 }
 
@@ -8101,7 +8041,7 @@ func TestLogsNoInstancesFoundNamesTheFix(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
 
-	q := &streamRunner{resp: []queuedResp{{"", nil}}} // the name listing: no pod
+	q := streamFake([]queuedResp{{"", nil}}, nil) // the name listing: no pod
 	var code int
 	stderr := captureStderr(t, func() {
 		code = dispatch([]string{"logs", "-e", filepath.Join(dir, "env.yaml")}, testApp(q))
@@ -8123,7 +8063,7 @@ func TestLogsPlatformWithNoSectionAtAllIsLoud(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv)
 
-	q := &streamRunner{}
+	q := streamFake(nil, nil)
 	var code int
 	stderr := captureStderr(t, func() {
 		code = dispatch([]string{"logs", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(q))
@@ -8136,8 +8076,8 @@ func TestLogsPlatformWithNoSectionAtAllIsLoud(t *testing.T) {
 			t.Errorf("the error should name the sections it looked for, got:\n%s", stderr)
 		}
 	}
-	if len(q.calls) != 0 {
-		t.Errorf("nothing may run, got %d calls: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 0 {
+		t.Errorf("nothing may run, got %d calls: %+v", len(q.Calls()), q.Calls())
 	}
 }
 
@@ -8152,20 +8092,20 @@ func TestReadVerbsAskKubernetesNoPermissionFirst(t *testing.T) {
 	t.Chdir(dir)
 	forbidden := `Error from server (Forbidden): pods is forbidden: User "u" cannot list resource "pods" in namespace "prod"`
 	refused := fmt.Errorf("exit status 1")
-	status := &queueRunner{resp: []queuedResp{{forbidden, refused}}}
-	logs := &streamRunner{streams: []streamed{{stderr: forbidden, err: refused}}}
-	cli := &attachRunner{attaches: []attached{{code: 1, err: refused}}}
+	status := queueFake([]queuedResp{{forbidden, refused}})
+	logs := streamFake(nil, []streamed{{stderr: forbidden, err: refused}})
+	cli := attachFake(nil, []attached{{code: 1, err: refused}})
 	a := testApp(nil)
 	withPrompter(&a, true, "")
 	for _, c := range []struct {
 		args  []string
 		r     gdurunner.Runner
-		calls func() []fakeCall
+		calls func() []runnertest.Call
 		want  []string // the first call's leading arguments after the command
 	}{
-		{[]string{"status", "container", "--platform", "kubernetes", "--namespace", "prod"}, status, func() []fakeCall { return status.calls }, []string{"get", "pods"}},
-		{[]string{"logs", "--platform", "kubernetes", "--pod", "p", "--namespace", "prod"}, logs, func() []fakeCall { return logs.calls }, []string{"logs", "p"}},
-		{[]string{"cli", "--platform", "kubernetes", "--pod", "p", "--namespace", "prod"}, cli, func() []fakeCall { return cli.calls }, []string{"exec"}},
+		{[]string{"status", "container", "--platform", "kubernetes", "--namespace", "prod"}, status, status.Calls, []string{"get", "pods"}},
+		{[]string{"logs", "--platform", "kubernetes", "--pod", "p", "--namespace", "prod"}, logs, logs.Calls, []string{"logs", "p"}},
+		{[]string{"cli", "--platform", "kubernetes", "--pod", "p", "--namespace", "prod"}, cli, cli.Calls, []string{"exec"}},
 	} {
 		var code int
 		captureStderr(t, func() { code = dispatch(c.args, a.withRunner(c.r)) })
@@ -8173,7 +8113,7 @@ func TestReadVerbsAskKubernetesNoPermissionFirst(t *testing.T) {
 			t.Errorf("%s: a refused read must not exit 0", c.args[0])
 		}
 		calls := c.calls()
-		if len(calls) == 0 || !containsToken(calls[0].argv, c.want[0]) || (len(c.want) > 1 && !containsToken(calls[0].argv, c.want[1])) {
+		if len(calls) == 0 || !containsToken(calls[0].Argv, c.want[0]) || (len(c.want) > 1 && !containsToken(calls[0].Argv, c.want[1])) {
 			t.Errorf("%s: the first call should be the read itself (%v), got %+v", c.args[0], c.want, calls)
 		}
 		if asked := canIAsked(calls); len(asked) != 0 {
@@ -8189,9 +8129,7 @@ func TestReadVerbsAskKubernetesNoPermissionFirst(t *testing.T) {
 // there is reported by the platform on the read itself, rather than by a probe
 // this tool paid for on every run that named one.
 func TestLogsNamedPodIsNotPreChecked(t *testing.T) {
-	q := &streamRunner{
-		streams: []streamed{{stderr: "Error from server (NotFound): pods \"ghost\" not found\n", err: fmt.Errorf("exit status 1")}},
-	}
+	q := streamFake(nil, []streamed{{stderr: "Error from server (NotFound): pods \"ghost\" not found\n", err: fmt.Errorf("exit status 1")}})
 	var code int
 	stderr := captureStderr(t, func() {
 		code = dispatch([]string{"logs", "--platform", "kubernetes", "--pod", "ghost", "--namespace", "prod"}, testApp(q))
@@ -8200,12 +8138,12 @@ func TestLogsNamedPodIsNotPreChecked(t *testing.T) {
 		t.Fatalf("exit=%d, want 1", code)
 	}
 	// No permission question either: the read is the whole run.
-	if len(q.calls) != 1 {
-		t.Fatalf("want 1 call (the read), got %d: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 1 {
+		t.Fatalf("want 1 call (the read), got %d: %+v", len(q.Calls()), q.Calls())
 	}
-	for _, c := range q.calls {
-		if containsToken(c.argv, "get") {
-			t.Errorf("a named pod must not cost a discovery query, got %v", c.argv)
+	for _, c := range q.Calls() {
+		if containsToken(c.Argv, "get") {
+			t.Errorf("a named pod must not cost a discovery query, got %v", c.Argv)
 		}
 	}
 	if !strings.Contains(stderr, "ghost") {
@@ -8220,7 +8158,7 @@ func TestLogsUsesTheSectionCommandOverride(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+"\nkubernetes:\n  cli: oc\n  name: solmq-connector\n  namespace: prod\n")
 
-	q := &streamRunner{resp: []queuedResp{{deployPodNames, nil}, {onePodJSON, nil}}}
+	q := streamFake([]queuedResp{{deployPodNames, nil}, {onePodJSON, nil}}, nil)
 	var code int
 	captureStdout(t, func() {
 		captureStderr(t, func() {
@@ -8230,9 +8168,9 @@ func TestLogsUsesTheSectionCommandOverride(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	for i, c := range q.calls {
-		if c.argv[0] != "oc" {
-			t.Errorf("call %d should use the section cli oc, got %v", i, c.argv)
+	for i, c := range q.Calls() {
+		if c.Argv[0] != "oc" {
+			t.Errorf("call %d should use the section cli oc, got %v", i, c.Argv)
 		}
 	}
 }
@@ -8249,7 +8187,7 @@ func TestRemovedCommandFlagsAreUnknownFlags(t *testing.T) {
 	} {
 		for _, flagArgs := range [][]string{{"--command", "oc"}, {"--allow-command", "lima"}} {
 			t.Run(verb[0]+" "+flagArgs[0], func(t *testing.T) {
-				q := &attachRunner{}
+				q := attachFake(nil, nil)
 				var code int
 				stderr := captureStderr(t, func() {
 					code = dispatch(append(slices.Clone(verb), flagArgs...), testApp(q))
@@ -8260,8 +8198,8 @@ func TestRemovedCommandFlagsAreUnknownFlags(t *testing.T) {
 				if !strings.Contains(stderr, "not defined") || !strings.Contains(stderr, flagArgs[0][2:]) {
 					t.Errorf("the flag should be reported as not defined, got:\n%s", stderr)
 				}
-				if len(q.calls) != 0 {
-					t.Errorf("nothing may run, got %d calls: %+v", len(q.calls), q.calls)
+				if len(q.Calls()) != 0 {
+					t.Errorf("nothing may run, got %d calls: %+v", len(q.Calls()), q.Calls())
 				}
 			})
 		}
@@ -8275,7 +8213,7 @@ func TestRemovedCommandFlagsAreUnknownFlags(t *testing.T) {
 func TestReadVerbsPrintTheClientNoticeOnce(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+"\nkubernetes:\n  cli: /opt/bin/kubectl\n  name: solmq-connector\n  namespace: prod\n")
-	q := &streamRunner{streams: []streamed{{stdout: "x\n"}}}
+	q := streamFake(nil, []streamed{{stdout: "x\n"}})
 	var code int
 	var stderr string
 	captureStdout(t, func() {
@@ -8290,8 +8228,8 @@ func TestReadVerbsPrintTheClientNoticeOnce(t *testing.T) {
 	if n := strings.Count(stderr, want); n != 1 {
 		t.Errorf("want the notice once, got %d in:\n%s", n, stderr)
 	}
-	if q.calls[0].argv[0] != "/opt/bin/kubectl" {
-		t.Errorf("the program named should be the one run, got %v", q.calls[0].argv)
+	if q.Calls()[0].Argv[0] != "/opt/bin/kubectl" {
+		t.Errorf("the program named should be the one run, got %v", q.Calls()[0].Argv)
 	}
 }
 
@@ -8302,9 +8240,7 @@ func TestReadVerbsPrintTheClientNoticeOnce(t *testing.T) {
 // container both named explicitly, so a pod carrying a sidecar cannot have the
 // wrong half of it read.
 func TestLogsKubernetesArgvShape(t *testing.T) {
-	q := &streamRunner{
-		streams: []streamed{{stdout: "line-a\n"}},
-	}
+	q := streamFake(nil, []streamed{{stdout: "line-a\n"}})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"logs", "--platform", "kubernetes", "--namespace", "prod", "--pod", "pod-a"}, testApp(q))
@@ -8312,11 +8248,11 @@ func TestLogsKubernetesArgvShape(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if len(q.calls) != 1 {
-		t.Fatalf("want 1 call (the log read), got %d: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 1 {
+		t.Fatalf("want 1 call (the log read), got %d: %+v", len(q.Calls()), q.Calls())
 	}
-	if want := []string{"kubectl", "logs", "pod-a", "-n", "prod", "-c", spec.ConnectorContainerName}; !reflect.DeepEqual(q.calls[0].argv, want) {
-		t.Errorf("log argv = %v, want %v", q.calls[0].argv, want)
+	if want := []string{"kubectl", "logs", "pod-a", "-n", "prod", "-c", spec.ConnectorContainerName}; !reflect.DeepEqual(q.Calls()[0].Argv, want) {
+		t.Errorf("log argv = %v, want %v", q.Calls()[0].Argv, want)
 	}
 	// One instance prints its log and nothing else, so the output pipes cleanly.
 	if stdout != "line-a\n" {
@@ -8351,7 +8287,7 @@ func TestLogsRejectsImpossibleFlagCombinations(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			q := &streamRunner{}
+			q := streamFake(nil, nil)
 			var code int
 			stderr := captureStderr(t, func() { code = dispatch(c.args, testApp(q)) })
 			if code != 2 {
@@ -8362,8 +8298,8 @@ func TestLogsRejectsImpossibleFlagCombinations(t *testing.T) {
 					t.Errorf("the refusal should name %q, got:\n%s", w, stderr)
 				}
 			}
-			if len(q.calls) != 0 {
-				t.Errorf("nothing may run, got %d calls: %+v", len(q.calls), q.calls)
+			if len(q.Calls()) != 0 {
+				t.Errorf("nothing may run, got %d calls: %+v", len(q.Calls()), q.Calls())
 			}
 		})
 	}
@@ -8373,7 +8309,7 @@ func TestLogsRejectsImpossibleFlagCombinations(t *testing.T) {
 // returns many, which is the one thing logs cannot do, so it is an unknown flag
 // here rather than one that is accepted and then refused.
 func TestLogsAllIsNotALogsFlag(t *testing.T) {
-	q := &streamRunner{}
+	q := streamFake(nil, nil)
 	var code int
 	captureStderr(t, func() {
 		code = dispatch([]string{"logs", "--platform", "kubernetes", "--all"}, testApp(q))
@@ -8381,8 +8317,8 @@ func TestLogsAllIsNotALogsFlag(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("exit=%d, want 2", code)
 	}
-	if len(q.calls) != 0 {
-		t.Errorf("nothing may run, got %d calls", len(q.calls))
+	if len(q.Calls()) != 0 {
+		t.Errorf("nothing may run, got %d calls", len(q.Calls()))
 	}
 }
 
@@ -8404,7 +8340,7 @@ func TestLogsWithoutASectionToDiscoverFrom(t *testing.T) {
 		{"podman", podFlagName, "pod-a", "no podman: section", containerFlagName},
 	} {
 		t.Run(c.platform, func(t *testing.T) {
-			q := &streamRunner{resp: []queuedResp{{"", nil}}}
+			q := streamFake([]queuedResp{{"", nil}}, nil)
 			var code int
 			stderr := captureStderr(t, func() {
 				code = dispatch([]string{"logs", "--platform", c.platform, c.wrongFlag, c.wrongVal, "-e", missing}, testApp(q))
@@ -8420,8 +8356,8 @@ func TestLogsWithoutASectionToDiscoverFrom(t *testing.T) {
 			if strings.Contains(stderr, allFlagName) {
 				t.Errorf("logs has no %s, so the hint must not name it, got:\n%s", allFlagName, stderr)
 			}
-			if q.streamN != 0 {
-				t.Errorf("no log may be read, got %d stream calls", q.streamN)
+			if streamedCalls(q) != 0 {
+				t.Errorf("no log may be read, got %d stream calls", streamedCalls(q))
 			}
 		})
 	}
@@ -8458,7 +8394,7 @@ func TestLogsPickerListsPasteableCommands(t *testing.T) {
 	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 	envPath := filepath.Join(dir, "env.yaml")
 
-	q := &streamRunner{resp: []queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}}
+	q := streamFake([]queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}, nil)
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"logs", "-e", envPath, "--tail", "50", "--follow"}, testApp(q))
@@ -8467,8 +8403,8 @@ func TestLogsPickerListsPasteableCommands(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("exit=%d, want 2", code)
 	}
-	if q.streamN != 0 {
-		t.Fatalf("the picker must read no log, got %d stream calls", q.streamN)
+	if streamedCalls(q) != 0 {
+		t.Fatalf("the picker must read no log, got %d stream calls", streamedCalls(q))
 	}
 	// Listed in sorted order, one pasteable command each, carrying the flags
 	// already typed and the resolved platform so a paste cannot re-open the menu.
@@ -8495,10 +8431,7 @@ func TestLogsOneDiscoveredInstanceIsJustRead(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 
-	q := &streamRunner{
-		resp:    []queuedResp{{deployPodNames, nil}, {onePodJSON, nil}},
-		streams: []streamed{{stdout: "only-line\n"}},
-	}
+	q := streamFake([]queuedResp{{deployPodNames, nil}, {onePodJSON, nil}}, []streamed{{stdout: "only-line\n"}})
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"logs", "-e", filepath.Join(dir, "env.yaml")}, testApp(q))
@@ -8524,14 +8457,11 @@ func TestLogsIndexSelectsFromTheSortedList(t *testing.T) {
 		{"2", "pod-c"},
 	} {
 		t.Run(c.index, func(t *testing.T) {
-			q := &streamRunner{
-				resp:    []queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}},
-				streams: []streamed{{stdout: "x\n"}},
-			}
+			q := streamFake([]queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}, []streamed{{stdout: "x\n"}})
 			if code := dispatch([]string{"logs", "-e", filepath.Join(dir, "env.yaml"), "--pod", c.index}, testApp(q)); code != 0 {
 				t.Fatalf("exit=%d, want 0", code)
 			}
-			read := q.calls[len(q.calls)-1].argv
+			read := q.Calls()[len(q.Calls())-1].Argv
 			if !containsToken(read, c.want) {
 				t.Errorf("--pod %s should read %s, got %v", c.index, c.want, read)
 			}
@@ -8551,16 +8481,13 @@ func TestLogsNameWinsOverIndex(t *testing.T) {
  {"metadata":{"name":"pod-a","namespace":"prod"},"spec":{"containers":[{"name":"connector","image":"img:1"}]},"status":{"phase":"Running","containerStatuses":[{"name":"connector","image":"img:1","restartCount":0,"state":{"running":{"startedAt":"2026-01-01T00:00:00Z"}}}]}},
  {"metadata":{"name":"0","namespace":"prod"},"spec":{"containers":[{"name":"connector","image":"img:1"}]},"status":{"phase":"Running","containerStatuses":[{"name":"connector","image":"img:1","restartCount":0,"state":{"running":{"startedAt":"2026-01-01T00:00:00Z"}}}]}}
 ]}`
-	q := &streamRunner{
-		resp:    []queuedResp{{deployPodNames, nil}, {podsNamedZero, nil}},
-		streams: []streamed{{stdout: "x\n"}},
-	}
+	q := streamFake([]queuedResp{{deployPodNames, nil}, {podsNamedZero, nil}}, []streamed{{stdout: "x\n"}})
 	if code := dispatch([]string{"logs", "-e", filepath.Join(dir, "env.yaml"), "--pod", "0"}, testApp(q)); code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
 	// Sorted, "0" is index 0 anyway -- so assert the name matched rather than
 	// the position: the read must be for the pod called "0".
-	read := q.calls[len(q.calls)-1].argv
+	read := q.Calls()[len(q.Calls())-1].Argv
 	if !containsToken(read, "0") {
 		t.Errorf("the pod named 0 should be read, got %v", read)
 	}
@@ -8572,7 +8499,7 @@ func TestLogsIndexOutOfRangeNamesTheRange(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 
-	q := &streamRunner{resp: []queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}}
+	q := streamFake([]queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}, nil)
 	var code int
 	stderr := captureStderr(t, func() {
 		code = dispatch([]string{"logs", "-e", filepath.Join(dir, "env.yaml"), "--pod", "3"}, testApp(q))
@@ -8585,8 +8512,8 @@ func TestLogsIndexOutOfRangeNamesTheRange(t *testing.T) {
 			t.Errorf("the error should carry %q, got:\n%s", want, stderr)
 		}
 	}
-	if q.streamN != 0 {
-		t.Errorf("no log may be read, got %d stream calls", q.streamN)
+	if streamedCalls(q) != 0 {
+		t.Errorf("no log may be read, got %d stream calls", streamedCalls(q))
 	}
 }
 
@@ -8596,7 +8523,7 @@ func TestLogsIndexOutOfRangeNamesTheRange(t *testing.T) {
 // discover from, which is about what the tool was given, so the exit is 2.
 func TestLogsIndexWithNothingToIndexInto(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "no-such-env.yaml")
-	q := &streamRunner{}
+	q := streamFake(nil, nil)
 	var code int
 	stderr := captureStderr(t, func() {
 		code = dispatch([]string{"logs", "--platform", "kubernetes", "-e", missing, "--pod", "0"}, testApp(q))
@@ -8607,8 +8534,8 @@ func TestLogsIndexWithNothingToIndexInto(t *testing.T) {
 	if !strings.Contains(stderr, "index") {
 		t.Errorf("the error should say an index needs a list, got:\n%s", stderr)
 	}
-	if q.streamN != 0 {
-		t.Errorf("no log may be read, got %d stream calls", q.streamN)
+	if streamedCalls(q) != 0 {
+		t.Errorf("no log may be read, got %d stream calls", streamedCalls(q))
 	}
 }
 
@@ -8619,18 +8546,18 @@ func TestStatusAcceptsAnIndexToo(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 
-	q := &queueRunner{resp: []queuedResp{
+	q := queueFake([]queuedResp{
 		{deployPodNames, nil},   // the name listing for the index
 		{unsortedPodsJSON, nil}, // the pods it names, to count them
 		{unsortedPodsJSON, nil}, // the report query itself
-	}}
+	})
 	if code := dispatch([]string{"status", "container", "-e", filepath.Join(dir, "env.yaml"), "--pod", "1"}, testApp(q)); code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
 	// calls: 0 the name listing and 1 the read of the pods for the index, 2 the
 	// report query. Later calls are the workload summary, which is not what this
 	// pins.
-	report := q.calls[2].argv
+	report := q.Calls()[2].Argv
 	if !containsToken(report, "pod-b") {
 		t.Errorf("--pod 1 should resolve to pod-b, got %v", report)
 	}
@@ -8642,11 +8569,11 @@ func TestStatusAcceptsAnIndexToo(t *testing.T) {
 // TestStatusKeepsPodRepeatable is the other half of the arity split: status
 // reports many instances by design, so the one-entry limit is a logs rule only.
 func TestStatusKeepsPodRepeatable(t *testing.T) {
-	q := &queueRunner{resp: []queuedResp{{podsJSON, nil}}}
+	q := queueFake([]queuedResp{{podsJSON, nil}})
 	if code := dispatch([]string{"status", "container", "--platform", "kubernetes", "--pod", "pod-a", "--pod", "pod-b"}, testApp(q)); code != 1 {
 		t.Fatalf("exit=%d, want 1 (pod-b is a crash loop)", code)
 	}
-	argv := q.calls[0].argv
+	argv := q.Calls()[0].Argv
 	for _, want := range []string{"pod-a", "pod-b"} {
 		if !containsToken(argv, want) {
 			t.Errorf("both pods should be queried, got %v", argv)
@@ -8784,7 +8711,7 @@ func TestLogsPickerCarriesEveryFlagBack(t *testing.T) {
 	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 	envPath := filepath.Join(dir, "env.yaml")
 
-	q := &streamRunner{resp: []queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}}
+	q := streamFake([]queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}, nil)
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{
@@ -9024,43 +8951,31 @@ type attached struct {
 	err  error
 }
 
-// attachRunner is the fake cli needs: cli reaches its instance through Attach
-// while the preflight probe and discovery go through Run. Both kinds of call are
-// recorded in one ordered slice, while the canned answers are queued per kind --
-// the same split streamRunner uses for logs.
+// attachFake is the fake cli needs: cli reaches its instance through Attach while the
+// preflight probe and discovery go through Run. Both kinds of call are recorded in one
+// ordered list, while the canned answers are queued per kind (runnertest.ByKind) -- the
+// same split streamFake uses for logs.
 //
-// The three *os.File values are ignored outright, and that is exactly why the
-// seam takes them as parameters instead of reading os.Stdin itself: the fake
-// needs no terminal, no pipe, and no temp file standing in for one.
-type attachRunner struct {
-	calls []fakeCall
-
-	resp []queuedResp
-	runN int
-
-	attaches []attached
-	attachN  int
+// The three *os.File values are ignored outright, and that is exactly why the seam takes
+// them as parameters instead of reading os.Stdin itself: the fake needs no terminal, no
+// pipe, and no temp file standing in for one.
+func attachFake(resp []queuedResp, attaches []attached) *runnertest.Fake {
+	replies := make([]runnertest.Reply, len(attaches))
+	for i, a := range attaches {
+		replies[i] = runnertest.Reply{Code: a.code, Err: a.err}
+	}
+	return &runnertest.Fake{Script: runnertest.ByKind(queueScript(resp), nil, runnertest.Seq(replies...))}
 }
 
-func (a *attachRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ io.Writer) error {
-	a.calls = append(a.calls, fakeCall{argv: c.Argv, stdin: string(c.Stdin), env: c.Env})
-	i := a.runN
-	a.runN++
-	if i < len(a.resp) {
-		scriptOut(stdout, a.resp[i].out)
-		return a.resp[i].err
+// attachCalls is how many of f's calls opened a session.
+func attachCalls(f *runnertest.Fake) int {
+	n := 0
+	for _, c := range f.Calls() {
+		if c.Attach {
+			n++
+		}
 	}
-	return nil
-}
-
-func (a *attachRunner) Attach(c gdurunner.Cmd, _, _, _ *os.File) (int, error) {
-	a.calls = append(a.calls, fakeCall{argv: c.Argv, env: c.Env})
-	i := a.attachN
-	a.attachN++
-	if i >= len(a.attaches) {
-		return 0, nil
-	}
-	return a.attaches[i].code, a.attaches[i].err
+	return n
 }
 
 // TestCliRefusesAShellWithoutATerminal is the same non-TTY contract the
@@ -9070,7 +8985,7 @@ func (a *attachRunner) Attach(c gdurunner.Cmd, _, _, _ *os.File) (int, error) {
 func TestCliRefusesAShellWithoutATerminal(t *testing.T) {
 	a := testApp(nil)
 	withPrompter(&a, false, "")
-	q := &attachRunner{}
+	q := attachFake(nil, nil)
 	var code int
 	stderr := captureStderr(t, func() {
 		code = dispatch([]string{"cli", "--platform", "docker", "--container", "solmq-conn"}, a.withRunner(q))
@@ -9081,8 +8996,8 @@ func TestCliRefusesAShellWithoutATerminal(t *testing.T) {
 	if !strings.Contains(stderr, "cli -- <command>") {
 		t.Errorf("the refusal should name the one-shot form, got:\n%s", stderr)
 	}
-	if len(q.calls) != 0 {
-		t.Errorf("nothing may run, got %d calls: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 0 {
+		t.Errorf("nothing may run, got %d calls: %+v", len(q.Calls()), q.Calls())
 	}
 }
 
@@ -9094,16 +9009,16 @@ func TestCliRefusesAShellWithoutATerminal(t *testing.T) {
 func TestCliKubernetesArgvShape(t *testing.T) {
 	a := testApp(nil)
 	withPrompter(&a, true, "")
-	q := &attachRunner{}
+	q := attachFake(nil, nil)
 	if code := dispatch([]string{"cli", "--platform", "kubernetes", "--pod", "pod-a", "--namespace", "prod"}, a.withRunner(q)); code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if len(q.calls) != 1 {
-		t.Fatalf("want 1 call (the attach), got %d: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 1 {
+		t.Fatalf("want 1 call (the attach), got %d: %+v", len(q.Calls()), q.Calls())
 	}
 	want := []string{"kubectl", "exec", "-i", "-t", "pod-a", "-n", "prod", "-c", spec.ConnectorContainerName, "--", runner.ContainerShell}
-	if !reflect.DeepEqual(q.calls[0].argv, want) {
-		t.Errorf("session argv = %v, want %v", q.calls[0].argv, want)
+	if !reflect.DeepEqual(q.Calls()[0].Argv, want) {
+		t.Errorf("session argv = %v, want %v", q.Calls()[0].Argv, want)
 	}
 }
 
@@ -9115,16 +9030,16 @@ func TestCliEngineArgvShape(t *testing.T) {
 		t.Run(platform, func(t *testing.T) {
 			a := testApp(nil)
 			withPrompter(&a, true, "")
-			q := &attachRunner{}
+			q := attachFake(nil, nil)
 			if code := dispatch([]string{"cli", "--platform", platform, "--container", "solmq-conn"}, a.withRunner(q)); code != 0 {
 				t.Fatalf("exit=%d, want 0", code)
 			}
-			if len(q.calls) != 2 {
-				t.Fatalf("want 2 calls (preflight, the attach), got %d: %+v", len(q.calls), q.calls)
+			if len(q.Calls()) != 2 {
+				t.Fatalf("want 2 calls (preflight, the attach), got %d: %+v", len(q.Calls()), q.Calls())
 			}
 			want := []string{platform, "exec", "-i", "-t", "solmq-conn", runner.ContainerShell}
-			if !reflect.DeepEqual(q.calls[1].argv, want) {
-				t.Errorf("session argv = %v, want %v", q.calls[1].argv, want)
+			if !reflect.DeepEqual(q.Calls()[1].Argv, want) {
+				t.Errorf("session argv = %v, want %v", q.Calls()[1].Argv, want)
 			}
 		})
 	}
@@ -9137,14 +9052,14 @@ func TestCliEngineArgvShape(t *testing.T) {
 func TestCliOneShotRunsTheCommandWithNoTerminal(t *testing.T) {
 	a := testApp(nil)
 	withPrompter(&a, true, "")
-	q := &attachRunner{}
+	q := attachFake(nil, nil)
 	code := dispatch([]string{"cli", "--platform", "docker", "--container", "solmq-conn", "--", "ls", "-la", "/app/external"}, a.withRunner(q))
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
 	want := []string{"docker", "exec", "solmq-conn", "ls", "-la", "/app/external"}
-	if !reflect.DeepEqual(q.calls[1].argv, want) {
-		t.Errorf("one-shot argv = %v, want %v", q.calls[1].argv, want)
+	if !reflect.DeepEqual(q.Calls()[1].Argv, want) {
+		t.Errorf("one-shot argv = %v, want %v", q.Calls()[1].Argv, want)
 	}
 }
 
@@ -9155,14 +9070,14 @@ func TestCliOneShotRunsTheCommandWithNoTerminal(t *testing.T) {
 func TestCliOneShotAttachesStdinWhenSomethingIsPiped(t *testing.T) {
 	a := testApp(nil)
 	withPrompter(&a, false, "")
-	q := &attachRunner{}
+	q := attachFake(nil, nil)
 	code := dispatch([]string{"cli", "--platform", "docker", "--container", "solmq-conn", "--", "cat"}, a.withRunner(q))
 	if code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
 	want := []string{"docker", "exec", "-i", "solmq-conn", "cat"}
-	if !reflect.DeepEqual(q.calls[1].argv, want) {
-		t.Errorf("one-shot argv = %v, want %v", q.calls[1].argv, want)
+	if !reflect.DeepEqual(q.Calls()[1].Argv, want) {
+		t.Errorf("one-shot argv = %v, want %v", q.Calls()[1].Argv, want)
 	}
 }
 
@@ -9172,7 +9087,7 @@ func TestCliOneShotAttachesStdinWhenSomethingIsPiped(t *testing.T) {
 func TestCliPropagatesTheSessionExitStatus(t *testing.T) {
 	a := testApp(nil)
 	withPrompter(&a, true, "")
-	q := &attachRunner{attaches: []attached{{code: 3}}}
+	q := attachFake(nil, []attached{{code: 3}})
 	if code := dispatch([]string{"cli", "--platform", "docker", "--container", "solmq-conn"}, a.withRunner(q)); code != 3 {
 		t.Errorf("exit=%d, want the session status 3", code)
 	}
@@ -9183,7 +9098,7 @@ func TestCliPropagatesTheSessionExitStatus(t *testing.T) {
 func TestCliSessionThatCouldNotStartIsAnError(t *testing.T) {
 	a := testApp(nil)
 	withPrompter(&a, true, "")
-	q := &attachRunner{attaches: []attached{{err: fmt.Errorf("docker: not found")}}}
+	q := attachFake(nil, []attached{{err: fmt.Errorf("docker: not found")}})
 	var code int
 	stderr := captureStderr(t, func() {
 		code = dispatch([]string{"cli", "--platform", "docker", "--container", "solmq-conn"}, a.withRunner(q))
@@ -9249,7 +9164,7 @@ func TestCliRejectsWhatCannotMeanAnything(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			a := testApp(nil)
 			withPrompter(&a, true, "")
-			q := &attachRunner{}
+			q := attachFake(nil, nil)
 			var code int
 			stderr := captureStderr(t, func() { code = dispatch(c.args, a.withRunner(q)) })
 			if code != c.code {
@@ -9260,8 +9175,8 @@ func TestCliRejectsWhatCannotMeanAnything(t *testing.T) {
 					t.Errorf("the refusal should mention %q, got:\n%s", w, stderr)
 				}
 			}
-			if len(q.calls) != 0 {
-				t.Errorf("nothing may run, got %d calls: %+v", len(q.calls), q.calls)
+			if len(q.Calls()) != 0 {
+				t.Errorf("nothing may run, got %d calls: %+v", len(q.Calls()), q.Calls())
 			}
 		})
 	}
@@ -9278,7 +9193,7 @@ func TestCliPickerCarriesTheCommandBehindTheSeparator(t *testing.T) {
 	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 	envPath := filepath.Join(dir, "env.yaml")
 
-	q := &attachRunner{resp: []queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}}
+	q := attachFake([]queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}, nil)
 	var code int
 	stdout := captureStdout(t, func() {
 		code = dispatch([]string{"cli", "-e", envPath, "--", "ls", "-la"}, a.withRunner(q))
@@ -9287,8 +9202,8 @@ func TestCliPickerCarriesTheCommandBehindTheSeparator(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("exit=%d, want 2", code)
 	}
-	if q.attachN != 0 {
-		t.Fatalf("the picker must open no session, got %d attaches", q.attachN)
+	if attachCalls(q) != 0 {
+		t.Fatalf("the picker must open no session, got %d attaches", attachCalls(q))
 	}
 	for _, want := range []string{
 		"3 pods match; cli takes one",
@@ -9312,16 +9227,16 @@ func TestCliIndexSelectsFromTheSortedList(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+kubeEnvForLogs)
 
-	q := &attachRunner{resp: []queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}}
+	q := attachFake([]queuedResp{{deployPodNames, nil}, {unsortedPodsJSON, nil}}, nil)
 	if code := dispatch([]string{"cli", "-e", filepath.Join(dir, "env.yaml"), "--pod", "1"}, a.withRunner(q)); code != 0 {
 		t.Fatalf("exit=%d, want 0", code)
 	}
-	if len(q.calls) != 3 {
-		t.Fatalf("want 3 calls (the name listing, get pods, the attach), got %d: %+v", len(q.calls), q.calls)
+	if len(q.Calls()) != 3 {
+		t.Fatalf("want 3 calls (the name listing, get pods, the attach), got %d: %+v", len(q.Calls()), q.Calls())
 	}
 	// pod-b: the middle of the sorted list, not the middle of the JSON.
-	if !containsToken(q.calls[2].argv, "pod-b") {
-		t.Errorf("index 1 should select pod-b from the sorted list, got %v", q.calls[2].argv)
+	if !containsToken(q.Calls()[2].Argv, "pod-b") {
+		t.Errorf("index 1 should select pod-b from the sorted list, got %v", q.Calls()[2].Argv)
 	}
 }
 
@@ -9331,7 +9246,7 @@ func TestCliIndexSelectsFromTheSortedList(t *testing.T) {
 func TestCliPreflightFailureOpensNothing(t *testing.T) {
 	a := testApp(nil)
 	withPrompter(&a, true, "")
-	q := &attachRunner{resp: []queuedResp{{"cannot connect to the docker daemon", fmt.Errorf("exit status 1")}}}
+	q := attachFake([]queuedResp{{"cannot connect to the docker daemon", fmt.Errorf("exit status 1")}}, nil)
 	var code int
 	captureStderr(t, func() {
 		code = dispatch([]string{"cli", "--platform", "docker", "--container", "solmq-conn"}, a.withRunner(q))
@@ -9339,8 +9254,8 @@ func TestCliPreflightFailureOpensNothing(t *testing.T) {
 	if code == 0 {
 		t.Fatal("a failed preflight must not exit 0")
 	}
-	if q.attachN != 0 {
-		t.Errorf("no session may be opened, got %d attaches", q.attachN)
+	if attachCalls(q) != 0 {
+		t.Errorf("no session may be opened, got %d attaches", attachCalls(q))
 	}
 }
 
@@ -9395,21 +9310,21 @@ func imageStartReply(t *testing.T) string {
 // digest the stores label is filled from -- never in argv. The image is
 // inspected first and starts the way the storescript hands over to.
 func TestDeployDockerCarriesCreatedStores(t *testing.T) {
-	f := &queueRunner{resp: []queuedResp{{out: "ok"}, {out: imageStartReply(t)}}}
+	f := queueFake([]queuedResp{{out: "ok"}, {out: imageStartReply(t)}})
 	dir := t.TempDir()
 	createdStoreDockerSpec(t, dir)
 	t.Setenv("SOLMQ_TEST_TS_PW", "store-pass-123")
 	if code := dispatch([]string{"deploy", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, testApp(f)); code != 0 {
 		t.Fatalf("exit=%d", code)
 	}
-	if len(f.calls) != 4 || f.calls[0].argv[1] != "info" || !reflect.DeepEqual(f.calls[1].argv[:3], []string{"docker", "image", "inspect"}) ||
-		f.calls[2].argv[1] != "ps" || f.calls[3].argv[len(f.calls[3].argv)-2] != "up" {
-		t.Fatalf("calls = %+v, want info, image inspect, ps, compose up", f.calls)
+	if len(f.Calls()) != 4 || f.Calls()[0].Argv[1] != "info" || !reflect.DeepEqual(f.Calls()[1].Argv[:3], []string{"docker", "image", "inspect"}) ||
+		f.Calls()[2].Argv[1] != "ps" || f.Calls()[3].Argv[len(f.Calls()[3].Argv)-2] != "up" {
+		t.Fatalf("calls = %+v, want info, image inspect, ps, compose up", f.Calls())
 	}
-	up := f.calls[3]
-	enc, ok := envValue(up.env, "_GEN_TLS_TS_STORE")
+	up := f.Calls()[3]
+	enc, ok := envValue(up.Env, "_GEN_TLS_TS_STORE")
 	if !ok {
-		t.Fatalf("compose up env carries no _GEN_TLS_TS_STORE: %v", up.env)
+		t.Fatalf("compose up env carries no _GEN_TLS_TS_STORE: %v", up.Env)
 	}
 	raw, err := base64.StdEncoding.DecodeString(enc)
 	if err != nil {
@@ -9418,10 +9333,10 @@ func TestDeployDockerCarriesCreatedStores(t *testing.T) {
 	if certs, err := pkcs12.DecodeTrustStore(raw, "store-pass-123"); err != nil || len(certs) != 1 {
 		t.Errorf("the environment does not carry the built truststore: %d certificates, err %v", len(certs), err)
 	}
-	if digest, ok := envValue(up.env, "_GEN_TLS_STORES_SHA256"); !ok || len(digest) != 64 {
+	if digest, ok := envValue(up.Env, "_GEN_TLS_STORES_SHA256"); !ok || len(digest) != 64 {
 		t.Errorf("stores digest = %q, want 64 hex characters", digest)
 	}
-	for _, a := range up.argv {
+	for _, a := range up.Argv {
 		if strings.Contains(a, enc[:16]) {
 			t.Errorf("store bytes reached argv: %q", a)
 		}
@@ -9444,7 +9359,7 @@ func TestDeployDockerPullsAnImageItCannotInspect(t *testing.T) {
 		{"the pull fails", []queuedResp{{out: "ok"}, noImage, {out: "denied", err: errors.New("exit status 1")}}, 1, []string{"info", "image", "pull"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			q := &queueRunner{resp: c.resp}
+			q := queueFake(c.resp)
 			dir := t.TempDir()
 			createdStoreDockerSpec(t, dir)
 			t.Setenv("SOLMQ_TEST_TS_PW", "store-pass-123")
@@ -9455,16 +9370,16 @@ func TestDeployDockerPullsAnImageItCannotInspect(t *testing.T) {
 			if code != c.code {
 				t.Fatalf("exit=%d, want %d:\n%s", code, c.code, stderr)
 			}
-			if len(q.calls) != len(c.calls) {
-				t.Fatalf("calls = %+v, want %v", q.calls, c.calls)
+			if len(q.Calls()) != len(c.calls) {
+				t.Fatalf("calls = %+v, want %v", q.Calls(), c.calls)
 			}
 			for i, v := range c.calls {
-				if q.calls[i].argv[1] != v {
-					t.Errorf("call %d = %v, want docker %s ...", i, q.calls[i].argv, v)
+				if q.Calls()[i].Argv[1] != v {
+					t.Errorf("call %d = %v, want docker %s ...", i, q.Calls()[i].Argv, v)
 				}
 			}
-			if len(q.calls) > 2 && !reflect.DeepEqual(q.calls[2].argv, []string{"docker", "pull", "img:1"}) {
-				t.Errorf("call 2 = %v, want the pull", q.calls[2].argv)
+			if len(q.Calls()) > 2 && !reflect.DeepEqual(q.Calls()[2].Argv, []string{"docker", "pull", "img:1"}) {
+				t.Errorf("call 2 = %v, want the pull", q.Calls()[2].Argv)
 			}
 		})
 	}
@@ -9474,7 +9389,7 @@ func TestDeployDockerPullsAnImageItCannotInspect(t *testing.T) {
 // storescript hands over to fails the deploy before a compose file is written
 // or anything is started.
 func TestDeployDockerRefusesAnImageStartingOtherwise(t *testing.T) {
-	q := &queueRunner{resp: []queuedResp{{out: "ok"}, {out: `[{"Id":"sha256:img","Config":{"Entrypoint":["java","-jar","/app.jar"],"Cmd":[]}}]`}}}
+	q := queueFake([]queuedResp{{out: "ok"}, {out: `[{"Id":"sha256:img","Config":{"Entrypoint":["java","-jar","/app.jar"],"Cmd":[]}}]`}})
 	dir := t.TempDir()
 	createdStoreDockerSpec(t, dir)
 	t.Setenv("SOLMQ_TEST_TS_PW", "store-pass-123")
@@ -9485,8 +9400,8 @@ func TestDeployDockerRefusesAnImageStartingOtherwise(t *testing.T) {
 	if code == 0 || !strings.Contains(stderr, `the image img:1 starts with entrypoint ["java" "-jar" "/app.jar"] and command []`) {
 		t.Fatalf("exit=%d, stderr:\n%s", code, stderr)
 	}
-	if len(q.calls) != 2 {
-		t.Errorf("calls = %+v, want only info and image inspect", q.calls)
+	if len(q.Calls()) != 2 {
+		t.Errorf("calls = %+v, want only info and image inspect", q.Calls())
 	}
 	if _, err := os.Stat(filepath.Join(dir, "docker-compose.yml")); !os.IsNotExist(err) {
 		t.Errorf("no compose file may be written: %v", err)
@@ -9509,18 +9424,18 @@ func TestRemoveDockerNeedsNoCreatedStoreSources(t *testing.T) {
 	if code := dispatch([]string{"remove", "--platform", "docker", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 0 {
 		t.Fatalf("exit=%d", code)
 	}
-	down := f.calls[len(f.calls)-1]
-	if down.argv[len(down.argv)-1] != "down" || !containsToken(down.argv, "compose") || !containsToken(down.argv, "-p") {
-		t.Errorf("the last call should be `docker compose ... -p <project> down`, got %v", down.argv)
+	down := f.Calls()[len(f.Calls())-1]
+	if down.Argv[len(down.Argv)-1] != "down" || !containsToken(down.Argv, "compose") || !containsToken(down.Argv, "-p") {
+		t.Errorf("the last call should be `docker compose ... -p <project> down`, got %v", down.Argv)
 	}
-	if len(down.env) != 0 {
-		t.Errorf("down must get no environment, got %v", down.env)
+	if len(down.Env) != 0 {
+		t.Errorf("down must get no environment, got %v", down.Env)
 	}
-	if !strings.Contains(down.stdin, "solmq-conn") {
-		t.Errorf("the teardown file should name the service, got:\n%s", down.stdin)
+	if !strings.Contains(string(down.Stdin), "solmq-conn") {
+		t.Errorf("the teardown file should name the service, got:\n%s", string(down.Stdin))
 	}
-	if strings.Contains(down.stdin, "secrets:") || strings.Contains(down.stdin, "_GEN_") {
-		t.Errorf("the teardown file declares no secret, got:\n%s", down.stdin)
+	if strings.Contains(string(down.Stdin), "secrets:") || strings.Contains(string(down.Stdin), "_GEN_") {
+		t.Errorf("the teardown file declares no secret, got:\n%s", string(down.Stdin))
 	}
 }
 
@@ -9548,7 +9463,7 @@ tls:
 	if code := dispatch([]string{"remove", "--platform", "podman", "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f)); code != 0 {
 		t.Fatalf("exit=%d", code)
 	}
-	rm := f.calls[len(f.calls)-1].argv
+	rm := f.Calls()[len(f.Calls())-1].Argv
 	want := []string{"podman", "secret", "rm", "--ignore",
 		"solmq-conn-SOLMQ_TEST_TS_PW", "solmq-conn-application.yml", "solmq-conn-status-script", "solmq-conn-tls-ts"}
 	if !reflect.DeepEqual(rm, want) {
@@ -9571,8 +9486,8 @@ func TestDeployDockerRefusesAMissingStoreFile(t *testing.T) {
 	if code != 1 || !strings.Contains(stderr, "docker mounts tls.stores.ts.existing.pkcs12 "+filepath.Join(dir, "certs", "missing.p12")+", which does not exist") {
 		t.Fatalf("exit=%d, stderr:\n%s", code, stderr)
 	}
-	if len(f.calls) != 0 {
-		t.Errorf("nothing may run before the store is there, got %+v", f.calls)
+	if len(f.Calls()) != 0 {
+		t.Errorf("nothing may run before the store is there, got %+v", f.Calls())
 	}
 	a := testApp(nil)
 	withPrompter(&a, true, "y\n")

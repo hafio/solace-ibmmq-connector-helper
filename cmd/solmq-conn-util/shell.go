@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"os/signal"
 	"strings"
 
 	"github.com/hafio/go-deploy-utility/exitcode"
@@ -231,57 +230,11 @@ func attachShell(a app, sess instanceSession, o shellOpts, t instanceRef) int {
 	opts.In, opts.Out, opts.Err = os.Stdin, os.Stdout, os.Stderr
 	target := sess.target(os.Stdout, os.Stderr, t)
 
-	if o.interactive() {
-		// A busybox prompt's escape sequences print as literal bytes in a plain
-		// conhost window otherwise. Best-effort and silent, as at its other call
-		// site.
-		enableVirtualTerminal(os.Stdout)
-	}
-
-	restore := ignoreInterruptWhileAttached()
-	defer restore()
-
+	// The client's Attach turns on escape processing for a terminal session and keeps
+	// Ctrl-C from ending this process while the session is attached.
 	res, aerr := target.Attach(opts, payload...)
 	if aerr != nil {
 		return a.fail("cli "+sess.platform, fmt.Errorf("opening a session on %s: %w", t.name, aerr))
 	}
 	return res.ExitCode
-}
-
-// ignoreInterruptWhileAttached stops this process reacting to Ctrl-C for the
-// life of an attached session, and returns the function that restores it.
-//
-// Ctrl-C typed at an attached shell belongs to the shell, not to
-// solmq-conn-util. Without this, Go's default handling kills the parent: on
-// unix os/exec leaves the child in the parent's process group, so the terminal
-// signals both; on Windows a console Ctrl-C raises CTRL_C_EVENT in every
-// process attached to the console, which os/signal surfaces as the same
-// os.Interrupt. Either way the child already has its own copy straight from the
-// terminal and needs nothing forwarded to it -- the only thing to fix is the
-// parent dying first, which would take the session down with it before the
-// engine could restore the console mode it changed.
-//
-// signal.Notify rather than signal.Ignore, and the difference is load-bearing:
-// signal.Ignore sets the disposition to SIG_IGN, and SIG_IGN is inherited
-// across exec, so the shell in the container would come up unable to be
-// interrupted at all. A Go handler is reset to the default by exec instead.
-//
-// No draining goroutine, unlike readLog's follow handler: that one notifies in
-// order to act, this one notifies in order not to. Delivery to a notified
-// channel is a non-blocking send, so a buffered channel nobody reads simply
-// drops every signal, which is the whole intent. And no build tag, unlike
-// enableVirtualTerminal: os/signal already maps CTRL_C_EVENT onto os.Interrupt,
-// so one spelling serves both platforms.
-//
-// What it actually covers is narrower than it looks, and worth being honest
-// about: once the engine has the TTY it puts the local terminal into raw mode,
-// so Ctrl-C becomes a plain 0x03 byte on the child's stdin and the remote pty
-// turns it into a signal for whatever is running inside the container -- which
-// is the behaviour wanted. This handler covers the gap before raw mode is set,
-// a run where the engine could not get a TTY at all, and keeping the parent
-// alive long enough for the engine to put the console back as it found it.
-func ignoreInterruptWhileAttached() func() {
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, os.Interrupt)
-	return func() { signal.Stop(sigs) }
 }

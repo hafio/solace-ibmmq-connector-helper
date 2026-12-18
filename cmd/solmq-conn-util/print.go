@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/hafio/go-deploy-utility/atomicfile"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/output"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
@@ -104,12 +105,28 @@ func (a *app) printWarnings(warns []gen.Issue) {
 	}
 }
 
-// emit puts a generated artifact on stdout, or in the file out (0600) with a closing line for
-// what: stdout keeps only the artifact.
-func (a *app) emit(what, out, content string) int {
+// emit puts a generated artifact on stdout, or in the file out with a closing line for what:
+// stdout keeps only the artifact. The file takes the umask's mode and is written beside the
+// target and renamed over it, so a failed write leaves the old file whole. An existing file asks
+// first, after the rendering, through the prompter every other question uses; noPrompt approves
+// and a decline ends as every other decline does.
+func (a *app) emit(what, out, content string, noPrompt bool) int {
 	if out == "" {
 		fmt.Fprint(a.outw(), content)
 		return exitcode.OK
 	}
-	return a.finish(what, os.WriteFile(out, []byte(content), 0o600))
+	exists, err := atomicfile.Check(out)
+	if err != nil {
+		return a.finish(what, err)
+	}
+	if exists {
+		ok, cerr := confirmOverwrite(a.prompter, noPrompt, out)
+		if cerr != nil {
+			return a.finish(what, cerr)
+		}
+		if !ok {
+			return a.declined()
+		}
+	}
+	return a.finish(what, atomicfile.Output(out, []byte(content)))
 }

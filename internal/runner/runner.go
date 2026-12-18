@@ -53,21 +53,6 @@ const (
 	ActionCLI    = "cli"
 )
 
-// WriteFile writes content to path with mode, creating parent directories as
-// needed. Secret material (credential env-files) is written with mode 0600 and
-// its content is never logged; callers must not echo it.
-func WriteFile(path, content string, mode os.FileMode) error {
-	if dir := filepath.Dir(path); dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("creating %s: %w", dir, err)
-		}
-	}
-	if err := os.WriteFile(path, []byte(content), mode); err != nil {
-		return fmt.Errorf("writing %s: %w", path, err)
-	}
-	return nil
-}
-
 // kindResources maps the kind of an object the tool writes to the plural resource
 // `auth can-i` is asked about.
 var kindResources = map[string]string{

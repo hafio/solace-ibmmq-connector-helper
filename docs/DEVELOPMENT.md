@@ -68,10 +68,10 @@ hand-written doc, and `TestSupportNoticeInGeneratorPage` holds the
 generator page to the same text.
 
 **Test catalogue.** [`test.md`](test.md) lists every test and case by package.
-Keep it in sync when a test or case changes. `TestTestCatalogSnapshotInSync`
-checks its `_Snapshot: N test functions, M case rows across P packages._` line
-against the repo and names whichever count drifted. There is no `-update` flag;
-edit the line by hand after fixing the rows.
+Keep it in sync when a test or case changes. `TestTheCatalogueMatchesTheTests`
+(the shared module's `cataloguetest`) checks that every test function has a row, that no row
+names a missing test, and that the summary sentence and the package table match the tree,
+naming each finding. There is no `-update` flag; edit the doc by hand.
 
 **Shell completion.** `auto-complete` renders from the same model as the help
 and `commands.md`, in [`completion.go`](../cmd/solmq-conn-util/completion.go).

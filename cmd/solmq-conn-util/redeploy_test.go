@@ -1,10 +1,8 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,7 +13,9 @@ import (
 
 	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/exitcode"
-	gdurunner "github.com/hafio/go-deploy-utility/runner"
+	"github.com/hafio/go-deploy-utility/podman/podmantest"
+	"github.com/hafio/go-deploy-utility/runner/runnertest"
+	"github.com/hafio/go-deploy-utility/systemd/systemdtest"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/dockergen"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
@@ -55,7 +55,7 @@ func dockerDigestOf(t *testing.T, envPath string) string {
 	if code := dispatch([]string{"deploy", "--platform", "docker", "-e", envPath}, testApp(f)); code != 0 {
 		t.Fatalf("first deploy exit=%d", code)
 	}
-	digest, ok := envValue(f.calls[2].env, dockergen.DeployDigestVar)
+	digest, ok := envValue(f.Calls()[2].Env, dockergen.DeployDigestVar)
 	if !ok || len(digest) != 64 {
 		t.Fatalf("deploy digest = %q, want 64 hex characters", digest)
 	}
@@ -75,7 +75,7 @@ func dockerInspectWithLabel(label string) string {
 // deployDocker runs a docker deploy against the queued answers: preflight, the
 // listing, then (for a running container) the inspect. It returns the exit code,
 // stderr and what the prompter was asked.
-func deployDocker(t *testing.T, envPath string, q *queueRunner, terminal bool, input string, extra ...string) (code int, stderr, asked string) {
+func deployDocker(t *testing.T, envPath string, q *runnertest.Fake, terminal bool, input string, extra ...string) (code int, stderr, asked string) {
 	t.Helper()
 	a := testApp(nil)
 	out := withPrompter(&a, terminal, input)
@@ -85,14 +85,14 @@ func deployDocker(t *testing.T, envPath string, q *queueRunner, terminal bool, i
 }
 
 // verbs is the docker subcommand of each recorded call, for asserting the order.
-func verbs(calls []fakeCall) []string {
+func verbs(calls []runnertest.Call) []string {
 	var out []string
 	for _, c := range calls {
 		switch {
-		case len(c.argv) > 2 && c.argv[1] == "container":
-			out = append(out, c.argv[2])
-		case len(c.argv) > 1:
-			out = append(out, c.argv[1])
+		case len(c.Argv) > 2 && c.Argv[1] == "container":
+			out = append(out, c.Argv[2])
+		case len(c.Argv) > 1:
+			out = append(out, c.Argv[1])
 		}
 	}
 	return out
@@ -104,19 +104,19 @@ func verbs(calls []fakeCall) []string {
 func TestDeployDockerUnchangedRunningAsksNothingAndRunsUp(t *testing.T) {
 	envPath := dockerSpec(t)
 	digest := dockerDigestOf(t, envPath)
-	q := &queueRunner{resp: []queuedResp{{"", nil}, {dockerRunningRow, nil}, {dockerInspectWithLabel(digest), nil}}}
+	q := queueFake([]queuedResp{{"", nil}, {dockerRunningRow, nil}, {dockerInspectWithLabel(digest), nil}})
 	code, stderr, asked := deployDocker(t, envPath, q, false, "")
 	if code != 0 || asked != "" {
 		t.Fatalf("exit=%d, asked %q; want 0 and no question:\n%s", code, asked, stderr)
 	}
-	if got, want := verbs(q.calls), []string{"info", "ps", "inspect", "compose"}; !reflect.DeepEqual(got, want) {
+	if got, want := verbs(q.Calls()), []string{"info", "ps", "inspect", "compose"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("calls = %v, want %v", got, want)
 	}
-	up := q.calls[3].argv
+	up := q.Calls()[3].Argv
 	if up[len(up)-2] != "up" || up[len(up)-1] != "-d" || containsToken(up, "--force-recreate") {
 		t.Errorf("up argv = %v, want a plain `up -d`: compose decides", up)
 	}
-	if got, _ := envValue(q.calls[3].env, dockergen.DeployDigestVar); got != digest {
+	if got, _ := envValue(q.Calls()[3].Env, dockergen.DeployDigestVar); got != digest {
 		t.Errorf("the child env carries digest %q, want the one it compared, %q", got, digest)
 	}
 }
@@ -127,12 +127,12 @@ func TestDeployDockerNotRunningAsksNothing(t *testing.T) {
 	envPath := dockerSpec(t)
 	for name, list := range map[string]string{"absent": "", "another container": dockerOtherRow, "a sibling": "solmq-conn-2\timg:1\tUp 1 hour\n"} {
 		t.Run(name, func(t *testing.T) {
-			q := &queueRunner{resp: []queuedResp{{"", nil}, {list, nil}}}
+			q := queueFake([]queuedResp{{"", nil}, {list, nil}})
 			code, stderr, asked := deployDocker(t, envPath, q, false, "")
 			if code != 0 || asked != "" {
 				t.Fatalf("exit=%d, asked %q:\n%s", code, asked, stderr)
 			}
-			if got, want := verbs(q.calls), []string{"info", "ps", "compose"}; !reflect.DeepEqual(got, want) {
+			if got, want := verbs(q.Calls()), []string{"info", "ps", "compose"}; !reflect.DeepEqual(got, want) {
 				t.Errorf("calls = %v, want %v", got, want)
 			}
 		})
@@ -154,7 +154,7 @@ func TestDeployDockerChangedAsksBeforeCompose(t *testing.T) {
 		{"the inspect is not json", queuedResp{"not json", nil}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			q := &queueRunner{resp: []queuedResp{{"", nil}, {dockerRunningRow, nil}, c.inspect}}
+			q := queueFake([]queuedResp{{"", nil}, {dockerRunningRow, nil}, c.inspect})
 			code, stderr, asked := deployDocker(t, envPath, q, true, "y\n")
 			if code != 0 {
 				t.Fatalf("exit=%d:\n%s", code, stderr)
@@ -163,7 +163,7 @@ func TestDeployDockerChangedAsksBeforeCompose(t *testing.T) {
 				!strings.HasSuffix(asked, "[y/N] ") {
 				t.Errorf("the question should name the container and what compose will do, got %q", asked)
 			}
-			if got, want := verbs(q.calls), []string{"info", "ps", "inspect", "compose"}; !reflect.DeepEqual(got, want) {
+			if got, want := verbs(q.Calls()), []string{"info", "ps", "inspect", "compose"}; !reflect.DeepEqual(got, want) {
 				t.Errorf("calls = %v, want %v", got, want)
 			}
 		})
@@ -173,12 +173,12 @@ func TestDeployDockerChangedAsksBeforeCompose(t *testing.T) {
 // --no-prompt approves without asking, so a script or CI job needs no terminal.
 func TestDeployDockerNoPromptApproves(t *testing.T) {
 	envPath := dockerSpec(t)
-	q := &queueRunner{resp: []queuedResp{{"", nil}, {dockerRunningRow, nil}, {dockerInspectWithLabel("0000"), nil}}}
+	q := queueFake([]queuedResp{{"", nil}, {dockerRunningRow, nil}, {dockerInspectWithLabel("0000"), nil}})
 	code, stderr, asked := deployDocker(t, envPath, q, false, "", noPromptFlagName)
 	if code != 0 || asked != "" {
 		t.Fatalf("exit=%d, asked %q:\n%s", code, asked, stderr)
 	}
-	if got, want := verbs(q.calls), []string{"info", "ps", "inspect", "compose"}; !reflect.DeepEqual(got, want) {
+	if got, want := verbs(q.Calls()), []string{"info", "ps", "inspect", "compose"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("calls = %v, want %v", got, want)
 	}
 }
@@ -187,7 +187,7 @@ func TestDeployDockerNoPromptApproves(t *testing.T) {
 // the flag, before compose runs.
 func TestDeployDockerNonTTYFailsNamingTheFlag(t *testing.T) {
 	envPath := dockerSpec(t)
-	q := &queueRunner{resp: []queuedResp{{"", nil}, {dockerRunningRow, nil}, {dockerInspectWithLabel("0000"), nil}}}
+	q := queueFake([]queuedResp{{"", nil}, {dockerRunningRow, nil}, {dockerInspectWithLabel("0000"), nil}})
 	code, stderr, asked := deployDocker(t, envPath, q, false, "")
 	if code != 1 || asked != "" {
 		t.Fatalf("exit=%d, asked %q, want 1 and nothing written to the prompt:\n%s", code, asked, stderr)
@@ -195,7 +195,7 @@ func TestDeployDockerNonTTYFailsNamingTheFlag(t *testing.T) {
 	if !strings.Contains(stderr, noPromptFlagName) || !strings.Contains(stderr, "the redeploy") {
 		t.Errorf("the refusal must name %s and what it is for, got:\n%s", noPromptFlagName, stderr)
 	}
-	if got, want := verbs(q.calls), []string{"info", "ps", "inspect"}; !reflect.DeepEqual(got, want) {
+	if got, want := verbs(q.Calls()), []string{"info", "ps", "inspect"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("calls = %v, want %v: compose must not run", got, want)
 	}
 }
@@ -204,12 +204,12 @@ func TestDeployDockerNonTTYFailsNamingTheFlag(t *testing.T) {
 func TestDeployDockerDeclinedRunsNothing(t *testing.T) {
 	envPath := dockerSpec(t)
 	for _, answer := range []string{"n\n", "\n", "maybe\n"} {
-		q := &queueRunner{resp: []queuedResp{{"", nil}, {dockerRunningRow, nil}, {dockerInspectWithLabel("0000"), nil}}}
+		q := queueFake([]queuedResp{{"", nil}, {dockerRunningRow, nil}, {dockerInspectWithLabel("0000"), nil}})
 		code, stderr, _ := deployDocker(t, envPath, q, true, answer)
 		if code != 0 || !strings.Contains(stderr, "[info] cancelled; nothing was changed") || strings.Contains(stderr, "[ ok ]") {
 			t.Errorf("answer %q: exit=%d, want 0 and the cancelled message:\n%s", answer, code, stderr)
 		}
-		if got, want := verbs(q.calls), []string{"info", "ps", "inspect"}; !reflect.DeepEqual(got, want) {
+		if got, want := verbs(q.Calls()), []string{"info", "ps", "inspect"}; !reflect.DeepEqual(got, want) {
 			t.Errorf("answer %q: calls = %v, want %v: compose must not run", answer, got, want)
 		}
 	}
@@ -220,7 +220,7 @@ func TestDeployDockerDeclinedRunsNothing(t *testing.T) {
 // must not guess.
 func TestDeployDockerFailedRunningProbeIsAnError(t *testing.T) {
 	envPath := dockerSpec(t)
-	q := &queueRunner{resp: []queuedResp{{"", nil}, {"Cannot connect to the Docker daemon", errors.New("exit status 1")}}}
+	q := queueFake([]queuedResp{{"", nil}, {"Cannot connect to the Docker daemon", errors.New("exit status 1")}})
 	code, stderr, asked := deployDocker(t, envPath, q, true, "y\n")
 	if code != 1 || asked != "" {
 		t.Fatalf("exit=%d, asked %q, want 1 and no question:\n%s", code, asked, stderr)
@@ -230,7 +230,7 @@ func TestDeployDockerFailedRunningProbeIsAnError(t *testing.T) {
 			t.Errorf("stderr should carry %q, got:\n%s", w, stderr)
 		}
 	}
-	if got, want := verbs(q.calls), []string{"info", "ps"}; !reflect.DeepEqual(got, want) {
+	if got, want := verbs(q.Calls()), []string{"info", "ps"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("calls = %v, want %v", got, want)
 	}
 }
@@ -264,22 +264,23 @@ func TestDeployKubernetesNeverPromptsAndAcceptsNoPrompt(t *testing.T) {
 	if out.Len() != 0 {
 		t.Errorf("a kubernetes deploy must never prompt, got %q", out.String())
 	}
-	if len(f2.calls) == 0 || len(f2.calls) != len(f.calls) {
-		t.Errorf("deploy %s ran %d commands, want the %d it runs without the flag", noPromptFlagName, len(f2.calls), len(f.calls))
+	if len(f2.Calls()) == 0 || len(f2.Calls()) != len(f.Calls()) {
+		t.Errorf("deploy %s ran %d commands, want the %d it runs without the flag", noPromptFlagName, len(f2.Calls()), len(f.Calls()))
 	}
 }
 
 // ---- podman -----------------------------------------------------------------------
 
-// podmanDeployRunner answers what a podman redeploy asks, by what each command is:
-// the client version, the value stored under each secret (stored, by secret name; a
-// name not in the map is a missing secret, which fails), the store's id of each secret
-// (ids, read by `secret inspect` without --showsecret), the unit's state, and the
-// running container (`container inspect`: its digest label and the secrets and ids it
-// was created with). Every other command succeeds with no output.
-type podmanDeployRunner struct {
-	noAttach
-	calls   []fakeCall
+// podmanFake answers what a podman redeploy asks, by what each command is: the client
+// version, the value stored under each secret (stored, by secret name; a name not in the map
+// is a missing secret, which fails), the store's id of each secret (ids, read by `secret
+// inspect` without --showsecret), the unit's state, and the running container (`container
+// inspect`: its digest label and the secrets and ids it was created with). Every other
+// command succeeds with no output. The embedded Fake records every call; a test changes the
+// fields after building it, and the script reads them per call. The deploy makes its calls
+// one at a time, so the maps need no lock.
+type podmanFake struct {
+	runnertest.Fake
 	stored  map[string]string
 	state   string
 	version string // "" answers 5.8.2
@@ -301,52 +302,47 @@ type podmanDeployRunner struct {
 	execErr bool
 }
 
-// execStart is the `systemctl show -p ExecStart` answer.
-func (p *podmanDeployRunner) execStart() string {
-	if p.program == "" {
-		return unitExecStart
-	}
-	return "ExecStart={ path=" + p.program + " ; argv[]=" + p.program + " run ; ignore_errors=no }\n"
+// newPodmanFake wires p's script and refuses Attach, and returns p.
+func newPodmanFake(p *podmanFake) *podmanFake {
+	p.Script = p.script()
+	p.NoAttach = true
+	return p
 }
 
-func (p *podmanDeployRunner) Run(_ context.Context, c gdurunner.Cmd, stdout, _ io.Writer) error {
-	p.calls = append(p.calls, fakeCall{argv: c.Argv, stdin: string(c.Stdin), env: c.Env})
-	switch {
-	case containsToken(c.Argv, "version"):
-		v := p.version
-		if v == "" {
-			v = "5.8.2"
+// script answers the secret, container and unit-state reads with this fake's own rules, and
+// hands the version and the unit's program to podmantest.Version and systemdtest.UnitProgram
+// (the module's answers, in front of defaultScript).
+func (p *podmanFake) script() runnertest.Script {
+	return func(n int, c runnertest.Call) runnertest.Reply {
+		switch {
+		case containsToken(c.Argv, "secret") && containsToken(c.Argv, "inspect") && containsToken(c.Argv, "--showsecret"):
+			v, ok := p.stored[c.Argv[len(c.Argv)-1]]
+			if !ok {
+				return runnertest.Reply{Err: exitcode.Exited("podman", 125)}
+			}
+			return runnertest.Reply{Stdout: v + "\n"}
+		case containsToken(c.Argv, "secret") && containsToken(c.Argv, "inspect"):
+			return p.readIDs(c.Argv)
+		case containsToken(c.Argv, "container") && containsToken(c.Argv, "inspect"):
+			if p.noInspect {
+				return runnertest.Reply{Err: exitcode.Exited("podman", 125)}
+			}
+			return runnertest.Reply{Stdout: p.inspectJSON()}
+		case containsToken(c.Argv, "ExecStart") && p.execErr:
+			return runnertest.Reply{Err: exitcode.Exited("systemctl", 1)}
+		case containsToken(c.Argv, "is-active"):
+			r := runnertest.Reply{Stdout: p.state + "\n"}
+			if p.state != "active" && p.state != "reloading" {
+				r.Err = exitcode.Exited("systemctl", 3)
+			}
+			return r
 		}
-		scriptOut(stdout, v+"\n")
-	case containsToken(c.Argv, "secret") && containsToken(c.Argv, "inspect") && containsToken(c.Argv, "--showsecret"):
-		v, ok := p.stored[c.Argv[len(c.Argv)-1]]
-		if !ok {
-			return exitcode.Exited("podman", 125)
-		}
-		scriptOut(stdout, v+"\n")
-	case containsToken(c.Argv, "secret") && containsToken(c.Argv, "inspect"):
-		return p.readIDs(stdout, c.Argv)
-	case containsToken(c.Argv, "container") && containsToken(c.Argv, "inspect"):
-		if p.noInspect {
-			return exitcode.Exited("podman", 125)
-		}
-		scriptOut(stdout, p.inspectJSON())
-	case containsToken(c.Argv, "ExecStart"):
-		if p.execErr {
-			return exitcode.Exited("systemctl", 1)
-		}
-		scriptOut(stdout, p.execStart())
-	case containsToken(c.Argv, "is-active"):
-		scriptOut(stdout, p.state+"\n")
-		if p.state != "active" && p.state != "reloading" {
-			return exitcode.Exited("systemctl", 3)
-		}
+		return podmantest.Version(systemdtest.UnitProgram(defaultScript(nil), p.program), p.version)(n, c)
 	}
-	return nil
 }
 
 // storeID is the secret store's id of name, and whether the store holds it.
-func (p *podmanDeployRunner) storeID(name string) (string, bool) {
+func (p *podmanFake) storeID(name string) (string, bool) {
 	if p.ids != nil {
 		id, ok := p.ids[name]
 		return id, ok
@@ -360,26 +356,28 @@ func (p *podmanDeployRunner) storeID(name string) (string, bool) {
 // readIDs answers `secret inspect --format "{{.Spec.Name}} {{.ID}}" <names...>`: one
 // "name id" line for each name the store holds, and a failed exit when one is missing,
 // as podman does.
-func (p *podmanDeployRunner) readIDs(stdout io.Writer, argv []string) error {
+func (p *podmanFake) readIDs(argv []string) runnertest.Reply {
 	if p.idsErr {
-		return exitcode.Exited("podman", 125)
+		return runnertest.Reply{Err: exitcode.Exited("podman", 125)}
 	}
+	var out strings.Builder
 	missing := false
 	for _, n := range argv[slices.Index(argv, "--format")+2:] {
 		if id, ok := p.storeID(n); ok {
-			scriptOut(stdout, n+" "+id+"\n")
+			out.WriteString(n + " " + id + "\n")
 		} else {
 			missing = true
 		}
 	}
+	r := runnertest.Reply{Stdout: out.String()}
 	if missing {
-		return exitcode.Exited("podman", 125)
+		r.Err = exitcode.Exited("podman", 125)
 	}
-	return nil
+	return r
 }
 
 // inspectJSON is `podman container inspect solmq-conn` for the running container.
-func (p *podmanDeployRunner) inspectJSON() string {
+func (p *podmanFake) inspectJSON() string {
 	labels := `{}`
 	if p.digest != "" {
 		labels = fmt.Sprintf(`{%q:%q}`, spec.LabelDeployDigestKey, p.digest)
@@ -398,9 +396,9 @@ func (p *podmanDeployRunner) inspectJSON() string {
 }
 
 // did reports whether any call began with prefix.
-func (p *podmanDeployRunner) did(prefix ...string) bool {
-	for _, c := range p.calls {
-		if len(c.argv) >= len(prefix) && reflect.DeepEqual(c.argv[:len(prefix)], prefix) {
+func (p *podmanFake) did(prefix ...string) bool {
+	for _, c := range p.Calls() {
+		if len(c.Argv) >= len(prefix) && reflect.DeepEqual(c.Argv[:len(prefix)], prefix) {
 			return true
 		}
 	}
@@ -408,9 +406,9 @@ func (p *podmanDeployRunner) did(prefix ...string) bool {
 }
 
 // removesSecret reports whether a `podman secret rm` named name.
-func removesSecret(calls []fakeCall, name string) bool {
+func removesSecret(calls []runnertest.Call, name string) bool {
 	for _, c := range calls {
-		if len(c.argv) > 3 && c.argv[1] == "secret" && c.argv[2] == "rm" && containsToken(c.argv, name) {
+		if len(c.Argv) > 3 && c.Argv[1] == "secret" && c.Argv[2] == "rm" && containsToken(c.Argv, name) {
 			return true
 		}
 	}
@@ -418,11 +416,11 @@ func removesSecret(calls []fakeCall, name string) bool {
 }
 
 // creates are the secrets a deploy stored: name -> the value on the create's stdin.
-func creates(calls []fakeCall) map[string]string {
+func creates(calls []runnertest.Call) map[string]string {
 	out := map[string]string{}
 	for _, c := range calls {
-		if len(c.argv) > 3 && c.argv[1] == "secret" && c.argv[2] == "create" {
-			out[c.argv[len(c.argv)-2]] = c.stdin
+		if len(c.Argv) > 3 && c.Argv[1] == "secret" && c.Argv[2] == "create" {
+			out[c.Argv[len(c.Argv)-2]] = string(c.Stdin)
 		}
 	}
 	return out
@@ -450,14 +448,14 @@ func deployedPodman(t *testing.T) podmanRedeploy {
 	if code := dispatch([]string{"deploy", "--platform", "podman", "-e", r.envPath}, a.withRunner(f)); code != 0 {
 		t.Fatalf("first deploy exit=%d", code)
 	}
-	r.stored = creates(f.calls)
+	r.stored = creates(f.Calls())
 	if len(r.stored) != 6 {
 		t.Fatalf("the first deploy stored %d secrets, want 6 (four credentials, application.yml, the status script): %d names", len(r.stored), len(r.stored))
 	}
 	return r
 }
 
-func (r podmanRedeploy) run(t *testing.T, p *podmanDeployRunner, terminal bool, input string, extra ...string) (code int, stderr, asked string) {
+func (r podmanRedeploy) run(t *testing.T, p *podmanFake, terminal bool, input string, extra ...string) (code int, stderr, asked string) {
 	t.Helper()
 	a := testApp(nil)
 	useHost(&a, r.host)
@@ -483,13 +481,13 @@ var digestLabelRE = regexp.MustCompile(`Label="` + regexp.QuoteMeta(spec.LabelDe
 // running is the runner of a redeploy whose unit is in state and whose container, when
 // it runs, is exactly what the first deploy created: the unit's own digest and every
 // secret under the id the store holds now. A test changes the one thing it is about.
-func (r podmanRedeploy) running(t *testing.T, state string) *podmanDeployRunner {
+func (r podmanRedeploy) running(t *testing.T, state string) *podmanFake {
 	t.Helper()
 	m := digestLabelRE.FindStringSubmatch(r.unit(t))
 	if m == nil {
 		t.Fatalf("the unit carries no deploy digest label:\n%s", r.unit(t))
 	}
-	p := &podmanDeployRunner{stored: r.stored, state: state, digest: m[1], refs: map[string]string{}, ids: map[string]string{}}
+	p := newPodmanFake(&podmanFake{stored: r.stored, state: state, digest: m[1], refs: map[string]string{}, ids: map[string]string{}})
 	for n := range r.stored {
 		p.refs[n], p.ids[n] = "id-"+n, "id-"+n
 	}
@@ -511,7 +509,7 @@ func TestDeployPodmanUnchangedRunningIsLeftAlone(t *testing.T) {
 	for _, prefix := range [][]string{{"podman", "secret", "create"}, {"podman", "secret", "rm"},
 		{"systemctl", "--user", "daemon-reload"}, {"systemctl", "--user", "start"}, {"systemctl", "--user", "restart"}} {
 		if p.did(prefix...) {
-			t.Errorf("an unchanged deploy ran %v: %+v", prefix, p.calls)
+			t.Errorf("an unchanged deploy ran %v: %+v", prefix, p.Calls())
 		}
 	}
 	if !strings.Contains(stderr, "solmq-conn.service is unchanged and left running") || !strings.Contains(stderr, "solmq-conn-util restart") {
@@ -521,10 +519,10 @@ func TestDeployPodmanUnchangedRunningIsLeftAlone(t *testing.T) {
 		t.Error("the unit must not be rewritten")
 	}
 	if !p.did("systemctl", "--user", "is-active", "solmq-conn.service") {
-		t.Errorf("the unit's state is always read, got %+v", p.calls)
+		t.Errorf("the unit's state is always read, got %+v", p.Calls())
 	}
 	if !p.did("podman", "container", "inspect", "solmq-conn") {
-		t.Errorf("a running unit's container is compared with the unit, got %+v", p.calls)
+		t.Errorf("a running unit's container is compared with the unit, got %+v", p.Calls())
 	}
 }
 
@@ -539,7 +537,7 @@ func TestDeployPodmanUnchangedStoppedIsStarted(t *testing.T) {
 		t.Fatalf("exit=%d, asked %q:\n%s", code, asked, stderr)
 	}
 	if !p.did("systemctl", "--user", "start", "solmq-conn.service") {
-		t.Errorf("a stopped unit is started, got %+v", p.calls)
+		t.Errorf("a stopped unit is started, got %+v", p.Calls())
 	}
 	for _, prefix := range [][]string{{"podman", "secret", "create"}, {"systemctl", "--user", "daemon-reload"}, {"systemctl", "--user", "restart"},
 		{"podman", "container", "inspect"}} {
@@ -582,29 +580,29 @@ func TestDeployPodmanChangedSecretAsksThenWritesOnlyIt(t *testing.T) {
 			if strings.Contains(asked+stderr, r.stored["solmq-conn-application.yml"]) {
 				t.Errorf("a secret's value must never be printed, got %q / %q", asked, stderr)
 			}
-			got := creates(p.calls)
+			got := creates(p.Calls())
 			if len(got) != 1 || got["solmq-conn-application.yml"] == "" {
 				t.Errorf("only application.yml is stored, got %v", got)
 			}
 			if got["solmq-conn-application.yml"] != r.stored["solmq-conn-application.yml"] {
 				t.Error("the stored value is the one the first deploy rendered")
 			}
-			for _, c := range p.calls {
-				if len(c.argv) > 3 && c.argv[2] == "create" {
-					if containsToken(c.argv, got["solmq-conn-application.yml"]) {
+			for _, c := range p.Calls() {
+				if len(c.Argv) > 3 && c.Argv[2] == "create" {
+					if containsToken(c.Argv, got["solmq-conn-application.yml"]) {
 						t.Error("a value must never reach argv")
 					}
 					owned := false
-					for _, tok := range c.argv {
+					for _, tok := range c.Argv {
 						owned = owned || strings.HasPrefix(tok, "deploy.solace.com/instance=")
 					}
-					if !containsToken(c.argv, "--replace") || !owned {
-						t.Errorf("the secret is created with --replace and the ownership labels, got %v", c.argv)
+					if !containsToken(c.Argv, "--replace") || !owned {
+						t.Errorf("the secret is created with --replace and the ownership labels, got %v", c.Argv)
 					}
 				}
 			}
 			if !p.did("systemctl", "--user", "daemon-reload") || !p.did("systemctl", "--user", "restart", "solmq-conn.service") || p.did("systemctl", "--user", "start") {
-				t.Errorf("a changed, running unit is reloaded and restarted, got %+v", p.calls)
+				t.Errorf("a changed, running unit is reloaded and restarted, got %+v", p.Calls())
 			}
 			if r.unit(t) != before {
 				t.Error("the unit did not change and must not be rewritten")
@@ -624,14 +622,14 @@ func TestDeployPodmanRunningContainerDifferingAsksAndRestarts(t *testing.T) {
 	const app = "solmq-conn-application.yml"
 	for _, c := range []struct {
 		name   string
-		mutate func(p *podmanDeployRunner)
+		mutate func(p *podmanFake)
 	}{
-		{"a different digest", func(p *podmanDeployRunner) { p.digest = "0000" }},
-		{"no digest label", func(p *podmanDeployRunner) { p.digest = "" }},
-		{"a secret replaced since", func(p *podmanDeployRunner) { p.refs[app] = "an-older-id" }},
-		{"a secret gone from the store", func(p *podmanDeployRunner) { delete(p.ids, app) }},
-		{"the store cannot be read", func(p *podmanDeployRunner) { p.idsErr = true }},
-		{"the inspect fails", func(p *podmanDeployRunner) { p.noInspect = true }},
+		{"a different digest", func(p *podmanFake) { p.digest = "0000" }},
+		{"no digest label", func(p *podmanFake) { p.digest = "" }},
+		{"a secret replaced since", func(p *podmanFake) { p.refs[app] = "an-older-id" }},
+		{"a secret gone from the store", func(p *podmanFake) { delete(p.ids, app) }},
+		{"the store cannot be read", func(p *podmanFake) { p.idsErr = true }},
+		{"the inspect fails", func(p *podmanFake) { p.noInspect = true }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := deployedPodman(t)
@@ -647,15 +645,15 @@ func TestDeployPodmanRunningContainerDifferingAsksAndRestarts(t *testing.T) {
 				t.Errorf("the question should name only the running container, got %q", asked)
 			}
 			if !p.did("podman", "container", "inspect", "solmq-conn") {
-				t.Errorf("the container is inspected, got %+v", p.calls)
+				t.Errorf("the container is inspected, got %+v", p.Calls())
 			}
 			// The one removal is the idempotent cleanup of the logback secret this spec does
 			// not mount; no secret is created or replaced.
-			if len(creates(p.calls)) != 0 || removesSecret(p.calls, "solmq-conn-application.yml") {
-				t.Errorf("no secret changed, yet the store was written: %+v", p.calls)
+			if len(creates(p.Calls())) != 0 || removesSecret(p.Calls(), "solmq-conn-application.yml") {
+				t.Errorf("no secret changed, yet the store was written: %+v", p.Calls())
 			}
 			if !p.did("systemctl", "--user", "daemon-reload") || !p.did("systemctl", "--user", "restart", "solmq-conn.service") {
-				t.Errorf("a differing running container is reloaded and restarted, got %+v", p.calls)
+				t.Errorf("a differing running container is reloaded and restarted, got %+v", p.Calls())
 			}
 			if r.unit(t) != before {
 				t.Error("the unit did not change and must not be rewritten")
@@ -676,13 +674,13 @@ func TestDeployPodmanRunningContainerDifferingNonTTYAndNoPrompt(t *testing.T) {
 		t.Fatalf("exit=%d, want 1 naming %s:\n%s", code, noPromptFlagName, stderr)
 	}
 	if p.did("systemctl", "--user", "restart") || p.did("systemctl", "--user", "daemon-reload") {
-		t.Errorf("nothing may be reloaded or restarted: %+v", p.calls)
+		t.Errorf("nothing may be reloaded or restarted: %+v", p.Calls())
 	}
 
 	p = r.running(t, "active")
 	p.digest = "0000"
 	if code, stderr, asked := r.run(t, p, false, "", noPromptFlagName); code != 0 || asked != "" || !p.did("systemctl", "--user", "restart", "solmq-conn.service") {
-		t.Errorf("--no-prompt approves: exit=%d, asked %q, calls %+v\n%s", code, asked, p.calls, stderr)
+		t.Errorf("--no-prompt approves: exit=%d, asked %q, calls %+v\n%s", code, asked, p.Calls(), stderr)
 	}
 }
 
@@ -698,23 +696,23 @@ func TestDeployPodmanOlderPodmanCountsEverySecretChangedAndProbesNone(t *testing
 		if code != 0 || asked != "" {
 			t.Fatalf("version %q: exit=%d, asked %q:\n%s", v, code, asked, stderr)
 		}
-		for _, c := range p.calls {
-			if containsToken(c.argv, "--showsecret") {
-				t.Errorf("version %q: no secret may be read back, got %v", v, c.argv)
+		for _, c := range p.Calls() {
+			if containsToken(c.Argv, "--showsecret") {
+				t.Errorf("version %q: no secret may be read back, got %v", v, c.Argv)
 			}
 		}
-		if len(creates(p.calls)) != 6 {
-			t.Errorf("version %q: every secret is stored again, got %d", v, len(creates(p.calls)))
+		if len(creates(p.Calls())) != 6 {
+			t.Errorf("version %q: every secret is stored again, got %d", v, len(creates(p.Calls())))
 		}
-		for _, c := range p.calls {
-			if len(c.argv) > 3 && c.argv[2] == "create" && containsToken(c.argv, "--replace") {
-				t.Errorf("version %q: no --replace below 4.7: %v", v, c.argv)
+		for _, c := range p.Calls() {
+			if len(c.Argv) > 3 && c.Argv[2] == "create" && containsToken(c.Argv, "--replace") {
+				t.Errorf("version %q: no --replace below 4.7: %v", v, c.Argv)
 			}
 		}
 		// Below 4.7 the client removes a secret before it creates it again.
 		for name := range r.stored {
 			if !p.did("podman", "secret", "rm", "--ignore", name) {
-				t.Errorf("version %q: %s is removed before it is created again, got %+v", v, name, p.calls)
+				t.Errorf("version %q: %s is removed before it is created again, got %+v", v, name, p.Calls())
 			}
 		}
 	}
@@ -729,14 +727,14 @@ func TestDeployPodmanReadsTheVersionThenEachSecretBack(t *testing.T) {
 		t.Fatalf("exit=%d:\n%s", code, stderr)
 	}
 	var seq []string
-	for _, c := range p.calls {
+	for _, c := range p.Calls() {
 		switch {
-		case containsToken(c.argv, "version"):
+		case containsToken(c.Argv, "version"):
 			seq = append(seq, "version")
-		case containsToken(c.argv, "--showsecret"):
+		case containsToken(c.Argv, "--showsecret"):
 			seq = append(seq, "read")
-			if want := "{{.SecretData}}"; !containsToken(c.argv, want) {
-				t.Errorf("read-back argv %v lacks %s", c.argv, want)
+			if want := "{{.SecretData}}"; !containsToken(c.Argv, want) {
+				t.Errorf("read-back argv %v lacks %s", c.Argv, want)
 			}
 		}
 	}
@@ -757,13 +755,13 @@ func TestDeployPodmanChangedUnitAsksAndWritesOnlyIt(t *testing.T) {
 		t.Fatalf("exit=%d, asked %q:\n%s", code, asked, stderr)
 	}
 	if p.did("podman", "secret", "create") {
-		t.Errorf("no secret changed, yet one was stored: %+v", p.calls)
+		t.Errorf("no secret changed, yet one was stored: %+v", p.Calls())
 	}
 	if got := r.unit(t); strings.Contains(got, "Image=old") {
 		t.Errorf("the changed unit is replaced, got:\n%s", got)
 	}
 	if !p.did("systemctl", "--user", "restart", "solmq-conn.service") {
-		t.Errorf("a reloading unit counts as running and is restarted, got %+v", p.calls)
+		t.Errorf("a reloading unit counts as running and is restarted, got %+v", p.Calls())
 	}
 }
 
@@ -776,7 +774,7 @@ func TestDeployPodmanDeclinedWritesNothing(t *testing.T) {
 	if err := os.WriteFile(r.unitPath, []byte(old), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	p := &podmanDeployRunner{stored: map[string]string{}, state: "active"} // every secret reads as missing: all changed
+	p := newPodmanFake(&podmanFake{stored: map[string]string{}, state: "active"}) // every secret reads as missing: all changed
 	code, stderr, asked := r.run(t, p, true, "n\n")
 	if code != 0 || asked == "" || !strings.Contains(stderr, "[info] cancelled; nothing was changed") || strings.Contains(stderr, "[ ok ]") {
 		t.Fatalf("exit=%d, asked %q, want 0 after a question and the cancelled message:\n%s", code, asked, stderr)
@@ -787,7 +785,7 @@ func TestDeployPodmanDeclinedWritesNothing(t *testing.T) {
 	for _, prefix := range [][]string{{"podman", "secret", "create"}, {"podman", "secret", "rm"},
 		{"systemctl", "--user", "daemon-reload"}, {"systemctl", "--user", "start"}, {"systemctl", "--user", "restart"}} {
 		if p.did(prefix...) {
-			t.Errorf("a declined deploy ran %v: %+v", prefix, p.calls)
+			t.Errorf("a declined deploy ran %v: %+v", prefix, p.Calls())
 		}
 	}
 }
@@ -800,13 +798,13 @@ func TestDeployPodmanNonTTYFailsNamingTheFlagAndWritesNothing(t *testing.T) {
 	if err := os.WriteFile(r.unitPath, []byte(old), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	p := &podmanDeployRunner{stored: r.stored, state: "active"}
+	p := newPodmanFake(&podmanFake{stored: r.stored, state: "active"})
 	code, stderr, _ := r.run(t, p, false, "")
 	if code != 1 || !strings.Contains(stderr, noPromptFlagName) || !strings.Contains(stderr, "the redeploy") {
 		t.Fatalf("exit=%d, want 1 naming %s:\n%s", code, noPromptFlagName, stderr)
 	}
 	if r.unit(t) != old || p.did("podman", "secret", "create") || p.did("systemctl", "--user", "restart") {
-		t.Errorf("nothing may be written or restarted: %+v", p.calls)
+		t.Errorf("nothing may be written or restarted: %+v", p.Calls())
 	}
 }
 
@@ -817,13 +815,13 @@ func TestDeployPodmanNoPromptApproves(t *testing.T) {
 	if err := os.WriteFile(r.unitPath, []byte("[Container]\nImage=old\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	p := &podmanDeployRunner{stored: r.stored, state: "active"}
+	p := newPodmanFake(&podmanFake{stored: r.stored, state: "active"})
 	code, stderr, asked := r.run(t, p, false, "", noPromptFlagName)
 	if code != 0 || asked != "" {
 		t.Fatalf("exit=%d, asked %q:\n%s", code, asked, stderr)
 	}
 	if strings.Contains(r.unit(t), "Image=old") || !p.did("systemctl", "--user", "restart", "solmq-conn.service") {
-		t.Errorf("the changed unit is written and the service restarted, got %+v", p.calls)
+		t.Errorf("the changed unit is written and the service restarted, got %+v", p.Calls())
 	}
 }
 
@@ -831,13 +829,13 @@ func TestDeployPodmanNoPromptApproves(t *testing.T) {
 // is disturbed -- and starts it.
 func TestDeployPodmanChangedButStoppedAsksNothing(t *testing.T) {
 	r := deployedPodman(t)
-	p := &podmanDeployRunner{stored: map[string]string{}, state: "failed"}
+	p := newPodmanFake(&podmanFake{stored: map[string]string{}, state: "failed"})
 	code, stderr, asked := r.run(t, p, false, "")
 	if code != 0 || asked != "" {
 		t.Fatalf("exit=%d, asked %q:\n%s", code, asked, stderr)
 	}
-	if len(creates(p.calls)) != 6 || !p.did("systemctl", "--user", "start", "solmq-conn.service") || p.did("systemctl", "--user", "restart") {
-		t.Errorf("every secret is stored and the unit started, got %+v", p.calls)
+	if len(creates(p.Calls())) != 6 || !p.did("systemctl", "--user", "start", "solmq-conn.service") || p.did("systemctl", "--user", "restart") {
+		t.Errorf("every secret is stored and the unit started, got %+v", p.Calls())
 	}
 }
 
@@ -900,14 +898,14 @@ func TestSessionRootless(t *testing.T) {
 func TestDeployPodmanRefusesAProgramOtherThanTheUnitsBeforeAnySecret(t *testing.T) {
 	for _, c := range []struct {
 		name   string
-		mutate func(p *podmanDeployRunner)
+		mutate func(p *podmanFake)
 		want   []string
 	}{
-		{"another program", func(p *podmanDeployRunner) { p.program = "/opt/bin/other" },
+		{"another program", func(p *podmanFake) { p.program = "/opt/bin/other" },
 			[]string{"podman.cli runs /usr/bin/podman, but systemd runs /opt/bin/other", "set podman.cli to /opt/bin/other"}},
-		{"a program that does not resolve", func(p *podmanDeployRunner) { p.program = "missing" },
+		{"a program that does not resolve", func(p *podmanFake) { p.program = "missing" },
 			[]string{`the program systemd runs for the units, "missing", cannot be resolved`}},
-		{"the program cannot be read", func(p *podmanDeployRunner) { p.execErr = true },
+		{"the program cannot be read", func(p *podmanFake) { p.execErr = true },
 			[]string{"cannot read the program solmq-conn.service runs, so podman.cli cannot be compared with it"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -930,11 +928,11 @@ func TestDeployPodmanRefusesAProgramOtherThanTheUnitsBeforeAnySecret(t *testing.
 				}
 			}
 			if !p.did("systemctl", "--user", "show", "solmq-conn.service", "-p", "ExecStart") {
-				t.Errorf("the unit's program is read, got %+v", p.calls)
+				t.Errorf("the unit's program is read, got %+v", p.Calls())
 			}
-			if len(creates(p.calls)) != 0 || p.did("podman", "secret", "rm") ||
+			if len(creates(p.Calls())) != 0 || p.did("podman", "secret", "rm") ||
 				p.did("systemctl", "--user", "start") || p.did("systemctl", "--user", "restart") {
-				t.Errorf("no secret command and no start after a refused program: %+v", p.calls)
+				t.Errorf("no secret command and no start after a refused program: %+v", p.Calls())
 			}
 		})
 	}

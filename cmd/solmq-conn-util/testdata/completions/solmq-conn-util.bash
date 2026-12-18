@@ -65,7 +65,7 @@ _solmq_conn_util_sets() {
 # _solmq_conn_util_flags <verb> prints the flag spellings valid under the verb.
 _solmq_conn_util_flags() {
   case "$1" in
-    generate) printf '--platform -e --env -o --out' ;;
+    generate) printf '--no-prompt --platform -e --env -o --out' ;;
     deploy) printf '--no-prompt --platform -e --env' ;;
     remove) printf '--no-prompt --delete-namespace --platform -e --env' ;;
     start) printf '--platform -e --env' ;;

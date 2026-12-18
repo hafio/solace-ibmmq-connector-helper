@@ -56,12 +56,12 @@ func TestLifecycleVerbsActInPlace(t *testing.T) {
 			if code != 0 {
 				t.Fatalf("exit=%d\n%s", code, stderr)
 			}
-			if len(f.calls) != len(c.want) {
-				t.Fatalf("calls = %+v, want %v", f.calls, c.want)
+			if len(f.Calls()) != len(c.want) {
+				t.Fatalf("calls = %+v, want %v", f.Calls(), c.want)
 			}
 			for i, w := range c.want {
-				if !reflect.DeepEqual(f.calls[i].argv, w) {
-					t.Errorf("call %d = %v, want %v", i, f.calls[i].argv, w)
+				if !reflect.DeepEqual(f.Calls()[i].Argv, w) {
+					t.Errorf("call %d = %v, want %v", i, f.Calls()[i].Argv, w)
 				}
 			}
 			if !strings.Contains(stderr, "[ ok ] "+c.verb+" "+c.platform) {
@@ -80,22 +80,22 @@ func TestLifecycleVerbsRefuseBeforeActing(t *testing.T) {
 	write(t, dir, "10.yaml", validWF)
 	env := filepath.Join(dir, "env.yaml")
 
-	f := &fakeRunner{err: errors.New("Cannot connect to the Docker daemon")}
-	if code := dispatch([]string{"stop", "--platform", "docker", "-e", env}, testApp(f)); code == 0 || len(f.calls) != 1 {
-		t.Errorf("a failed preflight must stop before acting: exit %d, calls %+v", code, f.calls)
+	f := failingFake(errors.New("Cannot connect to the Docker daemon"), 0)
+	if code := dispatch([]string{"stop", "--platform", "docker", "-e", env}, testApp(f)); code == 0 || len(f.Calls()) != 1 {
+		t.Errorf("a failed preflight must stop before acting: exit %d, calls %+v", code, f.Calls())
 	}
 
 	write(t, dir, "env.yaml", sharedEnv+strings.Replace(dockerEnv, "name: solmq-conn", "name: --all", 1))
-	f = &fakeRunner{}
+	f = newFake()
 	var code int
 	stderr := captureStderr(t, func() { code = dispatch([]string{"restart", "--platform", "docker", "-e", env}, testApp(f)) })
-	if code != 2 || len(f.calls) != 0 || !strings.Contains(stderr, `docker.name "--all" is not a valid DNS-1123 label`) {
-		t.Errorf("an unsafe name must be refused before anything runs: exit %d, calls %+v\n%s", code, f.calls, stderr)
+	if code != 2 || len(f.Calls()) != 0 || !strings.Contains(stderr, `docker.name "--all" is not a valid DNS-1123 label`) {
+		t.Errorf("an unsafe name must be refused before anything runs: exit %d, calls %+v\n%s", code, f.Calls(), stderr)
 	}
 
-	f = &fakeRunner{}
-	if code := dispatch([]string{"start", "docker", "-e", env}, testApp(f)); code != 2 || len(f.calls) != 0 {
-		t.Errorf("a positional argument is a usage error: exit %d, calls %+v", code, f.calls)
+	f = newFake()
+	if code := dispatch([]string{"start", "docker", "-e", env}, testApp(f)); code != 2 || len(f.Calls()) != 0 {
+		t.Errorf("a positional argument is a usage error: exit %d, calls %+v", code, f.Calls())
 	}
 	if _, err := os.Stat(filepath.Join(dir, "docker-compose.yml")); !os.IsNotExist(err) {
 		t.Errorf("a lifecycle verb writes no compose file: %v", err)
@@ -117,8 +117,8 @@ func TestStopRunsPastAKeyDeployRefuses(t *testing.T) {
 		t.Fatalf("stop: exit=%d, want 0\n%s", code, stderr)
 	}
 	scale := []string{"kubectl", "scale", "deployment/solmq-connector", "-n", "solace-connectors", "--replicas=0"}
-	if len(f.calls) != 2 || !reflect.DeepEqual(f.calls[1].argv, scale) {
-		t.Errorf("stop: calls = %+v, want the probe then %v", f.calls, scale)
+	if len(f.Calls()) != 2 || !reflect.DeepEqual(f.Calls()[1].Argv, scale) {
+		t.Errorf("stop: calls = %+v, want the probe then %v", f.Calls(), scale)
 	}
 
 	f = useFakeRunner(t)
@@ -126,8 +126,8 @@ func TestStopRunsPastAKeyDeployRefuses(t *testing.T) {
 	if code != 2 || !strings.Contains(stderr, "kubernetes.imagePullPolicy") {
 		t.Errorf("deploy: exit=%d, want 2 naming kubernetes.imagePullPolicy:\n%s", code, stderr)
 	}
-	if len(f.calls) != 0 {
-		t.Errorf("deploy: nothing may run, got %+v", f.calls)
+	if len(f.Calls()) != 0 {
+		t.Errorf("deploy: nothing may run, got %+v", f.Calls())
 	}
 }
 
@@ -157,7 +157,7 @@ func TestLifecycleRolloutWait(t *testing.T) {
 			write(t, dir, "env.yaml", sharedEnv+kubeEnv)
 			write(t, dir, "10.yaml", validWF)
 			// patch probe, the scale or restart, then the wait.
-			q := &queueRunner{resp: []queuedResp{{"yes\n", nil}, {"", nil}, c.wait}}
+			q := queueFake([]queuedResp{{"yes\n", nil}, {"", nil}, c.wait})
 			var code int
 			stderr := captureStderr(t, func() {
 				code = dispatch([]string{c.verb, "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, testApp(q))
@@ -170,19 +170,19 @@ func TestLifecycleRolloutWait(t *testing.T) {
 					t.Errorf("stderr lacks %q:\n%s", want, stderr)
 				}
 			}
-			if len(q.calls) != 3 {
-				t.Errorf("want probe, the verb and one wait, got %+v", q.calls)
+			if len(q.Calls()) != 3 {
+				t.Errorf("want probe, the verb and one wait, got %+v", q.Calls())
 			}
 		})
 	}
 
 	// stop makes no wait: two calls, and a refusal-shaped answer is never read.
-	q := &queueRunner{resp: []queuedResp{{"yes\n", nil}, {"", nil}, {forbidden, exit1}}}
+	q := queueFake([]queuedResp{{"yes\n", nil}, {"", nil}, {forbidden, exit1}})
 	dir := t.TempDir()
 	write(t, dir, "env.yaml", sharedEnv+kubeEnv)
 	write(t, dir, "10.yaml", validWF)
-	if code := dispatch([]string{"stop", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, testApp(q)); code != 0 || len(q.calls) != 2 {
-		t.Errorf("stop must not wait: exit %d, calls %+v", code, q.calls)
+	if code := dispatch([]string{"stop", "--platform", "kubernetes", "-e", filepath.Join(dir, "env.yaml")}, testApp(q)); code != 0 || len(q.Calls()) != 2 {
+		t.Errorf("stop must not wait: exit %d, calls %+v", code, q.Calls())
 	}
 }
 
@@ -203,8 +203,8 @@ func TestLifecycleNamesANonStandardCLIAndRefusesAWrapper(t *testing.T) {
 	if code != 0 || !strings.Contains(stderr, "[info] kubernetes.cli: running /opt/bin/kubectl in place of kubectl") {
 		t.Errorf("exit=%d, want 0 with the info line:\n%s", code, stderr)
 	}
-	if len(f.calls) != 2 || f.calls[0].argv[0] != "/opt/bin/kubectl" || f.calls[1].argv[0] != "/opt/bin/kubectl" {
-		t.Errorf("every call runs the named program, got %+v", f.calls)
+	if len(f.Calls()) != 2 || f.Calls()[0].Argv[0] != "/opt/bin/kubectl" || f.Calls()[1].Argv[0] != "/opt/bin/kubectl" {
+		t.Errorf("every call runs the named program, got %+v", f.Calls())
 	}
 
 	f = useFakeRunner(t)
@@ -214,8 +214,8 @@ func TestLifecycleNamesANonStandardCLIAndRefusesAWrapper(t *testing.T) {
 
 	f = useFakeRunner(t)
 	code, stderr = runKube(t, testApp(f), envWith("sudo"), "stop")
-	if code != 2 || !strings.Contains(stderr, "privilege-escalation wrapper") || len(f.calls) != 0 {
-		t.Errorf("exit=%d, calls=%+v, want 2 naming the wrapper with nothing run:\n%s", code, f.calls, stderr)
+	if code != 2 || !strings.Contains(stderr, "privilege-escalation wrapper") || len(f.Calls()) != 0 {
+		t.Errorf("exit=%d, calls=%+v, want 2 naming the wrapper with nothing run:\n%s", code, f.Calls(), stderr)
 	}
 }
 
@@ -233,8 +233,8 @@ func TestLifecycleVerbsTakeNoCommandFlags(t *testing.T) {
 				stderr := captureStderr(t, func() {
 					code = dispatch([]string{verb, "--platform", "docker", "-e", filepath.Join(dir, "env.yaml"), flag, "x"}, testApp(f))
 				})
-				if code != 2 || len(f.calls) != 0 || !strings.Contains(stderr, "flag provided but not defined") {
-					t.Errorf("exit=%d, calls=%+v, want 2 and an unknown-flag error:\n%s", code, f.calls, stderr)
+				if code != 2 || len(f.Calls()) != 0 || !strings.Contains(stderr, "flag provided but not defined") {
+					t.Errorf("exit=%d, calls=%+v, want 2 and an unknown-flag error:\n%s", code, f.Calls(), stderr)
 				}
 			})
 		}

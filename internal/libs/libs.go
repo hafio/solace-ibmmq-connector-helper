@@ -82,6 +82,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"net/url"
@@ -90,6 +91,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/hafio/go-deploy-utility/atomicfile"
 )
 
 // Doer is the injected HTTP boundary; *http.Client satisfies it.
@@ -790,14 +793,15 @@ func downloadOne(doer Doer, rawURL string, dst string, expectedSHA1 string) erro
 	}
 }
 
-// writeAtomic streams resp's body into a temp file in dst's own directory,
-// hashing it with sha1 as it copies -- alongside the io.Copy, never by
-// re-reading the file -- capped at maxArtifactBytes, then renames it over dst
-// only once every check below has passed. The temp file is removed on every
-// error path -- a cap trip, an empty body, a byte count that disagrees with a
-// truthful Content-Length, a sha1 mismatch, or an unverifiable download --
-// so an interrupted, truncated, corrupted or unverified download never
-// leaves a partial or unchecked jar on a classpath.
+// writeAtomic hands resp's body to atomicfile.InstallFrom as a checking reader (verifyReader):
+// it hashes the bytes with sha1 as they are read -- never by re-reading the file -- caps them
+// at maxArtifactBytes and, at the end of the body, applies every check below and returns the
+// verdict in place of end of file, so a failed check stops the write before the rename.
+// InstallFrom writes a temp file beside dst and renames it over dst with mode 0644 only once
+// every check has passed. The temp file is removed on every error path -- a cap trip, an
+// empty body, a byte count that disagrees with a truthful Content-Length, a sha1 mismatch,
+// or an unverifiable download -- so an interrupted, truncated, corrupted or unverified
+// download never leaves a partial or unchecked jar on a classpath.
 //
 // expectedSHA1 is the lowercase 40-character hex digest fetchSHA1Sidecar
 // parsed from the artifact's sidecar, or "" when downloadWithVerification
@@ -816,9 +820,8 @@ func downloadOne(doer Doer, rawURL string, dst string, expectedSHA1 string) erro
 // Three checks a prior pass already got right and this pass must not
 // regress: a 0-byte body is rejected unconditionally regardless of
 // Content-Length or expectedSHA1; n == resp.ContentLength is enforced
-// whenever ContentLength >= 0; and the deferred cleanup removes the temp file
-// on every error path, because every error return happens before "done =
-// true".
+// whenever ContentLength >= 0; and the temp file is removed on every error path, because
+// every check returns its error through the reader, before the rename.
 //
 // Whatever this function returns, remember what it does NOT prove: the sha1
 // sidecar is served by the same host as the jar itself, so a match proves
@@ -827,57 +830,68 @@ func downloadOne(doer Doer, rawURL string, dst string, expectedSHA1 string) erro
 // authenticity against a host that was compromised or malicious to begin
 // with.
 func writeAtomic(resp *http.Response, dst string, expectedSHA1 string) error {
-	body := resp.Body
-	defer body.Close()
+	defer resp.Body.Close()
 
-	dir := filepath.Dir(dst)
-	tmp, err := os.CreateTemp(dir, ".libs-download-*.tmp")
-	if err != nil {
-		return fmt.Errorf("creating temp file: %w", err)
+	r := &verifyReader{
+		src:    io.LimitReader(resp.Body, maxArtifactBytes+1),
+		hasher: sha1.New(),
+		name:   filepath.Base(dst),
+		length: resp.ContentLength,
+		sha1:   expectedSHA1,
 	}
-	tmpPath := tmp.Name()
-	done := false
-	defer func() {
-		tmp.Close()
-		if !done {
-			os.Remove(tmpPath)
+	// A jar is a public artifact, not a secret, and the connector reads it as its run-as uid,
+	// which does not own this file, so it is 0644 whatever the umask is.
+	return atomicfile.InstallFrom(dst, r, 0o644)
+}
+
+// verifyReader is the body of a download as atomicfile reads it. It hashes and counts what it
+// passes on and, at the end of the body, runs the checks writeAtomic lists; the first failure is
+// returned from then on in place of io.EOF, so the write stops before the rename.
+type verifyReader struct {
+	src    io.Reader
+	hasher hash.Hash
+	name   string
+	length int64  // the response's Content-Length, -1 when unknown
+	sha1   string // the expected lowercase hex digest, "" when none is required
+	n      int64
+	err    error
+}
+
+func (r *verifyReader) Read(p []byte) (int, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	n, err := r.src.Read(p)
+	r.hasher.Write(p[:n])
+	r.n += int64(n)
+	switch {
+	case r.n > maxArtifactBytes:
+		r.err = fmt.Errorf("%s exceeds the %d byte cap", r.name, maxArtifactBytes)
+	case err == io.EOF:
+		if r.err = r.finish(); r.err == nil {
+			r.err = io.EOF
 		}
-	}()
+	case err != nil:
+		r.err = fmt.Errorf("writing %s: %w", r.name, err)
+	}
+	return n, r.err
+}
 
-	hasher := sha1.New()
-	n, err := io.Copy(tmp, io.TeeReader(io.LimitReader(body, maxArtifactBytes+1), hasher))
-	if err != nil {
-		return fmt.Errorf("writing %s: %w", filepath.Base(dst), err)
+// finish applies the checks that need the whole body.
+func (r *verifyReader) finish() error {
+	if r.n == 0 {
+		return fmt.Errorf("%s: response body was empty", r.name)
 	}
-	if n > maxArtifactBytes {
-		return fmt.Errorf("%s exceeds the %d byte cap", filepath.Base(dst), maxArtifactBytes)
-	}
-	if n == 0 {
-		return fmt.Errorf("%s: response body was empty", filepath.Base(dst))
-	}
-	if resp.ContentLength >= 0 && n != resp.ContentLength {
-		return fmt.Errorf("%s: wrote %d bytes but Content-Length was %d", filepath.Base(dst), n, resp.ContentLength)
+	if r.length >= 0 && r.n != r.length {
+		return fmt.Errorf("%s: wrote %d bytes but Content-Length was %d", r.name, r.n, r.length)
 	}
 	switch {
-	case expectedSHA1 != "":
-		if got := hex.EncodeToString(hasher.Sum(nil)); got != expectedSHA1 {
-			return fmt.Errorf("%s: sha1 mismatch: computed %s, expected %s", filepath.Base(dst), got, expectedSHA1)
+	case r.sha1 != "":
+		if got := hex.EncodeToString(r.hasher.Sum(nil)); got != r.sha1 {
+			return fmt.Errorf("%s: sha1 mismatch: computed %s, expected %s", r.name, got, r.sha1)
 		}
-	case resp.ContentLength == -1:
-		return fmt.Errorf("%s: no Content-Length and no sha1 digest verified: refusing an unverifiable download", filepath.Base(dst))
+	case r.length == -1:
+		return fmt.Errorf("%s: no Content-Length and no sha1 digest verified: refusing an unverifiable download", r.name)
 	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("closing temp file: %w", err)
-	}
-	// A jar is a public artifact, not a secret, and the connector reads it as
-	// its run-as uid, which does not own this file: os.CreateTemp made it 0600,
-	// so it is opened to everyone before it takes its final name.
-	if err := os.Chmod(tmpPath, 0o644); err != nil {
-		return fmt.Errorf("making %s readable: %w", filepath.Base(dst), err)
-	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		return fmt.Errorf("renaming into place: %w", err)
-	}
-	done = true
 	return nil
 }

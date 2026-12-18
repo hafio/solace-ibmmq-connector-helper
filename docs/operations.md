@@ -138,8 +138,14 @@ solmq-conn-util generate --platform kubernetes -e env.yaml  # the manifest set
   problems of the keys shared with `solace-util` are the one exception: they
   are printed together, then the run stops
   ([configuration.md section 1.1](configuration.md#11-how-envyaml-is-read)).
-  Output is buffered, so `-o` never leaves a half-written file. With `-o` the file is
-  written mode `0600`.
+  Output is buffered, so `-o` never leaves a half-written file: it is written beside the
+  target and renamed over it, so a failed write keeps the old file. The file takes the
+  mode the umask gives a new file, like a shell redirect (0644 under 022). `generate
+  config` and `generate --platform kubernetes` put secrets in it, so set `umask 077`
+  first on a shared host. A symbolic link or a device (`/dev/stdout`) is refused.
+- When the `-o` file already exists, `generate` asks once, after the rendering, whether
+  to replace it; anything but `y`/`yes` exits 0 having changed nothing. `--no-prompt`
+  approves, and with no terminal and no flag the run fails with exit 1 naming it.
 - Point `-o` outside the workflow folder, or the output is scanned as a
   workflow next time.
 

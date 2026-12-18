@@ -287,8 +287,9 @@ the API and the token would land in the same tree. The files belong to root, so
 
 **`generate --platform kubernetes` embeds secrets.** The manifest has to be
 complete for `kubectl apply`, so the credentials Secret and every store the tool
-holds are rendered into it. With `-o` the file is written `0600`. The other
-platforms never write a credential to disk.
+holds are rendered into it. With `-o` the file takes the mode the umask
+gives a new file, like a shell redirect (0644 under 022), so set `umask 077` first on a
+shared host. The other platforms never write a credential to disk.
 
 **The image-pull Secret follows the file.** The tool builds `<name>-image-pull`
 only when `image.user` and `image.pass` are set, and a Secret named in
@@ -322,8 +323,8 @@ pinning you asked for.
 
 **The compose file is handed to compose on stdin.** It holds the names of the
 generated files and none of their text, since `application.yml` carries the status
-account's password; `deploy` never writes it. `generate -o` writes it `0600` for a
-hand run, which then needs the `_GEN_` file variables set.
+account's password; `deploy` never writes it. `generate -o` writes it for a
+hand run, with the umask's mode, which then needs the `_GEN_` file variables set.
 
 **Every generated file is a compose secret read from a `_GEN_` variable.**
 `application.yml`, the status script, the logback config and the stores script are
@@ -890,10 +891,12 @@ argv.
   a pipe is not a terminal, and the engine would refuse the pty. It returns the child's
   own exit status and reserves the error for a child that never started. No context: a
   session is ended from inside by typing `exit`, and the runner never interrupts it.
-  Ctrl-C is handled by not handling it: `signal.Notify` onto a channel nobody reads
-  keeps the parent alive while the terminal delivers the interrupt to the child. Not
-  `signal.Ignore`, whose `SIG_IGN` would be inherited across exec and leave the
-  container's shell uninterruptible.
+  The module's `Attach` (`clientcore.Attach`, reached through the runner) catches
+  Ctrl-C for every session and turns on escape processing on a Windows terminal; this
+  tool does neither itself. It catches the signal with `signal.Notify` onto a channel
+  nobody reads, which keeps the parent alive while the terminal delivers the interrupt
+  to the child. Not `signal.Ignore`, whose `SIG_IGN` would be inherited across exec and
+  leave the container's shell uninterruptible.
 - **Process facts are inputs.** `runner.ResolveQuadletScope` takes a `ScopeEnv`
   (euid, `getenv`, home, `isDir`, whether the host is Linux) and the `rootful`
   setting instead of reading the process; `LiveScopeEnv` is the production value.
