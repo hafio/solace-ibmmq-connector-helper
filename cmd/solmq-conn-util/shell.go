@@ -160,7 +160,7 @@ func actShell(o shellOpts, a app) int {
 		conts:    o.conts,
 	}, a)
 	if serr != nil {
-		return a.failUsage("cli", serr)
+		return a.sessionFail("cli", serr)
 	}
 
 	// The same read-only preflight probe status and logs run, for the same

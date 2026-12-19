@@ -16,7 +16,30 @@ the way it is, see [DESIGN.md](DESIGN.md). For using the tool, start at
 
 Requires Go 1.27+ (the `go` directive in `go.mod`). Dependencies:
 `gopkg.in/yaml.v3`, `software.sslmate.com/src/go-pkcs12` (writes created
-stores) and `github.com/pavlo-v-chernykh/keystore-go/v4` (reads a `create.jks`).
+stores), `github.com/pavlo-v-chernykh/keystore-go/v4` (reads a `create.jks`)
+and `github.com/hafio/go-deploy-utility`.
+
+**The shared module.** `github.com/hafio/go-deploy-utility` is shared with the
+sibling tool `solace-util`. It holds the clients for kubectl, docker, podman
+and systemd, the renderers of the compose file, the quadlet unit and the
+Kubernetes manifests, the typed env blocks, the `output` package that prints
+every line, and the `exitcode` package that holds the exit-code contract. It is
+pinned by tag in `go.mod` (`v0.1.3`). To build against a local checkout, link
+it through an untracked `go.work` at the repository root:
+
+```text
+go 1.27
+
+toolchain go1.27.5
+
+use .
+
+replace github.com/hafio/go-deploy-utility => ../go-deploy-utility
+```
+
+`go.work` and `go.work.sum` are gitignored. With a replacement in place,
+`./scripts/dev.sh build` stamps the module version as `devel`; without one it
+stamps the pinned tag, and a bare `go build` stamps nothing.
 
 ```sh
 go mod tidy
@@ -48,6 +71,16 @@ so it builds against the pinned toolchain.
 
 ## Testing
 
+Coverage was 96.5% at the last `cov` run (2026-12-19, `scripts/logs/cov.log`);
+the previous total in that log is the floor for the next run.
+
+The tests run on the module's test support rather than on real engines:
+`runnertest` scripts what each command answers and records the calls,
+`kubetest`, `systemdtest` and `podmantest` answer the clients' own commands,
+`capturetest` captures stdout and stderr around a call, `filetest` writes files
+and checks modes, and `goldentest` compares generated text with its snapshot.
+The suite's seams are described in [test.md](test.md#how-the-suite-is-built).
+
 A worked golden example lives in [`testdata/golden/`](../testdata/golden) and
 is asserted byte for byte by `internal/gen/golden_test.go`.
 
@@ -64,7 +97,7 @@ the build on drift. After changing a command:
 **Hand-written docs.** `TestSupportNoticeInHandWrittenDocs` requires the
 support notice built in `cmd/solmq-conn-util/support.go` (`supportNotice`, from
 the shared module's `notice` package) verbatim under the H1 of every
-hand-written doc, and `TestSupportNoticeInGeneratorPage` holds the
+hand-written doc (`README.md` and every page under `docs/`), and `TestSupportNoticeInGeneratorPage` holds the
 generator page to the same text.
 
 **Test catalogue.** [`test.md`](test.md) lists every test and case by package.

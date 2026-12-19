@@ -85,7 +85,7 @@ func completionFlags() []completionFlag {
 func completionVerbs() []completionVerb {
 	byShort := make(map[string]cliFlag, len(cliFlags))
 	for _, f := range cliFlags {
-		byShort[f.Short] = f
+		byShort[f.key()] = f
 	}
 	out := make([]completionVerb, 0, len(cliVerbs))
 	for _, v := range cliVerbs {

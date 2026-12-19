@@ -12,8 +12,7 @@ Every key of `env.yaml` and of a workflow file. New here? Start with
 [getting-started.md](getting-started.md). For the commands, see
 [operations.md](operations.md); for known pitfalls,
 [troubleshooting.md](troubleshooting.md); for why things are the way they are,
-[DESIGN.md](DESIGN.md). Moving a file from the previous release? Its renamed
-and removed keys are listed in [migration.md](migration.md).
+[DESIGN.md](DESIGN.md).
 
 Write YAML in block style. Flow style (`{ }` / `[ ]`) parses, but a `${VAR}`
 passed on to the connector breaks inside flow braces.
@@ -50,7 +49,7 @@ choose to put there and `-env` variable names ([section 10](#10-secrets)).
 
 Only the top-level names are camelCase. A key inside a block keeps the spelling
 of what it lands in: `conn-ref`, `fail-over`, `health-show-details`,
-`password-env` and `workflows.file_pattern` are written as they always were.
+`password-env` and `workflows.file_pattern` keep the connector's spelling.
 The keys shared with the sibling tool `solace-util`, `image` and most platform
 keys, are camelCase throughout: `image.userEnv`, `docker.runAs`,
 `docker.projectName`.
@@ -79,8 +78,8 @@ kubernetes `remove` also needs `namespace`, and `remove` deletes only what the
 keys the file states make ([section 9.6](#96-what-remove-deletes)).
 
 1. The file is decoded strictly. A key the tool does not read is an error that
-   names it: a misspelled key, a key in the wrong block, or a key renamed or
-   removed in this release ([migration.md](migration.md)). A value of the
+   names it: a misspelled key, a key in the wrong block, or a key the tool does
+   not take. A value of the
    wrong kind is an error that names its key and the kind it takes, such as
    `line 4: kubernetes.service.ports[0].port takes a number`, and never shows
    the value. The exceptions are
@@ -425,7 +424,7 @@ Notes:
   is typed as such.
 - Common passthrough keys: `use-authentication-mqcsp: false` (pre-9.2.1
   password mode), `application-name`, `client-id`, `ccdt-url`, `reconnect`, a
-  `pool:` block. The older spelling `user-authentication-mqcsp` still works.
+  `pool:` block. `user-authentication-mqcsp` is accepted too.
 
 ### 4.4 Reusing a connection (`conn-ref`)
 
@@ -640,9 +639,9 @@ Rules:
   may name a Secret beside it. Kubernetes then reads the Secret; docker and
   podman use the host source. A store with only a Secret is kubernetes-only.
 - A store with neither `create` nor `existing` is an error.
-- Every store is PKCS12. The retired `tls.truststore`, `tls.keystore`, and a
-  store's `file` / `type` are errors, as unknown keys
-  ([migration.md](migration.md) names the replacement).
+- Every store is PKCS12. `tls.truststore`, `tls.keystore`, and a store's
+  `file` / `type` are unknown keys, so they are errors: name each store under
+  `tls.stores`.
 - A store no connection selects is neither mounted nor built, and warns.
 - Inside the container every selected store is
   `/app/external/classpath/truststores/<name>`, on every platform.
@@ -812,8 +811,7 @@ mqDefaults:
 | `mqDefaults` | merged into every MQ binder's `ibm.mq.*`. A connection's own key wins. `channel` and `user` are rejected here |
 
 Not configurable: management security is always on, and the actuator exposure
-list is always `health,info,metrics,leaderelection,workflows`. The retired
-`security.enabled` and `management.exposure` are unknown keys.
+list is always `health,info,metrics,leaderelection,workflows`. `security.enabled` and `management.exposure` are unknown keys.
 
 Every generated config also declares a health group named `solmq`, served at
 `/actuator/health/solmq`. It includes every health component and answers HTTP
@@ -823,7 +821,9 @@ the health document from it. `/actuator/health` keeps the standard 503 for a
 
 The management session reuses a binder's credential secrets when it points at a
 broker the workflows already bind. Changing `solaceDefaults` changes the
-rendered session too, so the next `deploy` rolls the pods.
+rendered session too, so the next `deploy` writes a different `application.yml`.
+On docker and podman a running service is recreated or restarted after the deploy
+question; on kubernetes run `solmq-conn-util restart`.
 
 ### 7.1 The reserved status account
 
@@ -955,9 +955,9 @@ Rules:
 Driven by `tag`: `download jar` picks the jar list and the syslog encoder line
 for the release you deploy, and the status script reads health under either
 Spring Boot's key order. The generated `application.yml` is the same for both.
-Solace Spring Cloud 6 changes some message headers (`contentType` no longer
-mapped to `httpContentType`, `solace_scst_messageVersion` and `SOURCE_DATA` no
-longer set); check your `api-properties` and downstream consumers.
+Solace Spring Cloud 6 changes some message headers (`contentType` is not
+mapped to `httpContentType`; `solace_scst_messageVersion` and `SOURCE_DATA` are
+not set); check your `api-properties` and downstream consumers.
 
 ## 9. Platform sections
 
@@ -1284,13 +1284,17 @@ every selected store are loaded into podman's secret store and mounted back by
   and `podman.base-dir` are unknown keys.
 - Rootless on Linux, `deploy` repairs the session `sudo`, `su` and cron strip
   (`XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`, for its own `systemctl
-  --user` and `loginctl` calls only; nothing is exported), and enables linger
-  for your own account when it is off, so the unit survives logout and starts at
-  boot. A refused enable ends the deploy with `sudo loginctl enable-linger
-  <user>` for an administrator to run.
-- `deploy` resolves everything first, loads the secrets, deletes every one the
-  previous unit mounted that the new unit does not, writes the unit, reloads systemd, then starts a stopped
-  unit or restarts a running one. `remove` stops the unit, removes it, then
+  --user` and `loginctl` calls only; nothing is exported), and, after the
+  question about restarting a running unit has been answered yes and before
+  anything is written, enables linger for your own account when it is off, so
+  the unit survives logout and starts at boot. A refused enable ends the deploy with
+  `sudo loginctl enable-linger <user>` for an administrator to run. When nothing
+  changed and the unit is running, nothing is enabled or written.
+- `deploy` resolves everything first, compares, asks if a running unit would
+  change, writes the unit and reloads systemd, checks that `podman.cli` is the
+  unit's podman, loads the changed secrets, deletes every one the previous unit
+  mounted that the new unit does not, then starts a stopped unit or restarts a
+  running one. `remove` stops the unit, removes it, then
   removes the secrets by name ([section 9.6](#96-what-remove-deletes)).
 - Secrets hold 1 to 511999 bytes; an empty or larger store is refused.
 - When `resources` sets a key, `deploy` and `validate` ask podman about the host.
@@ -1389,7 +1393,7 @@ Each name `remove` puts on a command line, the namespace and on docker
 kubernetes the credentials Secret then stays, and keeps the namespace; on
 podman the deployed unit still names its secret while the unit is there.
 
-A secret an earlier file created and the current one no longer names is not looked
+A secret a different env file created and the current one does not name is not looked
 for, so it stays, except what `remove` already removes on podman (above). Remove it by
 hand: `podman secret rm <name>` on podman, `kubectl delete secret <name> -n <namespace>`
 on kubernetes.

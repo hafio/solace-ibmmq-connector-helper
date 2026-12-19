@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -121,11 +123,64 @@ func podmanConfig(p *spec.Podman, sc runner.QuadletScope) podman.Config {
 	return c
 }
 
-// newKube builds the kubectl client of the section, writing to w. The error is a
+// newKube builds the kubectl client of the section, writing to w, and carrying context (the
+// run's pinned one, see pinKubernetes) as --context unless that is empty. The error is a
 // usage error.
-func newKube(r gdurunner.Runner, k *spec.Kubernetes, w io.Writer) (*kube.Client, error) {
-	c, err := kube.New(setupOf(r, w), kubeConfig(k))
+func newKube(r gdurunner.Runner, k *spec.Kubernetes, context string, w io.Writer) (*kube.Client, error) {
+	cfg := kubeConfig(k)
+	if context != "" {
+		cfg.Context = context
+	}
+	c, err := kube.New(setupOf(r, w), cfg)
 	return c, clientErr(err)
+}
+
+// noContextNote is what the platform line says when the kubeconfig has no current context.
+const noContextNote = "no kubeconfig context; acting as the pod's service account"
+
+// contextReadError marks the failure to read the kubeconfig context: a failure of the live
+// system, exit 1 on every command, where the other errors of an instance session are usage
+// errors (exit 2).
+type contextReadError struct{ err error }
+
+func (e *contextReadError) Error() string { return e.err.Error() }
+func (e *contextReadError) Unwrap() error { return e.err }
+
+// sessionFail is the closing failure of a read verb whose instance session could not be
+// built: exit 1 for a context that cannot be read, exit 2 for anything else.
+func (a *app) sessionFail(what string, err error) int {
+	var ce *contextReadError
+	if errors.As(err, &ce) {
+		return a.finish(what, err)
+	}
+	return a.failUsage(what, err)
+}
+
+// pinKubernetes reads the one Kubernetes context of the run, once, before any client of the
+// run is built: kubernetes.context when the section sets it, otherwise the session's current
+// context (kube.Client.Pin), kept in a.kubeContext for newKube to carry on every call. No
+// kubeconfig context at all, as inside a pod on its service account, is not an error: it
+// returns the empty name, and the run goes on unpinned. Any other failure is the run's error.
+func (a *app) pinKubernetes(k *spec.Kubernetes) (string, error) {
+	c, err := newKube(a.r, k, "", nil)
+	if err != nil {
+		return "", err
+	}
+	pinned, _, perr := c.Pin(bg())
+	switch {
+	case errors.Is(perr, gdurunner.ErrNoContext):
+		a.kubeContext = ""
+	case perr != nil:
+		return "", &contextReadError{fmt.Errorf("the kubeconfig context could not be read: %w\nset kubernetes.context in env.yaml, or fix the kubeconfig", perr)}
+	default:
+		a.kubeContext = pinned.Context()
+	}
+	return a.kubeContext, nil
+}
+
+// kubeClient is newKube for a client of this run: the run's pinned context on every call.
+func (a *app) kubeClient(k *spec.Kubernetes, w io.Writer) (*kube.Client, error) {
+	return newKube(a.r, k, a.kubeContext, w)
 }
 
 // newDocker builds the docker client of the section, writing to w. The error is a

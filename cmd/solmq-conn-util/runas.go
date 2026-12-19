@@ -132,7 +132,7 @@ func missingStoreFiles(section string, ms []gen.HostMount) []error {
 		case errors.Is(err, fs.ErrNotExist):
 			out = append(out, fmt.Errorf("%s mounts %s %s, which does not exist: put the PKCS12 there, or fix the path -- docker would create an empty directory in its place", section, m.Field, m.Path))
 		case err == nil && info.IsDir():
-			out = append(out, fmt.Errorf("%s mounts %s %s, which is a directory, not a PKCS12 file -- docker creates one at a missing bind source, so an earlier deploy may have left it: remove it and put the PKCS12 there", section, m.Field, m.Path))
+			out = append(out, fmt.Errorf("%s mounts %s %s, which is a directory, not a PKCS12 file -- docker creates one at a missing bind source, so a deploy before the file existed may have left it: remove it and put the PKCS12 there", section, m.Field, m.Path))
 		}
 	}
 	return out

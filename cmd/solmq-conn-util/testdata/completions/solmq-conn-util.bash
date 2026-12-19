@@ -72,7 +72,7 @@ _solmq_conn_util_flags() {
     stop) printf '--platform -e --env' ;;
     restart) printf '--platform -e --env' ;;
     status) printf '-d --details -w --watch -v --verbose --all --output --install --raw --platform -e --env --pod --container --namespace --management-port --user' ;;
-    logs) printf '--follow --previous --tail --since --timestamps --platform -e --env --pod --container --namespace' ;;
+    logs) printf '-f --follow --previous --tail --since --timestamps --platform -e --env --pod --container --namespace' ;;
     cli) printf '--platform -e --env --pod --container --namespace' ;;
     validate) printf '-e --env' ;;
     examples) printf '-f --force' ;;

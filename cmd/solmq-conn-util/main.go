@@ -190,6 +190,10 @@ type app struct {
 	// at call time, so a test that swaps os.Stdout or os.Stderr is still heard.
 	stdout func() io.Writer
 	stderr func() io.Writer
+	// kubeContext is the Kubernetes context the run is pinned to, read once (pinKubernetes) and
+	// carried by every kubectl client of the run (kubeClient). Empty is no pin: not
+	// kubernetes, or no kubeconfig context.
+	kubeContext string
 }
 
 // liveApp is the production app: the real runner, the machine's own host facts,
@@ -461,7 +465,7 @@ func runGenerate(args []string, a app) int {
 			}
 			return genConfig(a, *env, *out, *noPrompt)
 		case contains(platformNames, pos[0]):
-			return a.usagePage("generate", "%q is no longer a positional target; pass --platform %s instead", pos[0], pos[0])
+			return a.usagePage("generate", "%q is not an argument; the platform is selected with --platform %s", pos[0], pos[0])
 		default:
 			return a.usageMsg("generate", "unknown target %q (want %s)", pos[0], wantList(append(targetNames("generate"), platformNames...)))
 		}
@@ -608,18 +612,21 @@ func runAction(action string, args []string, a app) int {
 	}
 	if len(pos) > 0 {
 		if contains(platformNames, pos[0]) {
-			return a.usagePage(action, "%q is no longer a positional platform; pass --platform %s instead", pos[0], pos[0])
+			return a.usagePage(action, "%q is not an argument; the platform is selected with --platform %s", pos[0], pos[0])
 		}
-		return a.usageMsg(action, "unexpected argument %q (the platform is now selected with --platform)", pos[0])
+		return a.usageMsg(action, "unexpected argument %q (the platform is selected with --platform)", pos[0])
 	}
 	a.progress().Step("env file: %s", *env)
 	e, lerr := loadEnvFile(*env)
 	if lerr != nil {
 		return a.failUsage(action, lerr)
 	}
-	platformName, perr := a.resolvePlatform(*platform, presentPlatforms(e), true, true)
+	platformName, how, perr := a.choosePlatform(*platform, presentPlatforms(e), true)
 	if perr != nil {
 		return a.failUsage(action, perr)
+	}
+	if aerr := a.announcePlatform(platformName, how, e); aerr != nil {
+		return a.fail(action+" "+platformName, aerr)
 	}
 	// A flag that would do nothing is refused, --no-prompt apart: only kubernetes has a
 	// namespace to delete.
@@ -723,7 +730,7 @@ func actKubernetes(o actionOpts, r gdurunner.Runner) int {
 	k := e.Kubernetes
 	ns := k.Namespace
 	out := o.a.capture()
-	kc, cerr := newKube(r, k, out)
+	kc, cerr := o.a.kubeClient(k, out)
 	if cerr != nil {
 		return o.a.fail(action+" "+tgtKubernetes, cerr)
 	}
@@ -955,12 +962,10 @@ func actPodman(o actionOpts, r gdurunner.Runner) int {
 	// readable by any uid; the libs jars are a bind mount, read with the host's
 	// ids when deployed as root and through the subordinate ranges rootless --
 	// which also have to exist for the run-as ids to be mapped at all. A rootless
-	// unit also needs the user's manager to outlive its login. Both are settled
-	// before anything is written.
+	// unit also needs the user's manager to outlive its login. The sub-id check is
+	// settled here, before anything is written; linger is enabled by podmanDeploy
+	// after the deploy question, since enabling it changes the host.
 	if sc.UserMode && h.scope.Linux {
-		if err := o.a.ensureLinger(sd.With(nil, nil), sc, h); err != nil {
-			return o.a.fail(action+" "+tgtPodman, err)
-		}
 		if err := checkSubIDs(pc.With(nil, nil), e.Podman, plan.RunAs, h); err != nil {
 			return o.a.fail(action+" "+tgtPodman, err)
 		}
@@ -979,7 +984,7 @@ func actPodman(o actionOpts, r gdurunner.Runner) int {
 	if len(lerrs) > 0 {
 		return o.a.fail(action+" "+tgtPodman, errors.Join(lerrs...))
 	}
-	return podmanDeploy(sc, plan, e.Podman, res, o, podmanClients{engine: ec, podman: pc, systemd: sd, out: out})
+	return podmanDeploy(sc, plan, e.Podman, res, o, podmanClients{engine: ec, podman: pc, systemd: sd, out: out, linger: sc.UserMode && h.scope.Linux, host: h, scope: sc})
 }
 
 // podmanClients are the clients a podman deploy runs through, built over one capture
@@ -989,6 +994,11 @@ type podmanClients struct {
 	podman  *podman.Client
 	systemd *systemd.Client
 	out     *capture
+	// linger says the rootless user's manager must outlive its login (a rootless
+	// unit on Linux); host and scope are what ensureLinger asks about.
+	linger bool
+	host   hostFacts
+	scope  runner.QuadletScope
 }
 
 // podmanSecret is one secret the unit mounts: its name in podman's store and the
@@ -1104,7 +1114,15 @@ func podmanDeploy(sc runner.QuadletScope, plan gen.PodmanPlan, p *spec.Podman, r
 		return confirmRedeploy(o.prompter, o.noPrompt, fmt.Sprintf("%s is running and %s changed, so it will be restarted",
 			plan.Service, podmanChangeSummary(unitChanged, changed, runningDiffers)))
 	}
-	cancelled, err := runner.PodmanDeploy(bg(), c.systemd, o.a.progress(), []string{plan.Service}, changedFor, approve, write, verify, store)
+	// Linger is enabled after the question and before the first file, secret or unit is
+	// written, so a declined deploy changes nothing; a refusal still stops the deploy.
+	ready := func() error {
+		if !c.linger {
+			return nil
+		}
+		return o.a.ensureLinger(c.systemd.With(nil, nil), c.scope, c.host)
+	}
+	cancelled, err := runner.PodmanDeployAfter(bg(), c.systemd, o.a.progress(), []string{plan.Service}, changedFor, approve, ready, write, verify, store)
 	if cancelled {
 		return o.a.declined()
 	}
@@ -1198,38 +1216,74 @@ func presentPlatforms(e *spec.Env) []string {
 // targets, which names its own targets and so needs no section to run
 // against them (see actStatus).
 func (a *app) resolvePlatform(flagVal string, present []string, requireSection, announce bool) (string, error) {
+	name, how, err := a.choosePlatform(flagVal, present, requireSection)
+	if err == nil && announce {
+		a.progress().Step("platform: %s%s", name, parenthesis(how))
+	}
+	return name, err
+}
+
+// parenthesis is " (" and s and ")", or nothing for an empty s.
+func parenthesis(s string) string {
+	if s == "" {
+		return ""
+	}
+	return " (" + s + ")"
+}
+
+// choosePlatform is resolvePlatform without the platform line: it returns the platform and,
+// when the choice was not the operator's own word, why it was made ("the only section present
+// in env.yaml"), for the caller that prints the line.
+func (a *app) choosePlatform(flagVal string, present []string, requireSection bool) (name, how string, err error) {
 	if flagVal != "" {
 		// Resolved first so the section check, the messages below, and every
 		// caller see a canonical name -- an operator who typed an alias is told
 		// which section: key to add, not which alias they used.
 		flagVal = resolvePlatformAlias(flagVal)
 		if !contains(platformNames, flagVal) {
-			return "", fmt.Errorf("--platform %q must be %s", flagVal, wantList(platformSpellings()))
+			return "", "", fmt.Errorf("--platform %q must be %s", flagVal, wantList(platformSpellings()))
 		}
 		if requireSection && !contains(present, flagVal) {
 			if len(present) == 0 {
-				return "", fmt.Errorf("--platform %s: env.yaml has no kubernetes:, docker:, or podman: section", flagVal)
+				return "", "", fmt.Errorf("--platform %s: env.yaml has no kubernetes:, docker:, or podman: section", flagVal)
 			}
-			return "", fmt.Errorf("--platform %s: env.yaml has no %s: section (present: %s)", flagVal, flagVal, strings.Join(present, ", "))
+			return "", "", fmt.Errorf("--platform %s: env.yaml has no %s: section (present: %s)", flagVal, flagVal, strings.Join(present, ", "))
 		}
-		if announce {
-			a.progress().Step("platform: %s", flagVal)
-		}
-		return flagVal, nil
+		return flagVal, "", nil
 	}
 	switch len(present) {
 	case 0:
-		return "", fmt.Errorf("env.yaml has no kubernetes:, docker:, or podman: section; pass --platform to select one")
+		return "", "", fmt.Errorf("env.yaml has no kubernetes:, docker:, or podman: section; pass --platform to select one")
 	case 1:
-		a.progress().Step("platform: %s (the only section present in env.yaml)", present[0])
-		return present[0], nil
+		return present[0], "the only section present in env.yaml", nil
 	default:
 		chosen, err := a.promptPlatformMenu(present)
-		if err == nil && announce {
-			a.progress().Step("platform: %s", chosen)
-		}
-		return chosen, err
+		return chosen, "", err
 	}
+}
+
+// announcePlatform is the platform line of a verb that acts on the platform, and on kubernetes
+// the one place the run's context is read: pinKubernetes asks kubectl once, and the line says
+// which context every call of the run carries, or that there is none. A failed read is the
+// error to end the run with, the line not printed.
+func (a *app) announcePlatform(name, how string, e *spec.Env) error {
+	notes := []string{}
+	if how != "" {
+		notes = append(notes, how)
+	}
+	if name == validate.PlatformKubernetes {
+		ctx, err := a.pinKubernetes(e.Kubernetes)
+		if err != nil {
+			return err
+		}
+		if ctx == "" {
+			notes = append(notes, noContextNote)
+		} else {
+			notes = append(notes, "context "+ctx)
+		}
+	}
+	a.progress().Step("platform: %s%s", name, parenthesis(strings.Join(notes, "; ")))
+	return nil
 }
 
 // promptPlatformMenu lists present as a numbered menu and reads the operator's
@@ -1797,7 +1851,7 @@ func noPromptFlag(fs *flag.FlagSet) *bool {
 // deleteNamespaceFlag registers remove's --delete-namespace: with --no-prompt it
 // deletes the namespace without asking, once the gate's checks pass (nsgate.Decide).
 func deleteNamespaceFlag(fs *flag.FlagSet) *bool {
-	return fs.Bool("delete-namespace", false, "with --no-prompt, remove the namespace too, when it holds nothing this release does not own")
+	return fs.Bool("delete-namespace", false, "with --no-prompt, remove the namespace too, when it holds nothing this deployment does not own")
 }
 
 // confirmRedeploy asks before a deploy restarts or recreates a service that is

@@ -254,7 +254,7 @@ func TestExtraKeysTLSInterplayWarns(t *testing.T) {
 	src.Truststore = "ts"
 	_, warns := runExtra(t, src, vSolace("Q", spec.DestQueue, ""), d)
 	for _, want := range []string{
-		`source mq: "use-ibm-cipher-mappings" overrides the -Dcom.ibm.mq.cfg.useIBMCipherMappings=false the tool sets for a TLS connection, so the JCE cipher names in cipher: may no longer apply`,
+		`source mq: "use-ibm-cipher-mappings" overrides the -Dcom.ibm.mq.cfg.useIBMCipherMappings=false the tool sets for a TLS connection, so the JCE cipher names in cipher: may not apply`,
 		`source mq: jks.* is ignored by the connector while ssl-bundle is set; the stores in effect are the ones this connection selects with truststore:/keystore:`,
 	} {
 		if !issueWith(warns, want) {

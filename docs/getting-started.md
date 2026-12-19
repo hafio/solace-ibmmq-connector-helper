@@ -159,6 +159,10 @@ creates the namespace only if it is absent, and waits for the rollout.
 Credentials travel as mounted files, never as environment variables. With one
 platform section in `env.yaml`, `--platform` can be omitted.
 
+A deploy over a running docker or podman service whose artifact or secrets
+changed asks before it restarts or recreates it; a CI job passes `--no-prompt`,
+since with no terminal the deploy exits 1 naming the flag.
+
 On kubernetes, a later `deploy` that changes only `application.yml` or a TLS
 store does not restart the pods. Follow it with:
 
@@ -184,8 +188,6 @@ workflows run. Both are in
 
 - [configuration.md](configuration.md): every `env.yaml` and workflow key.
 - [operations.md](operations.md): every verb, flag and exit code.
-- [troubleshooting.md](troubleshooting.md): known pitfalls and upgrade notes.
-- [migration.md](migration.md): moving an `env.yaml` from the previous
-  release.
+- [troubleshooting.md](troubleshooting.md): known pitfalls and what to do about them.
 - [commands.md](commands.md): the generated command reference, with an example
   per command.

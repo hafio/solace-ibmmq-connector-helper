@@ -19,16 +19,14 @@ import (
 
 // Tail bounds. The floor is 0 because "the flags only, no history" is a real
 // request; the ceiling is not a platform limit but a typo guard -- a six-digit
-// line count is a slipped keystroke far more often than an intention, and every
-// platform reads the whole log for "all" anyway, which --tail all says
-// directly.
+// line count is a slipped keystroke far more often than an intention, and
+// leaving --tail out reads the whole log.
 const (
-	tailMin     = 0
-	tailMax     = 100000
-	tailAllWord = "all"
+	tailMin = 0
+	tailMax = 100000
 )
 
-// tailFlag is --tail: a whole number of trailing lines, or the word "all".
+// tailFlag is --tail: a whole number of trailing lines, never a word.
 // runner.TailAll is the unset value rather than 0, since 0 is a request the
 // platforms honour.
 type tailFlag struct{ n int }
@@ -36,16 +34,12 @@ type tailFlag struct{ n int }
 func (t *tailFlag) String() string { return "" } // flag.Value needs a zero-value String; nothing to show before parsing
 
 func (t *tailFlag) Set(s string) error {
-	if s == tailAllWord {
-		t.n = runner.TailAll
-		return nil
-	}
 	n, err := strconv.Atoi(s)
 	if err != nil {
-		return fmt.Errorf("--tail takes a whole number of lines or %q, got %q", tailAllWord, s)
+		return fmt.Errorf("--tail takes a whole number of lines, got %q; leave it out to read the whole log", s)
 	}
 	if n < tailMin || n > tailMax {
-		return fmt.Errorf("--tail %d must be %d-%d, or %q", n, tailMin, tailMax, tailAllWord)
+		return fmt.Errorf("--tail %d must be %d-%d", n, tailMin, tailMax)
 	}
 	t.n = n
 	return nil
@@ -117,7 +111,9 @@ func runLogs(args []string, a app) int {
 	fs.Var(repeatableName{&pods}, "pod", "read this kubernetes pod log, by name or by index")
 	fs.Var(repeatableName{&containers}, "container", "read this docker/podman container log, by name or by index")
 	namespace := fs.String("namespace", "", "kubernetes namespace to query")
-	follow := fs.Bool("follow", false, "keep the log open and print new lines as they arrive, until interrupted")
+	const followUsage = "keep the log open and print new lines as they arrive, until interrupted"
+	follow := fs.Bool("follow", false, followUsage)
+	fs.BoolVar(follow, "f", false, followUsage)
 	previous := fs.Bool("previous", false, "read the previous container's log instead of the running one (kubernetes only)")
 	timestamps := fs.Bool("timestamps", false, "prefix every line with the time the platform recorded for it")
 	tail := &tailFlag{n: runner.TailAll}
@@ -194,7 +190,7 @@ func actLogs(o logsOpts, a app) int {
 		conts:    o.conts,
 	}, a)
 	if serr != nil {
-		return a.failUsage("logs", serr)
+		return a.sessionFail("logs", serr)
 	}
 
 	if o.previous && sess.platform != validate.PlatformKubernetes {

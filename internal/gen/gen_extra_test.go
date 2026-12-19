@@ -1131,7 +1131,7 @@ func TestTransformHeadersDeprecationIsLintOnly(t *testing.T) {
 // TestRetiredKeysAreRefusedAtLoad is the end-to-end pin for the upgrade
 // contract of the keys the tool no longer reads: the strict decode refuses
 // each one at load, so generate renders nothing and validate reports them all
-// at once -- each by its key and line, with the remedy naming docs/migration.md
+// at once -- each by its key and line, with the remedy naming docs/configuration.md
 // -- rather than an old file deploying with the key ignored in silence. Here
 // the retired name keys of the Secrets and the libs claim the tool names after
 // kubernetes.name.
@@ -1163,7 +1163,7 @@ kubernetes:
 		"line 9: the key create is not one this tool reads here",
 		"line 11: the key stores is not one this tool reads here",
 		"line 17: the key name is not one this tool reads here",
-		"docs/migration.md",
+		"docs/configuration.md",
 	}
 
 	out, errs, _ := GenerateKubernetes(req, res, KubeOpts{})

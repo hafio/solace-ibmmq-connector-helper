@@ -144,7 +144,10 @@ func resolveInstanceSession(t instanceRequest, a app) (instanceSession, error) {
 	a.noteClients(platform, e)
 	switch platform {
 	case validate.PlatformKubernetes:
-		s.kube, err = newKube(a.r, e.Kubernetes, nil)
+		// The run's context is read once here, and every client of the run carries it.
+		if _, err = a.pinKubernetes(e.Kubernetes); err == nil {
+			s.kube, err = a.kubeClient(e.Kubernetes, nil)
+		}
 	case validate.PlatformDocker:
 		s.cont, err = newDocker(a.r, e.Docker, nil)
 	case validate.PlatformPodman:

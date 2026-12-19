@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -138,7 +139,7 @@ func runMinimalEnvVerbs(t *testing.T, a app, platform, section string) {
 	env := filepath.Join(dir, "env.yaml")
 	for _, args := range [][]string{{"remove", noPromptFlagName}, {"start"}, {"stop"}, {"restart"}} {
 		t.Run(args[0], func(t *testing.T) {
-			f := newFake()
+			f := newRemoveFake()
 			var code int
 			stderr := capturetest.Stderr(t, func() {
 				code = dispatch(append(append([]string(nil), args...), "--platform", platform, "-e", env), a.withRunner(f))
@@ -515,12 +516,12 @@ func TestRemoveDeleteNamespaceOffKubernetesIsRefused(t *testing.T) {
 func TestRemoveDockerComposeDownCarriesTheProject(t *testing.T) {
 	dir := t.TempDir()
 	filetest.Write(t, dir, "env.yaml", "docker:\n  name: solmq-conn\n  projectName: my-project\n")
-	f := newFake()
+	f := newRemoveFake()
 	var code int
 	stderr := capturetest.Stderr(t, func() {
 		code = dispatch([]string{"remove", "--platform", "docker", noPromptFlagName, "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
 	})
-	if code != 0 || len(f.Calls()) != 2 {
+	if code != 0 || len(f.Calls()) != 3 { // the engine check, down, and the check that the container is gone
 		t.Fatalf("exit=%d, calls=%+v\n%s", code, f.Calls(), stderr)
 	}
 	if want := []string{"docker", "compose", "-f", "-", "-p", "my-project", "--project-directory", dir, "down"}; !reflect.DeepEqual(f.Calls()[1].Argv, want) {
@@ -529,5 +530,275 @@ func TestRemoveDockerComposeDownCarriesTheProject(t *testing.T) {
 	const file = "name: \"my-project\"\nservices:\n  \"solmq-conn\":\n    image: \"scratch\"\n    container_name: \"solmq-conn\"\n"
 	if string(f.Calls()[1].Stdin) != file || len(f.Calls()[1].Env) != 0 {
 		t.Errorf("down read %q with env %v, want %q and no environment", string(f.Calls()[1].Stdin), f.Calls()[1].Env, file)
+	}
+}
+
+// timedOutDelete is what kubectl says and how it ends when --timeout runs out before the
+// objects are gone: the module reads it as runner.ErrTimedOut.
+var timedOutDelete = queuedResp{out: "error: timed out waiting for the condition on deployments/solmq-connector", err: errors.New("exit status 1")}
+
+// A delete that reaches its bound has asked for the deletion and goes on in the cluster: the
+// remove says so, exits 1, keeps the namespace without asking and deletes nothing after it.
+func TestRemoveKubernetesDeleteTimeoutFailsAndKeepsTheNamespace(t *testing.T) {
+	q := queueFake(append(yesProbes(removeProbes), timedOutDelete))
+	a := testApp(q)
+	asked := withPrompter(&a, true, "y\ny\n"+kubeNS+"\n")
+	code, stderr := runKube(t, a, kubeFixture(t, kubeEnv), "remove", deleteNamespaceFlagName)
+	if code != 1 {
+		t.Fatalf("exit=%d, want 1\n%s", code, stderr)
+	}
+	for _, want := range []string{
+		"[fail] the deletion was asked for and goes on in the cluster: kubectl stopped waiting after 300s\n     > run remove again to see whether it has finished\n",
+		"[warn] namespace " + kubeNS + " kept: a delete was still in progress\n",
+		"[fail] remove kubernetes\n",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, stderr)
+		}
+	}
+	if strings.Contains(stderr, "[ ok ]") {
+		t.Errorf("a remove that goes on in the cluster is not ok:\n%s", stderr)
+	}
+	if len(q.Calls()) != removeProbes+1 {
+		t.Errorf("nothing is read or deleted after the delete that timed out, got %d calls: %+v", len(q.Calls()), q.Calls())
+	}
+	if strings.Contains(asked.String(), "namespace name") {
+		t.Errorf("the namespace is kept without a question, but it was asked: %q", asked.String())
+	}
+}
+
+// A namespace delete that reaches its bound says the same, and the remove exits 1 with no
+// line that says the namespace was removed or left in place.
+func TestRemoveNamespaceDeleteTimeoutFails(t *testing.T) {
+	q := queueFake(removeResp(append(nsReads(), queuedResp{"yes\n", nil}, timedOutDelete)...))
+	code, stderr := runKube(t, testApp(q), kubeFixture(t, kubeEnv), "remove", noPromptFlagName, deleteNamespaceFlagName)
+	if code != 1 {
+		t.Fatalf("exit=%d, want 1\n%s", code, stderr)
+	}
+	for _, want := range []string{
+		"[fail] the deletion was asked for and goes on in the cluster: kubectl stopped waiting after 300s\n     > run remove again to see whether it has finished\n",
+		"[fail] remove kubernetes\n",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, stderr)
+		}
+	}
+	for _, not := range []string{"[ ok ]", "was left in place", "removed"} {
+		if strings.Contains(stderr, not) {
+			t.Errorf("stderr must not say %q:\n%s", not, stderr)
+		}
+	}
+}
+
+// podmanRemoveCase is one podman remove of the instance solmq-conn: unitFile says whether its
+// unit file is on disk, state is the load state systemd answers (stateErr instead makes the read
+// fail), inspect is what the engine answers for the container ("" is no such container) and
+// inspectErr makes that read fail, and rest answers every other call.
+type podmanRemoveCase struct {
+	unitFile   bool
+	state      string
+	stateErr   bool
+	inspect    string
+	inspectErr bool
+	rest       runnertest.Script
+}
+
+// run removes podman's solmq-conn with --no-prompt and returns the fake, the exit code and stderr.
+func (c podmanRemoveCase) run(t *testing.T) (*runnertest.Fake, int, string) {
+	t.Helper()
+	a := testApp(nil)
+	quadletDir := podmanQuadletHome(t, &a)
+	if c.unitFile {
+		if err := os.MkdirAll(quadletDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		filetest.Write(t, quadletDir, "solmq-conn.container", "[Container]\n")
+	}
+	rest := c.rest
+	if rest == nil {
+		rest = outScript
+	}
+	f := &runnertest.Fake{NoAttach: true, Script: func(n int, call runnertest.Call) runnertest.Reply {
+		switch {
+		case call.Name() == "systemctl" && call.HasTokens("-p", "LoadState"):
+			if c.stateErr {
+				return runnertest.Fail("Failed to connect to bus: No medium found", errors.New("exit status 1"))
+			}
+			return runnertest.Reply{Stdout: "LoadState=" + c.state + "\n"}
+		case call.HasTokens("container", "inspect"):
+			switch {
+			case c.inspectErr:
+				return runnertest.Fail("Cannot connect to the Docker daemon", errors.New("exit status 1"))
+			case c.inspect != "":
+				return runnertest.Reply{Stdout: c.inspect}
+			}
+			return runnertest.Reply{Stdout: "[]\n"}
+		}
+		return defaultScript(rest)(n, call)
+	}}
+	dir := t.TempDir()
+	filetest.Write(t, dir, "env.yaml", minimalPodmanEnv)
+	var code int
+	stderr := capturetest.Stderr(t, func() {
+		code = dispatch([]string{"remove", "--platform", "podman", noPromptFlagName, "-e", filepath.Join(dir, "env.yaml")}, a.withRunner(f))
+	})
+	return f, code, stderr
+}
+
+// removeVerbs is the program and first verb of each call after the engine check, as "systemctl
+// stop" or "podman secret", for a test that pins which calls a remove made.
+func removeVerbs(calls []runnertest.Call) []string {
+	var out []string
+	for _, c := range calls[1:] {
+		args := slices.DeleteFunc(slices.Clone(c.Args()), func(a string) bool { return a == "--user" })
+		out = append(out, c.Name()+" "+args[0])
+	}
+	return out
+}
+
+// A remove can be repeated: a unit that systemd does not know and that has no unit file is not
+// stopped, the secrets env.yaml names are removed, and the run ends ok.
+func TestRemovePodmanOfAnAbsentUnitIsRepeatable(t *testing.T) {
+	f, code, stderr := podmanRemoveCase{state: "not-found"}.run(t)
+	if code != 0 {
+		t.Fatalf("exit=%d, want 0\n%s", code, stderr)
+	}
+	want := []string{"systemctl show", "podman container", "podman secret"}
+	if got := removeVerbs(f.Calls()); !reflect.DeepEqual(got, want) {
+		t.Errorf("calls = %v, want %v: nothing is stopped or reloaded\n%s", got, want, f.Dump())
+	}
+	if rm := f.Last().Argv; !reflect.DeepEqual(rm, []string{"podman", "secret", "rm", "--ignore", "solmq-conn-application.yml", "solmq-conn-status-script"}) {
+		t.Errorf("the secrets are the ones env.yaml names, got %v", rm)
+	}
+	for _, want := range []string{
+		"[info] solmq-conn.service is not installed; nothing to stop\n",
+		"[info] no unit file; removing the secrets the env file names\n",
+		"[ ok ] remove podman\n",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, stderr)
+		}
+	}
+}
+
+// The unit's load state decides the stop: a unit that is loaded is stopped whether or not its
+// file is still there, and a unit systemd does not know is never stopped -- its file, when one
+// is on disk, is removed and systemd reloaded.
+func TestRemovePodmanLoadStateAndUnitFileDecideTheStop(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		in       podmanRemoveCase
+		wantStop bool
+		wantInfo []string
+		notInfo  []string
+	}{
+		{"loaded, no unit file", podmanRemoveCase{state: "loaded"}, true,
+			[]string{"[info] no unit file; removing the secrets the env file names"}, []string{"is not installed"}},
+		{"not found, unit file on disk", podmanRemoveCase{unitFile: true, state: "not-found"}, false,
+			[]string{"[info] solmq-conn.service is not loaded; nothing to stop"}, []string{"is not installed", "no unit file"}},
+		{"loaded, unit file on disk", podmanRemoveCase{unitFile: true, state: "loaded"}, true,
+			nil, []string{"is not installed", "no unit file"}},
+		{"not found, no unit file", podmanRemoveCase{state: "not-found"}, false,
+			[]string{"[info] solmq-conn.service is not installed; nothing to stop"}, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f, code, stderr := c.in.run(t)
+			if code != 0 {
+				t.Fatalf("exit=%d, want 0\n%s", code, stderr)
+			}
+			if stopped := len(f.CallsWith("stop")) == 1; stopped != c.wantStop {
+				t.Errorf("stopped = %v, want %v\n%s", stopped, c.wantStop, f.Dump())
+			}
+			// Every case but an unknown unit with no file reloads systemd: a unit file that is
+			// removed, loaded or not, must be forgotten by it.
+			if reloaded := len(f.CallsWith("daemon-reload")) == 1; reloaded != (c.in.unitFile || c.in.state == "loaded") {
+				t.Errorf("reloaded = %v\n%s", reloaded, f.Dump())
+			}
+			for _, w := range c.wantInfo {
+				if !strings.Contains(stderr, w) {
+					t.Errorf("stderr lacks %q:\n%s", w, stderr)
+				}
+			}
+			for _, w := range c.notInfo {
+				if strings.Contains(stderr, w) {
+					t.Errorf("stderr must not say %q:\n%s", w, stderr)
+				}
+			}
+			if !strings.Contains(stderr, "[ ok ] remove podman\n") {
+				t.Errorf("a remove that finished ends ok:\n%s", stderr)
+			}
+		})
+	}
+}
+
+// A secret is removed only after the unit is gone and the engine says the container is: a
+// stop that fails, a load state that cannot be read, a container that is still there and an
+// engine that cannot be asked each fail the remove (exit 1) before any secret is touched.
+func TestRemovePodmanKeepsTheSecretsUntilTheUnitAndContainerAreGone(t *testing.T) {
+	failStop := func(_ int, call runnertest.Call) runnertest.Reply {
+		if call.HasToken("stop") {
+			return runnertest.Fail("Failed to stop solmq-conn.service: Access denied", errors.New("exit status 1"))
+		}
+		return runnertest.Reply{Stdout: "out"}
+	}
+	for _, c := range []struct {
+		name string
+		in   podmanRemoveCase
+		want string
+	}{
+		{"the stop fails", podmanRemoveCase{unitFile: true, state: "loaded", rest: failStop}, "[fail] remove podman: systemctl stop solmq-conn.service"},
+		{"the load state cannot be read", podmanRemoveCase{unitFile: true, stateErr: true}, "[fail] remove podman:"},
+		{"the container is still there", podmanRemoveCase{unitFile: true, state: "loaded", inspect: `[{"Name":"solmq-conn","State":{"Status":"exited"}}]`},
+			"container solmq-conn is still there after the remove; remove it with the engine (rm -f solmq-conn), then run remove again"},
+		{"the engine cannot say", podmanRemoveCase{unitFile: true, state: "loaded", inspectErr: true}, "could not check that container solmq-conn is gone"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f, code, stderr := c.in.run(t)
+			if code != 1 || !strings.Contains(stderr, c.want) {
+				t.Fatalf("exit=%d, want 1 with %q:\n%s", code, c.want, stderr)
+			}
+			if len(f.CallsWith("secret")) != 0 {
+				t.Errorf("a secret was removed before the unit and the container were gone:\n%s", f.Dump())
+			}
+			if strings.Contains(stderr, "[ ok ]") {
+				t.Errorf("a remove that failed is not ok:\n%s", stderr)
+			}
+		})
+	}
+}
+
+// A docker remove asks the engine whether the container is gone after compose down, and fails
+// when it is still there or the engine cannot say.
+func TestRemoveDockerFailsWhileTheContainerIsStillThere(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		reply runnertest.Reply
+		want  string
+	}{
+		{"still there", runnertest.Reply{Stdout: `[{"Name":"/solmq-conn","State":{"Status":"exited"}}]`},
+			"container solmq-conn is still there after the remove; remove it with the engine (rm -f solmq-conn), then run remove again"},
+		{"engine cannot say", runnertest.Fail("Cannot connect to the Docker daemon", errors.New("exit status 1")),
+			"could not check that container solmq-conn is gone"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &runnertest.Fake{NoAttach: true, Script: func(n int, call runnertest.Call) runnertest.Reply {
+				if call.HasTokens("container", "inspect") {
+					return c.reply
+				}
+				return defaultScript(outScript)(n, call)
+			}}
+			dir := t.TempDir()
+			filetest.Write(t, dir, "env.yaml", minimalDockerEnv)
+			var code int
+			stderr := capturetest.Stderr(t, func() {
+				code = dispatch([]string{"remove", "--platform", "docker", noPromptFlagName, "-e", filepath.Join(dir, "env.yaml")}, testApp(f))
+			})
+			if code != 1 || !strings.Contains(stderr, "[fail] remove docker: "+c.want) {
+				t.Fatalf("exit=%d, want 1 with %q:\n%s", code, c.want, stderr)
+			}
+			if strings.Contains(stderr, "[ ok ]") {
+				t.Errorf("a remove that failed is not ok:\n%s", stderr)
+			}
+		})
 	}
 }

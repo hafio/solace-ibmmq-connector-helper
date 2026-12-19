@@ -98,7 +98,7 @@ var unknownFieldRE = regexp.MustCompile(`line (\d+): field (\S+) not found in ty
 // key (typeErrorText).
 var typeErrorRE = regexp.MustCompile("line (\\d+): cannot unmarshal !!(\\w+)(?: `(?s:.*?)`)? into (\\S+)")
 
-// blockKeys are the keys this release turned from one string into a block, each
+// blockKeys are the keys that are a block and not one string, each
 // with the block's keys: an old one-string value fails the decode as a type
 // error, which envDecodeError words as the change.
 var blockKeys = []struct {
@@ -146,7 +146,7 @@ func envDecodeError(err error, data []byte) error {
 		return fmt.Errorf("env.yaml: %s", msg)
 	}
 	return fmt.Errorf("env.yaml: %s\n  A key this tool does not read is refused: check its spelling and its place "+
-		"against docs/configuration.md; a key renamed or removed in this release is listed in docs/migration.md", msg)
+		"against docs/configuration.md", msg)
 }
 
 // typeErrorText words a value of the wrong kind: the key path it is written
@@ -233,8 +233,8 @@ func blockKeyAt(doc *yaml.Node, line string) string {
 			m = mappingChild(m, k)
 		}
 		if v := scalarChild(m, b.path[len(b.path)-1]); v != nil && strconv.Itoa(v.Line) == line {
-			return strings.Join(b.path, ".") + " is a block in this release, with the keys " + b.keys +
-				", each on a line of its own under it: docs/migration.md shows the old one-string form and the new"
+			return strings.Join(b.path, ".") + " is a block with the keys " + b.keys +
+				", each on a line of its own under it: docs/configuration.md shows the form"
 		}
 	}
 	return ""

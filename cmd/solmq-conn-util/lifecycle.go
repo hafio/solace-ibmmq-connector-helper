@@ -58,9 +58,12 @@ func runLifecycle(action string, args []string, a app) int {
 	if lerr != nil {
 		return a.failUsage(action, lerr)
 	}
-	name, perr := a.resolvePlatform(*platform, presentPlatforms(e), true, true)
+	name, how, perr := a.choosePlatform(*platform, presentPlatforms(e), true)
 	if perr != nil {
 		return a.failUsage(action, perr)
+	}
+	if aerr := a.announcePlatform(name, how, e); aerr != nil {
+		return a.fail(action+" "+name, aerr)
 	}
 	a.noteClients(name, e)
 	out := a.capture()
@@ -75,7 +78,7 @@ func runLifecycle(action string, args []string, a app) int {
 				return a.failUsage(action+" "+name, err)
 			}
 		}
-		kc, cerr := newKube(r, k, out)
+		kc, cerr := a.kubeClient(k, out)
 		if cerr != nil {
 			return a.fail(action+" "+name, cerr)
 		}

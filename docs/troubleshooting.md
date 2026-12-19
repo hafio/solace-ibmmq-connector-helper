@@ -20,7 +20,7 @@ in [configuration.md](configuration.md), the verbs in
 4. [Secrets and credentials](#secrets-and-credentials)
 5. [Platforms](#platforms)
 6. [Status, logs and cli](#status-logs-and-cli)
-7. [Upgrading from an earlier release](#upgrading-from-an-earlier-release)
+7. [Files and objects the tool does not manage](#files-and-objects-the-tool-does-not-manage)
 
 ## Workflows and numbering
 
@@ -79,7 +79,7 @@ in [configuration.md](configuration.md), the verbs in
   is whatever the connection's `api-properties` say, truststore or not, and
   every command warns when it is `false`.
 - **A store is `existing` or `create`, always PKCS12.** A store with neither is
-  an error. `file:` and `type:` are retired; convert a JKS with `create: {jks:
+  an error. `file:` and `type:` are unknown keys; convert a JKS with `create: {jks:
   <file>}` or `keytool -importkeystore`.
 - **Stores mount under their names.** Every selected store is
   `/app/external/classpath/truststores/<name>` on every platform, whatever its
@@ -162,8 +162,7 @@ in [configuration.md](configuration.md), the verbs in
   `restart` and `timezone` are held to their own grammar by the shared module.
 - **`sudo` has no place in `env.yaml`.** A `cli` takes any single program, but a
   privilege-escalation wrapper (`sudo`, `doas`) is refused: it would elevate every
-  command for the life of the env file. `--allow-command` and `--command` no longer
-  exist. Run `sudo solmq-conn-util ...` instead, with `podman.rootful: true`.
+  command for the life of the env file. Run `sudo solmq-conn-util ...` instead, with `podman.rootful: true`.
 - **A set but empty `-env` variable fails deploy**, like an unset one; `validate`
   warns about both.
 - **`javaOptions` has its own gate.** Spaces separate options and shell
@@ -274,11 +273,13 @@ in [configuration.md](configuration.md), the verbs in
   would recreate or restart it: the compose file or a credential changed
   (docker), or the unit or a secret changed (podman). Answering `n` exits 0 and
   changes nothing; `--no-prompt` approves, and a CI job needs it, since with no
-  terminal the deploy exits 1 naming the flag. A container an earlier build
-  created has no deploy digest label, so the first deploy after upgrading asks
-  once. On podman older than 4.7 every secret counts as changed (the stored value
+  terminal the deploy exits 1 naming the flag. A container with no deploy digest
+  label asks once. On podman older than 4.7 every secret counts as changed (the stored value
   cannot be read back), so a running unit always asks. It asks every time? Something in the artifact differs each run; a
   deployment with no credentials at all gets a random status password.
+- **A podman deploy that failed half-way is finished by the next `deploy`.** A
+  running container whose digest label or secret ids differ from the unit and the
+  store counts as changed, so `deploy` asks and restarts it.
 - **podman `deploy` says the unit is "unchanged and left running".** Nothing
   differed, so nothing was written or restarted. `solmq-conn-util restart`
   restarts it anyway.
@@ -288,20 +289,24 @@ in [configuration.md](configuration.md), the verbs in
 
 ## Status, logs and cli
 
-- **`status` exit 0 does not mean healthy.** It means every instance was
-  reported and every running workflow is connected. A crash loop or a `DOWN`
-  health status still exits 0. Read the report, or `--output json`, for the
-  state.
+- **`status` exit 0 means no row failed.** A crash loop or a `DOWN` health
+  status exits 1; `[warn]` rows (still starting, a restart while serving, a
+  stopped workflow) exit 0. Read the report, or `--output json`, for those.
 - **The health line disappeared when a connection went `DOWN`.** The actuator
   answers a `DOWN` `/actuator/health` with HTTP 503, and busybox `wget` prints
-  no body for it. Configs from this release declare the `solmq` health group,
-  which answers 200, and the script reads it first. Redeploy and restart an
-  older instance to get it. `status app --raw` then prints the whole document.
+  no body for it. A config declares the `solmq` health group, which
+  answers 200, and the script reads it first. Redeploy and restart an instance
+  whose config lacks it. `status app --raw` then prints the whole document.
+- **`no pods found for deployment/<name> in namespace "<ns>"; pass --pod explicitly`.**
+  Pods are looked up by the Deployment's name, `kubernetes.name`, in
+  `kubernetes.namespace` or `--namespace`; no label is read. Either the
+  Deployment has no pods (scaled to 0 by `stop`) or it does not exist there. Pass
+  `--pod <name>` to name one.
 - **A workflow reads `running` but nothing moves.** `running` means only that
   its bindings started. Its row names any connection that is not `UP`, and the
   `connections` block gives the binder's error. A row with nothing in
-  parentheses on an instance deployed by an older release may still be
-  reconnecting: redeploy so the instance carries the current status script.
+  parentheses may still be reconnecting: redeploy so the instance carries the
+  current status script.
 - **A standby shows no workflow lines.** That is the normal shape.
 - **Podman restart counts come from systemd.** A quadlet restart recreates the
   container, so podman's own counter reads 0. When systemd cannot answer (the
@@ -324,59 +329,12 @@ in [configuration.md](configuration.md), the verbs in
   shell line. Pipe outside, or use an interactive session.
 - **`java:` under `-d` is dropped.** The image has no `java` on `PATH`.
 
-## Upgrading from an earlier release
+## Files and objects the tool does not manage
 
-Each of these is reported by `validate`. `generate` and `deploy` keep working
-where noted.
-
-- **This release renames keys and reads `env.yaml` strictly.** A key it does
-  not read stops every command with its name. The platform sections and `image`
-  move to a new layout, five top-level names change, and no `${VAR}` is
-  expanded. [migration.md](migration.md) lists every key, old and new.
-
-- **Unpadded workflow names past 9 renumber.** Earlier releases sorted
-  numerically. `workflow-10.yaml` becomes workflow 2, and its bindings move.
-  Durable names do not change.
-- **Passthrough keys that were dropped now reach the connector.** Regenerating
-  can add keys to `application.yml` that were silently ignored before, and
-  `deploy` then rolls the pods. A camelCase spelling of a tool key that used to
-  be ignored is now an error.
-- **`tls.truststore` / `tls.keystore` are retired.** Define each store under
-  `tls.stores.<name>` and select it on the connection with `truststore:` /
-  `keystore:`. `key-alias` now needs a `keystore:`. Both old keys are unknown
-  keys.
-- **A store's `file:` / `type:` are retired.** Use `existing: {pkcs12: <file>}`
-  or `create: {jks: <file>}`.
-- **`SSL_VALIDATE_CERTIFICATE: true` is no longer written.** The API's default
-  applies unless the connection sets it.
-- **Kubernetes: `secrets.stores` is gone.** It is an unknown key, so every
-  command stops on it: delete the block. A store kept in a Secret you manage
-  names the Secret itself (`existing.secret.name`; the key defaults to the
-  store's name). The first deploy rolls the pods once.
-- **Kubernetes: object names are derived from `kubernetes.name`.** The old
-  `secrets.credentials.create.name`, `secrets.image-pull.name` with `create:
-  true`, and `libs.pvc.create.name` are unknown keys. The first deploy creates
-  the new objects and moves the pods; the old ones stay behind and `remove`
-  does not know them:
-
-  ```sh
-  kubectl -n <namespace> delete secret <old-credentials-name> <old-stores-name> <old-image-pull-name>
-  kubectl -n <namespace> delete pvc <old-claim-name>
-  kubectl delete pv <namespace>-<old-claim-name>-pv
-  ```
-
-- **Kubernetes: the credentials and image-pull Secrets follow the file.**
-  `create:` is gone. The tool builds `<name>-credentials` whenever the config
-  names a credential, and `<name>-image-pull` from `image.user` and
-  `image.pass`, unless `secrets.credentials.existing` or
-  `secrets.imagePull.existing` names a Secret you manage. Naming a pull Secret
-  beside an `image` account is refused: keep one.
-- **Podman: files move into the secret store.** The first `deploy` loads
-  `application.yml`, the status script, the logback config and the stores into
-  podman's secret store and restarts the unit. Files earlier releases wrote
-  under `podman.base-dir` (`<name>-application.yml`, `<name>-status`,
-  `<name>-logback-spring.xml`) stay until you delete them; the first holds the
-  status password in clear. Delete the files and the key.
-- **The connector now runs as `1000:0`.** The first `deploy` rolls the pods,
-  recreates the compose service and restarts the podman unit. Check that
-  mounted store files and jars are readable by that identity.
+- **A `<name>-application.yml`, `<name>-status` or `<name>-logback-spring.xml`
+  file under `podman.base-dir`.** `deploy` reads nothing from `podman.base-dir`;
+  a file there holds the status password in clear: delete it.
+- **A ConfigMap named `<name>-config` on kubernetes.** The tool writes
+  `<name>-config` as a Secret and does not know a ConfigMap of that name:
+  `remove` leaves it, and the namespace gate lists it as an occupant. Delete it
+  with `kubectl -n <namespace> delete configmap <name>-config`.

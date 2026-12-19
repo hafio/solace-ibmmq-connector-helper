@@ -174,9 +174,18 @@ func TestDeployPodmanRootlessLinger(t *testing.T) {
 					t.Errorf("call %d %v env = %v, want the session %v", i, call.Argv, call.Env, derivedSession)
 				}
 			}
-			// Linger is settled after the preflight and before the first secret.
-			if c.r.fake.Calls()[0].Name() != "podman" || c.r.fake.Calls()[1].Name() != "loginctl" {
-				t.Errorf("want preflight then the linger probe, got %+v", c.r.fake.Calls())
+			// Linger is settled after the preflight and before the first secret is created.
+			calls := c.r.fake.Calls()
+			if calls[0].Name() != "podman" {
+				t.Errorf("want the preflight first, got %+v", calls)
+			}
+			for i, call := range calls {
+				if call.Name() == "loginctl" {
+					break
+				}
+				if call.HasTokens("secret", "create") {
+					t.Errorf("call %d %v creates a secret before the linger probe", i, call.Argv)
+				}
 			}
 		})
 	}
@@ -376,4 +385,91 @@ func TestPodmanScopeRefusals(t *testing.T) {
 			t.Errorf("validate: exit=%d, want 1 naming the directory:\n%s", code, stderr)
 		}
 	})
+}
+
+// lingerRedeploy deploys podman once on a Linux host that lingers, then edits the unit so a
+// second deploy has a change to ask about, with the unit running. The second deploy runs on a
+// host whose user does not linger (linger "no"); probes answers loginctl and the id maps and
+// the podman fake answers everything else. It returns the recording runner of the second
+// deploy, its exit code, stderr and what the question asked.
+func lingerRedeploy(t *testing.T, terminal bool, input string, extra ...string) (f *runnertest.Fake, code int, stderr, asked string, unitPath string) {
+	t.Helper()
+	home := t.TempDir()
+	a := testApp(nil)
+	useHost(&a, linuxHost(home, nil))
+	dir := t.TempDir()
+	filetest.Write(t, dir, "env.yaml", sharedEnv+podmanEnv())
+	filetest.Write(t, dir, "10.yaml", validWF)
+	envPath := filepath.Join(dir, "env.yaml")
+	first := newProbe(&probeFake{})
+	if c := dispatch([]string{"deploy", "--platform", "podman", "-e", envPath}, a.withRunner(first.fake)); c != 0 {
+		t.Fatalf("first deploy exit=%d", c)
+	}
+	unitPath = filepath.Join(home, ".config", "containers", "systemd", "solmq-conn.container")
+	if err := os.WriteFile(unitPath, []byte("[Container]\nImage=old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	probes := &probeFake{linger: "no"}
+	pf := newPodmanFake(&podmanFake{stored: map[string]string{}, state: "active"})
+	podmanScript := pf.script()
+	f = &runnertest.Fake{NoAttach: true, Script: func(n int, c runnertest.Call) runnertest.Reply {
+		j := strings.Join(c.Argv, " ")
+		if c.Argv[0] == "loginctl" || strings.Contains(j, "UIDMap") {
+			return probes.answer(n, c)
+		}
+		return podmanScript(n, c)
+	}}
+	b := testApp(nil)
+	useHost(&b, linuxHost(home, nil))
+	out := withPrompter(&b, terminal, input)
+	args := append([]string{"deploy", "--platform", "podman", "-e", envPath}, extra...)
+	stderr = capturetest.Stderr(t, func() { code = dispatch(args, b.withRunner(f)) })
+	return f, code, stderr, out.String(), unitPath
+}
+
+// The deploy question comes before linger: a declined deploy enables no linger and writes
+// nothing, and a yes enables it before the unit is written, secrets stored or anything
+// reloaded.
+func TestDeployPodmanLingerIsEnabledOnlyAfterTheQuestionIsAnswered(t *testing.T) {
+	f, code, stderr, asked, unitPath := lingerRedeploy(t, true, "n\n")
+	if code != 0 || asked == "" {
+		t.Fatalf("declined: exit=%d, asked %q:\n%s", code, asked, stderr)
+	}
+	for _, prefix := range [][]string{{"loginctl", "enable-linger"}, {"podman", "secret", "create"}, {"systemctl", "--user", "daemon-reload"}} {
+		if slices.ContainsFunc(f.Calls(), func(c runnertest.Call) bool { return c.HasPrefix(prefix...) }) {
+			t.Errorf("a declined deploy ran %v:\n%s", prefix, f.Dump())
+		}
+	}
+	if b, _ := os.ReadFile(unitPath); string(b) != "[Container]\nImage=old\n" {
+		t.Errorf("a declined deploy must leave the unit as it was, got:\n%s", b)
+	}
+
+	f, code, stderr, asked, _ = lingerRedeploy(t, true, "y\n")
+	if code != 0 || asked == "" {
+		t.Fatalf("approved: exit=%d, asked %q:\n%s", code, asked, stderr)
+	}
+	calls := f.Calls()
+	idx := func(prefix ...string) int {
+		return slices.IndexFunc(calls, func(c runnertest.Call) bool { return c.HasPrefix(prefix...) })
+	}
+	enable, reload, create := idx("loginctl", "enable-linger"), idx("systemctl", "--user", "daemon-reload"), idx("podman", "secret", "create")
+	if enable < 0 || reload < 0 || create < 0 || enable > reload || enable > create {
+		t.Errorf("linger must be enabled (%d) before the unit is loaded (%d) and the secrets stored (%d):\n%s", enable, reload, create, f.Dump())
+	}
+}
+
+// A refused enable-linger after a yes still stops the deploy before anything is written.
+func TestDeployPodmanLingerRefusedAfterTheQuestionStopsBeforeAnyWrite(t *testing.T) {
+	// Not reachable through lingerRedeploy's healthy enable, so the refusal is scripted here.
+	home := t.TempDir()
+	a := testApp(nil)
+	useHost(&a, linuxHost(home, nil))
+	p := newProbe(&probeFake{linger: "no", enableErr: errors.New("exit status 1")})
+	code, stderr := runPodmanVerb(t, "deploy", podmanEnv(), a.withRunner(p.fake))
+	if code != 1 || !strings.Contains(stderr, "sudo loginctl enable-linger alice") {
+		t.Fatalf("exit=%d, want 1 naming the administrator form:\n%s", code, stderr)
+	}
+	if unitWritten(filepath.Join(home, ".config", "containers", "systemd")) || p.ran("podman", "secret", "create") {
+		t.Errorf("nothing may be written once linger is refused:\n%s", p.fake.Dump())
+	}
 }

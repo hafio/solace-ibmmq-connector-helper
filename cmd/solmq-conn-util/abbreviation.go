@@ -26,10 +26,16 @@ type abbrevRow struct {
 // abbrevTable emits one markdown table, rows sorted by the abbreviation. Sorted
 // rather than left in model order on purpose: model order is what commands.md
 // renders, and a lookup page is only useful keyed by the word being looked up.
-// Aliases are unique across the model, so the ordering is total and the output
-// byte-stable.
+// Aliases are unique across the model but for a flag's short spelling, which two flags may
+// share, so the ordering falls back to the row's cells and the output stays byte-stable.
 func abbrevTable(add func(string), header []string, rows []abbrevRow) {
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Short < rows[j].Short })
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Short != rows[j].Short {
+			return rows[i].Short < rows[j].Short
+		}
+		// A short spelling shared by two flags (-f): the first cell, the flag's long form, orders them.
+		return strings.Join(rows[i].Cells, "|") < strings.Join(rows[j].Cells, "|")
+	})
 
 	seps := make([]string, 0, len(header))
 	for _, h := range header {

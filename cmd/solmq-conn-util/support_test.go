@@ -22,10 +22,10 @@ var supportNoticeDocs = []string{
 	"docs/configuration.md",
 	"docs/operations.md",
 	"docs/troubleshooting.md",
-	"docs/migration.md",
 	"docs/DESIGN.md",
 	"docs/DEVELOPMENT.md",
 	"docs/parity.md",
+	"docs/test.md",
 }
 
 const supportNoticePagePath = "../../solmq-conn-util-generator.html"

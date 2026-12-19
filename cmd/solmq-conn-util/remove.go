@@ -1,12 +1,15 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
 	"github.com/hafio/go-deploy-utility/containerart/compose"
 	"github.com/hafio/go-deploy-utility/containercli"
+	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/kube"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/gen"
@@ -83,7 +86,7 @@ func removeKubernetes(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 		return o.a.failUsage(o.action+" "+tgtKubernetes, merr)
 	}
 	out := o.a.capture()
-	kc, cerr := newKube(r, k, out)
+	kc, cerr := o.a.kubeClient(k, out)
 	if cerr != nil {
 		return o.a.fail(o.action+" "+tgtKubernetes, cerr)
 	}
@@ -96,6 +99,13 @@ func removeKubernetes(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 	}
 	// The set holds no Namespace and no CustomResourceDefinition, which Delete refuses.
 	_, rerr := kc.Delete(bg(), []byte(manifest), kube.DeleteOptions{})
+	if errors.Is(rerr, gdurunner.ErrTimedOut) {
+		// The bound ran out: the deletion goes on in the cluster, so the namespace is kept
+		// without a question and nothing more is deleted. Remove again finishes the job.
+		o.a.deletionContinues()
+		o.a.progress().Warn("namespace %s kept: a delete was still in progress", set.Namespace)
+		return o.a.closeFailed(o.action + " " + tgtKubernetes)
+	}
 	if rerr != nil {
 		// A failed teardown leaves the namespace alone: whatever did not come
 		// down is still in there.
@@ -104,9 +114,23 @@ func removeKubernetes(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 	// The namespace offer follows the delete; its rows say what became of the namespace and
 	// the closing line is the command's.
 	if code := removeNamespace(kc, o, k, set.Objects); code != 0 {
-		return code
+		return o.a.closeFailed(o.action + " " + tgtKubernetes)
 	}
 	return o.a.finish(o.action+" "+tgtKubernetes, nil)
+}
+
+// deletionContinues says that a delete's bound ran out: kubectl stopped waiting
+// (kube.DefaultDeleteTimeout), and the deletion it asked for goes on in the cluster.
+func (a *app) deletionContinues() {
+	a.progress().Fail("the deletion was asked for and goes on in the cluster: kubectl stopped waiting after %ds\n"+
+		"run remove again to see whether it has finished", int(kube.DefaultDeleteTimeout.Seconds()))
+}
+
+// closeFailed is the closing line of a command whose cause is already on the screen as rows:
+// "[fail] <what>", exit 1.
+func (a *app) closeFailed(what string) int {
+	a.progress().Fail("%s", what)
+	return exitcode.Failure
 }
 
 // removeDocker takes the compose project down with a file naming only the
@@ -128,6 +152,9 @@ func removeDocker(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 		return code
 	}
 	_, rerr := dc.ComposeDown(bg(), containercli.ComposeOptions{File: file, Project: d.ProjectName, Dir: envDirOf(o.envPath)})
+	if rerr == nil {
+		rerr = containerGone(dc, d.Name)
+	}
 	return o.a.finish(o.action+" "+tgtDocker, rerr)
 }
 
@@ -136,9 +163,13 @@ func removeDocker(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 // plus those the deployed unit names, read before the unit is deleted
 // (gen.PodmanRemoveSecrets). It reads podman.name, podman.rootful (which manager
 // and quadlet directory) and, when stated, the credentials, logging.syslog and
-// tls.stores. The secrets go last, after the unit that mounted them is gone;
-// podman ignores a name that is not in its store. Leaving credential or key
-// material behind is worth reporting even when the teardown itself succeeded.
+// tls.stores. A remove can be repeated: the unit's load state is read first, and a
+// unit that is not found is never stopped: its file, if one is on disk, is removed and
+// systemd reloaded. The secrets go
+// last, only after the unit is gone and the engine confirms the container is gone;
+// with no unit file they are the ones env.yaml derives, and podman ignores a name
+// that is not in its store. Leaving credential or key material behind is worth
+// reporting even when the teardown itself succeeded.
 func removePodman(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 	p := e.Podman
 	// The refusals from the rootless rule and the quadlet directory exit 2, a
@@ -163,16 +194,60 @@ func removePodman(o actionOpts, e *spec.Env, r gdurunner.Runner) int {
 	if code, ok := o.a.preflight(o.action, validate.PlatformPodman, nil, ec, nil); !ok {
 		return code
 	}
+	s := o.a.progress()
 	unitFile := podmangen.UnitFilename(p.Name)
-	unit := ""
+	service := gen.PodmanServiceName(p.Name)
+	unit, onDisk := "", true
 	if b, err := os.ReadFile(filepath.Join(sc.Dir, unitFile)); err == nil {
 		unit = string(b)
+	} else if errors.Is(err, fs.ErrNotExist) {
+		onDisk = false
 	}
-	names := gen.PodmanRemoveSecrets(e, unit)
-	rerr := runner.PodmanRemove(bg(), sd, sc.Dir, []string{gen.PodmanServiceName(p.Name)}, []string{unitFile})
-	_, serr2 := pc.RemoveSecrets(bg(), names...)
-	if rerr == nil {
-		rerr = serr2
+	state, _, lerr := sd.LoadState(bg(), service)
+	if lerr != nil {
+		return o.a.finish(o.action+" "+tgtPodman, lerr)
 	}
-	return o.a.finish(o.action+" "+tgtPodman, rerr)
+	switch {
+	case state == unitNotFound && onDisk:
+		// systemd does not know the unit, so there is nothing to stop; the file is removed and
+		// the generator reloaded so systemd forgets it too.
+		s.Info("%s is not loaded; nothing to stop", service)
+		if err := os.Remove(filepath.Join(sc.Dir, unitFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return o.a.finish(o.action+" "+tgtPodman, fmt.Errorf("removing unit %s: %w", unitFile, err))
+		}
+		if _, err := sd.DaemonReload(bg()); err != nil {
+			return o.a.finish(o.action+" "+tgtPodman, fmt.Errorf("systemctl daemon-reload: %w", err))
+		}
+	case state == unitNotFound:
+		s.Info("%s is not installed; nothing to stop", service)
+	default:
+		if rerr := runner.PodmanRemove(bg(), sd, sc.Dir, []string{service}, []string{unitFile}); rerr != nil {
+			// The unit is not confirmed gone, so no secret it mounts is removed.
+			return o.a.finish(o.action+" "+tgtPodman, rerr)
+		}
+	}
+	if gerr := containerGone(ec, p.Name); gerr != nil {
+		return o.a.finish(o.action+" "+tgtPodman, gerr)
+	}
+	if !onDisk {
+		s.Info("no unit file; removing the secrets the env file names")
+	}
+	_, serr2 := pc.RemoveSecrets(bg(), gen.PodmanRemoveSecrets(e, unit)...)
+	return o.a.finish(o.action+" "+tgtPodman, serr2)
+}
+
+// unitNotFound is the LoadState of a unit systemd has no file for.
+const unitNotFound = "not-found"
+
+// containerGone asks the engine whether the container name is gone after a remove: nil when
+// it is, an error that says what to do when it is still there or the engine cannot say.
+func containerGone(c *containercli.Client, name string) error {
+	_, _, err := c.With(nil, nil).Inspect(bg(), name)
+	switch {
+	case err == nil:
+		return fmt.Errorf("container %s is still there after the remove; remove it with the engine (rm -f %s), then run remove again", name, name)
+	case errors.Is(err, gdurunner.ErrNotFound):
+		return nil
+	}
+	return fmt.Errorf("could not check that container %s is gone: %w", name, err)
 }

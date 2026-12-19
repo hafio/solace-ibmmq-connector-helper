@@ -77,7 +77,7 @@ func TestParseEnvUnknownKeyRefused(t *testing.T) {
 	}
 	for _, want := range []string{
 		"env.yaml: ", "the key bogus-key is not one this tool reads here",
-		"docs/configuration.md", "docs/migration.md",
+		"docs/configuration.md",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q should contain %q", err, want)
@@ -96,7 +96,7 @@ func TestParseEnvWrongScalarTypeErrors(t *testing.T) {
 	if !strings.Contains(err.Error(), "line 2: management.port takes a number") || !strings.HasPrefix(err.Error(), "env.yaml: ") {
 		t.Errorf("error should name the key and the kind it takes: %v", err)
 	}
-	if strings.Contains(err.Error(), "docs/migration.md") {
+	if strings.Contains(err.Error(), "A key this tool does not read") {
 		t.Errorf("a type error is not an unknown key: %v", err)
 	}
 }
@@ -333,9 +333,9 @@ func TestParseEnvRefusesRetiredKeys(t *testing.T) {
 		{"tls.keystore", "tls:\n  keystore:\n    file: k.jks\n", "tls.keystore is not a key"},
 		{"tls.stores.<n>.file", "tls:\n  stores:\n    mq-ca:\n      file: t.jks\n", "tls.stores.mq-ca.file is not a store key"},
 		{"tls.stores.<n>.type", "tls:\n  stores:\n    mq-ca:\n      type: JKS\n", "tls.stores.mq-ca.type is not a store key"},
-		// The download image is a registry/name/tag block now: the old one-string
-		// form fails loud, told it is a block (TestParseEnvWordsAStringNowABlock).
-		{"kubernetes.libs.download.image as one string", "kubernetes:\n  libs:\n    download:\n      image: busybox:1.37\n", "line 4: kubernetes.libs.download.image is a block in this release"},
+		// The download image is a registry/name/tag block: a one-string form fails loud,
+		// told it is a block (TestParseEnvWordsAStringNowABlock).
+		{"kubernetes.libs.download.image as one string", "kubernetes:\n  libs:\n    download:\n      image: busybox:1.37\n", "line 4: kubernetes.libs.download.image is a block with the keys"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, err := ParseEnv([]byte(c.doc))
@@ -346,19 +346,19 @@ func TestParseEnvRefusesRetiredKeys(t *testing.T) {
 	}
 }
 
-// TestParseEnvWordsAStringNowABlock pins the error for a key this release
-// turned from one string into a block, written the old way: the key's path, the
-// block's keys and the pointer to docs/migration.md, never the Go type the
+// TestParseEnvWordsAStringNowABlock pins the error for a block key written as one
+// string: the key's path, the block's keys and the pointer to docs/configuration.md,
+// never the Go type the
 // decoder names nor the value as written -- through an alias too, and beside an
 // unknown key, which keeps its own words and the remedy. A type error on any
 // other key is worded by its key and kind (TestParseEnvWordsATypeError).
 func TestParseEnvWordsAStringNowABlock(t *testing.T) {
-	const want = "line 4: kubernetes.libs.download.image is a block in this release, with the keys registry, name and tag, " +
-		"each on a line of its own under it: docs/migration.md shows the old one-string form and the new"
+	const want = "line 4: kubernetes.libs.download.image is a block with the keys registry, name and tag, " +
+		"each on a line of its own under it: docs/configuration.md shows the form"
 	for _, c := range []struct{ name, doc, want string }{
 		{"one string", "kubernetes:\n  libs:\n    download:\n      image: registry.internal/tools/busybox:1.37\n", want},
 		{"short string", "kubernetes:\n  libs:\n    download:\n      image: bb\n", want},
-		{"through an alias", "timezone: &img busybox:1.37\nkubernetes:\n  libs:\n    download:\n      image: *img\n", "line 1: kubernetes.libs.download.image is a block in this release"},
+		{"through an alias", "timezone: &img busybox:1.37\nkubernetes:\n  libs:\n    download:\n      image: *img\n", "line 1: kubernetes.libs.download.image is a block with the keys"},
 	} {
 		_, err := ParseEnv([]byte(c.doc))
 		if err == nil || !strings.Contains(err.Error(), c.want) {

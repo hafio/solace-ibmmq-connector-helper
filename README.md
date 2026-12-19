@@ -59,8 +59,9 @@ The full walkthrough is [docs/getting-started.md](docs/getting-started.md).
 | `version`, `help` | `ver` | |
 
 The platform comes from `--platform`, or from `env.yaml` when it has exactly one
-platform section. Scripts and CI must pass `--platform`: every prompt refuses to
-block when stdin is not a terminal.
+platform section. Scripts and CI must pass `--platform`, and `--no-prompt` or
+`--install` where a command asks a question: every prompt refuses to block when
+stdin is not a terminal.
 
 ## Documentation
 
@@ -68,12 +69,10 @@ block when stdin is not a terminal.
   validate, deploy, check, tear down.
 - [docs/configuration.md](docs/configuration.md): every `env.yaml` and
   workflow key.
-- [docs/migration.md](docs/migration.md): moving an `env.yaml` from the
-  previous release, key by key.
 - [docs/operations.md](docs/operations.md): every verb, flag, exit code and
   what gets generated.
-- [docs/troubleshooting.md](docs/troubleshooting.md): known pitfalls and
-  upgrade notes.
+- [docs/troubleshooting.md](docs/troubleshooting.md): known pitfalls and what
+  to do about them.
 - [docs/commands.md](docs/commands.md) and
   [docs/abbreviation.md](docs/abbreviation.md): the generated command reference
   and every short spelling.

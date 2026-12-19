@@ -70,8 +70,8 @@ folder for you.
 
 **Workflow ids follow byte order.** Files are numbered in the order `LC_ALL=C
 ls` lists them, so the ids are identical on every machine. A UTF-8 locale can
-order punctuation differently. Earlier releases sorted numerically, which is why
-an unpadded folder renumbers on upgrade.
+order punctuation differently. A folder of unpadded names orders `w10` before
+`w2`, so pad the numbers (`w02`, `w10`).
 
 **Solace topic sources are an error, not a warning.** The connector's Solace
 consumer binds to an endpoint. A topic source generates, deploys and starts
@@ -88,10 +88,9 @@ key beginning `transform` outside a workflow file's top level is therefore an
 error.
 
 **`env.yaml` is decoded strictly.** A key the tool does not read is an error
-naming it, so a typo, or a key a release renamed, fails the load instead of
+naming it, so a typo or a misplaced key fails the load instead of
 being dropped while the file says otherwise. No key is kept only to refuse it
-by name: a retired key is an unknown key like any other, and
-[migration.md](migration.md) lists them. The blocks of connector properties
+by name: a key the tool does not take is an unknown key like any other. The blocks of connector properties
 (`connections.<name>.solace`, `.mq`, `leaderElection.session`) are the
 exception, since the connector owns that vocabulary. The keys shared with
 `solace-util` are the shared module's typed blocks: the tool fills their
@@ -116,8 +115,9 @@ is in common use; `dk` and `pm` are this tool's own, which is why the docs list
 them.
 
 **Prompts never block a non-TTY.** The platform menu, the `status` install
-confirmation, the `remove` confirmation and an interactive `cli` session all fail
-immediately when stdin is not a terminal, naming the flag that replaces them.
+confirmation, the `deploy` question about restarting a running docker or podman
+service, the `remove` confirmation, the `generate -o` question about replacing a
+file and an interactive `cli` session all fail immediately when stdin is not a terminal, naming the flag that replaces them.
 A CI job that hangs on a hidden prompt is worse than one that fails with a
 message. One prompter from the shared `confirm` package serves every question in
 a run, so it holds the run's single stdin reader and the `cli` terminal check
@@ -138,7 +138,9 @@ failed, or the live system said no. Once a session or command runs
 inside the instance, its own status is passed back. The engines overload that
 status: `kubectl exec` reports an unreachable pod and a failing command with the
 same code, and docker adds 125, 126 and 127. `cli` does not guess between them;
-the engine's stderr says which it was.
+the engine's stderr says which it was. A `[fail]` row in `status` or in a
+`validate` host check is exit 1, and so is a question that needs an answer when
+there is no terminal; the shared contract is in [parity.md](parity.md).
 
 **The connector container is always named `connector`.** Every kubernetes `exec`
 and `logs` argv names it with `-c`, built from the constant, never from
@@ -149,7 +151,7 @@ podman default `name` to the same word.
 
 **One instance resolver.** `status`, `logs` and `cli` share
 `cmd/solmq-conn-util/instances.go` for platform and namespace resolution, the
-safe-token checks, command parsing and discovery. A debugging set of verbs that
+safe-token checks and discovery. A debugging set of verbs that
 disagreed about which instance they meant would be worse than any one alone.
 Because the container name is a constant, naming an instance costs no extra
 query.
@@ -170,14 +172,14 @@ refuses), never split again. A refusal names the key the entry came from (`docke
 build every command line and run it. A `cli` key takes any single program, a bare name
 or an absolute path with no whitespace, shell or control character and no leading `-`;
 it is run directly and the client says so once when it is not the standard one. A
-privilege-escalation wrapper is still refused, and a refusal is a usage error (exit 2).
+privilege-escalation wrapper is refused, and a refusal is a usage error (exit 2).
 A program that is not on `PATH` reads `x: not found on PATH`.
 
 **Authority lives with whoever runs the command.** There is no flag that approves a
 program: any program is taken, and the tool says aloud when it is not the standard
 one, so nothing hides. A privilege-escalation wrapper such as `sudo` is refused, in
 the file as anywhere: elevate the tool (`sudo solmq-conn-util ...`), not the commands
-it issues. `env.yaml` is still
+it issues. `env.yaml` is
 executable configuration: its command line runs with your privileges, and its
 context decides where, so review it like a Makefile. `generate` is the dry run.
 
@@ -213,10 +215,10 @@ is accepted there and ignored, as on every platform a command takes it on.
 
 **The namespace is never in the manifest `remove` deletes, and the deploy creates
 it only when it is absent.** Deleting a Namespace cascades. A namespace holding
-anything the release does not own is never removed, on any path, with or without
+anything the deployment does not own is never removed, on any path, with or without
 `--delete-namespace`. The gate (`kube/nsgate`) runs after a successful remove in a fixed
 order: cluster namespaces are protected; the listing and the occupants (this
-release's objects are passed by kind and name, with what they own); then the
+deployment's objects are passed by kind and name, with what they own); then the
 permission to delete namespaces, probed before anyone is asked; then, on a
 terminal, a yes and then the typed namespace name, because consenting to a
 deployment's removal is not consenting to the namespace's (`--no-prompt` alone
@@ -225,7 +227,7 @@ delete. Nothing in the gate fails the remove, which has already succeeded: a
 refusal, a listing that cannot be read, an occupant, a declined question, no
 terminal to ask on (`--no-prompt --delete-namespace` answers it) and a failed
 delete each keep the namespace with one `[warn]` row and exit 0. The deploy manifest
-carries no Namespace document either (`generate` still does, for a manual apply):
+carries no Namespace document either (`generate` emits one, for a manual apply):
 the namespace is read, and only an absent one is created, on its own, when this
 identity may.
 
@@ -234,7 +236,7 @@ identity may.
 runs neither the shared module's check nor the tool's own rules, reads no
 workflow and renders nothing; it derives the objects `deploy` builds from the
 keys the file states (`gen.KubernetesRemoveSet`, `gen.PodmanRemoveSecrets`,
-`dockergen.Teardown`) and hands kubectl their kinds and names alone
+`compose.Teardown`) and hands kubectl their kinds and names alone
 (`deploy.Refs`, written by the module's `kubernetes.Manifest.Refs`). A part the file leaves out is left out, never an error, so
 a file other than the one used to deploy removes what that file names, and the
 permission probes ask only for the kinds in the set. `--ignore-not-found`
@@ -260,16 +262,17 @@ command succeeds, a timeout or failed rollout is exit 1.
 
 **Everything is named after `kubernetes.name`.** `<name>-config`,
 `<name>-credentials`, `<name>-stores`, `<name>-image-pull`, `<name>-libs`. A
-Deployment name is unique in its namespace, so these are too. Earlier releases
-let each object take its own name, and two instances given the same one shared
-it: each deploy overwrote the other's credentials, either `remove` deleted them
-for both, and a shared libs claim made `remove` hang on `pvc-protection`. A
+Deployment name is unique in its namespace, so these are too. Because each is
+named after `kubernetes.name`, two instances in one namespace never share an object.
+A shared credentials Secret would be overwritten by each deploy and deleted by
+either `remove`, and a shared libs claim would make `remove` hang on
+`pvc-protection`. A
 PersistentVolume is cluster-scoped, so its name also carries the namespace.
 `spec.CreatedNames` lists them by kind and name (Deployment, Service, each Secret
 -- the config Secret included -- the claim), the list that `validate` holds to 63 characters;
 `gen.KubernetesRemoveSet` is the ones the env file makes, the list `remove`
 deletes and passes to the namespace gate as its own, so another kind of object
-that merely shares a name, or one of ours the file no longer names, still keeps
+that merely shares a name, or one of ours the file does not name, still keeps
 the namespace.
 
 **Liveness and readiness are different checks.** Liveness is a `tcpSocket` probe
@@ -362,7 +365,7 @@ something changed and leaves an unchanged container alone, and `deploy` always
 runs a plain `up -d` and lets compose decide. Before `up` it lists the running
 containers (`ps --filter status=running`, matched by exact name in Go) and, for a
 running one, reads that label off `container inspect`: a different label, a
-missing one (a container an earlier build created) or a failed inspect counts as
+missing one or a failed inspect counts as
 changed, and `deploy` asks first. A listing that cannot be read is an error, exit
 1, since the deploy could not say whether it would restart a running service. The
 digest holds the status account's password, which is derived from the credentials
@@ -445,10 +448,12 @@ A key could only name a directory systemd ignores or the account cannot write.
 `XDG_RUNTIME_DIR` and the bus address, which `systemctl --user` and `loginctl`
 need. `runner.ResolveQuadletScope` has `rootless.UserSession` derive what is
 missing (and refuse a runtime directory that does not exist, exit 1), and the scope
-carries the result as `Cmd.Env` for those calls alone: nothing is set
+carries the result as `Env` for those calls alone: nothing is set
 process-wide, and podman's own calls never carry it. Without linger the user's
 manager stops at logout and starts nothing at boot, so a rootless deploy asks
-logind (`systemd.ShowLinger`) after the preflight and before any write, and turns
+logind (`systemd.ShowLinger`) after the redeploy question and before any write
+(a declined deploy changes nothing; when nothing changed and the unit is running,
+nothing is enabled or written), and turns
 it on for the user's own account (`systemd.EnableLinger`, which needs no
 privilege). A refusal ends the deploy with the `sudo loginctl enable-linger <user>`
 an administrator runs. `validate` changes nothing, so a user that does not linger
@@ -456,8 +461,11 @@ is a host error there.
 
 **`restart` takes systemd's words.** The value lands in the unit as `Restart=`.
 systemd never restarts a unit you stopped, so its `always` is what compose's
-`unless-stopped` means; `unless-stopped` itself is an error on podman, since
-systemd would ignore it and never restart the connector.
+`unless-stopped` means, and a stopped unit stays stopped until the next boot;
+`unless-stopped` itself is an error on podman, since systemd would ignore it and
+never restart the connector. Docker's `always` differs: it starts a stopped
+container again when the docker daemon or the host restarts, and only
+`docker.restart: unless-stopped` keeps it stopped.
 
 **Restart counts come from systemd.** Under quadlet a restart recreates the
 container, so podman's own `RestartCount` reads 0 forever. `status` asks
@@ -572,14 +580,13 @@ session against.
 **Stores are named and selected per connection.** Each connection picks its own
 `truststore:` and `keystore:`, so Solace and MQ can trust different CAs and
 present different certificates, and several queue managers can each have their
-own. Earlier releases had one `tls.truststore` and `tls.keystore` for the whole
-instance; those keys are now an error naming the replacement. A store no
+own; there is no single `tls.truststore` or `tls.keystore` for the whole
+instance, and those keys are an error. A store no
 connection selects is neither mounted nor built.
 
-**The tool writes no certificate-validation policy.** Earlier releases wrote
-`SSL_VALIDATE_CERTIFICATE: true` on every `tcps://` connection with a truststore
-and dropped a connection's own `false`. Now the Solace API's default (validate)
-applies unless the connection's `api-properties` say otherwise, and every
+**The tool writes no certificate-validation policy.** It writes no
+`SSL_VALIDATE_CERTIFICATE` on a `tcps://` connection and keeps a connection's
+own `false`. The Solace API's default (validate) applies unless the connection's `api-properties` say otherwise, and every
 command warns when one turns it off.
 
 **Solace `api-properties` keys are compared without regard to letter case.**
@@ -701,8 +708,8 @@ CPU-limited container.
 cost four actuator calls and a JVM start per instance, and only the details
 level renders them. The CLI passes `--details` to the script only at that
 level, so a basic run makes three calls. The trade is that basic-level JSON
-carries none of those four fields. A script deployed by an older release
-ignores the argument and prints everything, so either pairing still works.
+carries none of those four fields. A script that does not take the argument
+prints everything, so either pairing still works.
 
 **One exec per instance.** The run checks for the script and runs it in one
 exec, with the path and arguments as positional parameters rather than shell
@@ -721,12 +728,13 @@ the instance's own status first; Spring Boot 4 (connector 3.x) sorts every key,
 so the status comes last. The script finds the instance's own status either way,
 never a component's.
 
-**Degraded queries are notes, not exit codes.** `status` exits 1 when an
-instance could not be reached or run, when the run could not start, or when a
-running workflow is not connected. A standby, a crash loop or a missing metrics
-API are answers, printed in the report. The connection case is the one answer
-that fails the run: a monitor needs it from the exit code alone, and it fails
-only on a status that is present and not `UP`, never on a missing one. A
+**The exit code follows the rows.** `status` exits 1 on any `[fail]` row: an
+instance that could not be reached or run, a crash loop, a stopped or unhealthy
+container, a deployment with no ready replica, a health of `DOWN`, a running
+workflow that is not connected, or a run that could not start. `[warn]` rows
+never fail the run, and a standby carries no tag. A monitor needs the connection
+case from the exit code alone, and it fails only on a status that is present and
+not `UP`, never on a missing one. A
 component that cannot be checked becomes a `status:` line in the same idiom the
 in-container script uses.
 
@@ -755,7 +763,7 @@ call to `/actuator/health`, because an empty answer already fails it.
 **`--raw` keeps the document, not a second fetch.** The script already sends
 the health document for the connection verdict, so `status --raw` prints that
 same document. Without the flag the CLI drops it, so the report and its JSON
-stay the size they were.
+stay small.
 
 **An instance that cannot answer still gets a block**, with the failure under
 the container facts that explain it. The crash-looping instance is the one you
@@ -868,16 +876,14 @@ printed. This module calls the clients through the `runner.Runner` it hands in. 
 read back from the engine are held to `containercli.ValidName` before they can reach an
 argv.
 
-- **Combined** is what each helper that reports output uses: stdout and stderr merged
-  in arrival order, returned even when the command fails.
-- **Split** is what `runParsed` uses for every helper that parses output (the JSON
-  readers, `KubernetesTop`, `EngineList`, `EngineStats`, `SystemctlNRestarts`, the
-  podman version, id-map and image-command reads, and `systemctl is-active`'s state), because a platform CLI writes warnings to
-  stderr whenever it likes (OpenShift greets `oc get` with a deprecation notice), and
-  merged into stdout that line lands in front of the JSON. A failure carries both
-  streams, trimmed, so the message is no less useful. `RunStatusScript` still
-  captures combined: it reads its absent marker line by line, so an extra line does
-  no harm, and it wants the script's stderr advisories.
+- **Capture** is the module's: `runner.Combined` returns stdout and stderr merged in
+  arrival order, even when the command fails, and `runner.Split` keeps them apart, so
+  a platform CLI that writes a warning to stderr whenever it likes (OpenShift greets
+  `oc get` with a deprecation notice) cannot land that line in front of the JSON a
+  client parses. The module's `kube`, `containercli`, `podman` and `systemd` clients
+  choose between them per read. `RunStatusScript` reads the script's output combined,
+  from a capture given to its target as both writers: it reads its absent marker line
+  by line, so an extra line does no harm, and it wants the script's stderr advisories.
 - **`logs`** calls `Run` with the process's own stdout and stderr, so output arrives
   while the command runs and `logs > app.log` captures the log and leaves the platform
   CLI's diagnostics on the terminal. Under `--follow` the operator's Ctrl-C cancels the
@@ -902,9 +908,9 @@ argv.
   setting instead of reading the process; `LiveScopeEnv` is the production value.
   `cmd/solmq-conn-util` reaches it, the subid files and the user's name through the
   `host` field of `app` (`hostFacts`), so a test supplies its own euid and files and
-  passes the same as root or off Linux. `QuadletScope.WithEnv` attaches the session to
-  each `systemctl --user` and `loginctl` command as `Cmd.Env`; the runner allows an
-  environment on any command.
+  passes the same as root or off Linux. `QuadletScope.Env` carries the session; it goes
+  to the systemd, podman and containercli clients as their `Env`, never into this
+  process's environment.
 - **Contexts.** Every helper in `internal/runner` takes a `context.Context` first.
   `cmd/solmq-conn-util` passes `bg()` (`context.Background()`) at every helper call,
   so Ctrl-C keeps its default effect everywhere except `logs --follow`. A context that
@@ -918,14 +924,14 @@ caller, which shows it as it happens and ends with `[ ok ] <action> <platform>` 
 
 ## 13. Open questions against the 3.2.4 reference
 
-The owner's configuration reference was re-verified against the `3.2.4` jar.
-Where it disagrees with what the tool does and the difference is not proven, the
-tool is unchanged and the question is recorded here.
+Where the owner's configuration reference for the `3.2.4` jar disagrees with what
+the tool does and the difference is not proven, the tool follows the images and
+the question is recorded here.
 
-**`transform.enabled` is the operator's to write.** Confirmed on 2026-12-13
-against the images `solace/solace-pubsub-connector-ibmmq` 2.14.1, 3.1.0, 3.2.0,
-3.2.4 and 3.3.0: each ships `solace.connector.default.workflow.transform.enabled:
-false` in `/app/resources/application.yml`, commented "[INTERNAL] For backwards
+**`transform.enabled` is the operator's to write.** The images
+`solace/solace-pubsub-connector-ibmmq` 2.14.1, 3.1.0, 3.2.0, 3.2.4 and 3.3.0 each
+ship `solace.connector.default.workflow.transform.enabled: false` in
+`/app/resources/application.yml`, commented "[INTERNAL] For backwards
 compatibility with legacy transforms". Each `application-solaceCloud.yml` sets it
 to `true`, to override the override in `application.yml`. The tool writes the
 `transform:` block verbatim, so a block without `enabled: true` is not applied
@@ -933,23 +939,18 @@ outside that profile. The tool does not add the
 key. `validate` warns when a block has expressions or a payload content-type and
 no `enabled: true`, and stays quiet for `enabled: false`, a legal state.
 
-**Resolved: workflow cap.** Counting lines containing `input-bindings` in
-`/app/resources/application.yml` of each image gave 21 for 2.14.1, 20 for 3.1.0
-and 100 for 3.2.0, 3.2.4 and 3.3.0. The cap is therefore 20 before release 3.2
-and 100 from 3.2. The 2.14.1 count of 21 was not broken down and is held to 20,
-as before. A tag naming no release (a digest, `latest`, empty, no image) leaves
-the count unchecked. Owner decision, 2026-12-13: do nothing for now, document it.
+**Workflow cap.** The cap is 20 before release 3.2 and 100 from 3.2, counted
+from the `input-bindings` lines in `/app/resources/application.yml` of each image
+(2.14.1: 21, held to 20; 3.1.0: 20; 3.2.0, 3.2.4 and 3.3.0: 100). A tag naming no
+release (a digest, `latest`, empty, no image) leaves the count unchecked.
 
-**Resolved: MQCSP key.** The reference lists `use-authentication-m-q-c-s-p`;
-the tool's examples used `user-authentication-mqcsp`. Checked on 2026-12-13 in
-`com.ibm.mq.spring.boot.MQConfigurationProperties` of the IBM starter in images
-2.13.0 and 2.14.1 (starter 3.4.3), 3.2.4 (4.1.0) and 3.3.0 (4.1.2). Each has the
-property `useAuthenticationMQCSP` with getter and setter, plus a setter-only
+**MQCSP key.** The reference lists `use-authentication-m-q-c-s-p`. The IBM
+starter's `com.ibm.mq.spring.boot.MQConfigurationProperties` (images 2.13.0 and
+2.14.1 with starter 3.4.3, 3.2.4 with 4.1.0, 3.3.0 with 4.1.2) has the property
+`useAuthenticationMQCSP` with getter and setter, plus a setter-only
 `setUserAuthenticationMQCSP`. Spring Boot binds a setter-only property, so both
-spellings work on every release; the metadata lists only the first. The docs,
-the starter `env.yaml` and the generator page now show
-`use-authentication-mqcsp`. Passthrough tests keep the older spelling, which is
-still a valid key.
+`use-authentication-mqcsp` and `user-authentication-mqcsp` bind on every release;
+the docs show the first.
 
 **Open questions.**
 
@@ -957,7 +958,7 @@ still a valid key.
   writes the session's store wiring there. Whether the 3.2.4 session reads it is
   unproven.
 - **`transform-headers` deprecation.** The tool says "since connector 2.9.0".
-  The reference says "since 2.12.13". The warning text is unchanged.
+  The reference says "since 2.12.13".
 - **Actuator port.** The tool writes `management.server.port`. The reference
   names root-level `server.port` as the connector's HTTP port and treats
   `management.server.port` as a way to move the actuator endpoints only.

@@ -113,7 +113,7 @@ func TestCommandsModelMatchesUsage(t *testing.T) {
 func TestVerbUsagePages(t *testing.T) {
 	byShort := make(map[string]cliFlag, len(cliFlags))
 	for _, f := range cliFlags {
-		byShort[f.Short] = f
+		byShort[f.key()] = f
 	}
 	for _, v := range cliVerbs {
 		t.Run(v.Name, func(t *testing.T) {
@@ -178,7 +178,7 @@ func TestVerbUsagePages(t *testing.T) {
 		}
 	}
 	for _, f := range cliFlags {
-		if !used[f.Short] {
+		if !used[f.key()] {
 			t.Errorf("flag %s is listed by no verb, so no help page shows it", f.Long)
 		}
 	}

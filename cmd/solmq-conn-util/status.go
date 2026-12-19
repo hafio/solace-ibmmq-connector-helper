@@ -303,7 +303,7 @@ func actStatus(o statusOpts, a app) int {
 		all:      o.all,
 	}, a)
 	if serr != nil {
-		return a.finish("status", exitcode.AsUsage(serr))
+		return a.sessionFail("status", serr)
 	}
 	o.ns = sess.ns
 	what := "status " + sess.platform
@@ -478,7 +478,7 @@ func (c *statusCollector) keepHealthDocuments(rep *statusreport.Report) {
 		}
 		if app.HealthDocument == nil {
 			app.Notes = append(app.Notes, fmt.Sprintf(
-				"no health document from this instance: its status script predates %s, or its health endpoint answered nothing; redeploy and restart it with this release", rawFlagName))
+				"no health document from this instance: its status script does not write one for %s, or its health endpoint answered nothing; redeploy and restart the instance", rawFlagName))
 		}
 	}
 }

@@ -287,7 +287,7 @@ func ServiceRunning(ctx context.Context, sd *systemd.Client, service string) boo
 //  2. When something changed and a service is running, approve is asked. An error
 //     from it ends the deploy; a "no" ends it with cancelled set and the host
 //     untouched, so the next deploy asks again.
-//  3. write puts the unit in place, then daemon-reload, only when something changed.
+//  3. ready, when there is one, runs; then write puts the unit in place, then daemon-reload, only when something changed.
 //  4. verify runs when something changed or a service is about to be started, after the
 //     reload and before any secret is created or anything is started: it holds the unit
 //     the generator wrote to the program the tool's own podman commands run. An error
@@ -300,6 +300,16 @@ func ServiceRunning(ctx context.Context, sd *systemd.Client, service string) boo
 //     and stores, and start on an active unit does nothing. A running service
 //     with nothing changed is left alone, and w says so.
 func PodmanDeploy(ctx context.Context, sd *systemd.Client, w *output.Sink, services []string, changedFor func(running map[string]bool) bool, approve func() (bool, error), write, verify, store func() error) (cancelled bool, err error) {
+	return PodmanDeployAfter(ctx, sd, w, services, changedFor, approve, nil, write, verify, store)
+}
+
+// PodmanDeployAfter is PodmanDeploy with ready, run once after the answer (a yes, or no
+// question to ask) and before write, verify or any start: the step a deploy settles
+// first and fails on, such as the rootless user's linger. It is skipped when the deploy
+// is cancelled, and when nothing changed and every service is running, since nothing is
+// then written or started. An error from it ends the deploy as it is, before anything
+// is written. A nil ready is skipped.
+func PodmanDeployAfter(ctx context.Context, sd *systemd.Client, w *output.Sink, services []string, changedFor func(running map[string]bool) bool, approve func() (bool, error), ready func() error, write, verify, store func() error) (cancelled bool, err error) {
 	running := make(map[string]bool, len(services))
 	anyRunning := false
 	for _, s := range services {
@@ -314,6 +324,11 @@ func PodmanDeploy(ctx context.Context, sd *systemd.Client, w *output.Sink, servi
 		}
 		if !ok {
 			return true, nil
+		}
+	}
+	if ready != nil && (changed || slices.ContainsFunc(services, func(s string) bool { return !running[s] })) {
+		if rerr := ready(); rerr != nil {
+			return false, rerr
 		}
 	}
 	if changed {

@@ -10,6 +10,7 @@ import (
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
+	gdurunner "github.com/hafio/go-deploy-utility/runner"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/runner"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
@@ -38,7 +39,8 @@ import (
 // --delete-namespace with it only removes the questions in the case where the
 // namespace is already empty. And nothing in the gate fails the remove: every way
 // out of it short of a confirmed delete keeps the namespace with a warning and
-// exits 0.
+// exits 0. The one failure is a delete whose bound ran out: it goes on in the cluster
+// and the remove exits 1.
 
 // ensureNamespace makes sure ns exists before the apply, asking for no cluster-wide
 // permission when it already does (docs/developer.md, the shared module's rules):
@@ -131,7 +133,7 @@ func removeNamespace(kc *kube.Client, o actionOpts, k *spec.Kubernetes, owned []
 		for _, occ := range occupants {
 			lines = append(lines, occ.String())
 		}
-		s.Warn("namespace %s was left in place: it still holds %d resource(s) this release does not own:\n%s",
+		s.Warn("namespace %s was left in place: it still holds %d resource(s) this deployment does not own:\n%s",
 			ns, len(occupants), strings.Join(lines, "\n"))
 		return exitcode.OK
 	}
@@ -148,6 +150,11 @@ func removeNamespace(kc *kube.Client, o actionOpts, k *spec.Kubernetes, owned []
 	gone := o.a.capture()
 	s.Step("deleting namespace %s", ns)
 	if _, derr := kc.With(gone, gone).DeleteNamespace(bg(), ns, kube.DefaultDeleteTimeout); derr != nil {
+		if errors.Is(derr, gdurunner.ErrTimedOut) {
+			// kubectl stopped waiting; the namespace is going, and a remove again says whether it is gone.
+			o.a.deletionContinues()
+			return exitcode.Failure
+		}
 		s.Warn("namespace %s was left in place, since deleting it failed: %v", ns, derr)
 		return exitcode.OK
 	}
