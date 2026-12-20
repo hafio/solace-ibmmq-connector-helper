@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hafio/go-deploy-utility/containerart/kubernetes"
 	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/goldentest"
 	"github.com/hafio/go-deploy-utility/kube"
-	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"gopkg.in/yaml.v3"
 
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/consolidate"
@@ -104,7 +104,7 @@ func mustRender(t *testing.T, in Input) string {
 
 // mustRefs is Refs in the namespace ns for objects of kinds the set holds; a
 // refusal fails the test.
-func mustRefs(t *testing.T, objects []nsgate.Object, pv string) string {
+func mustRefs(t *testing.T, objects []kube.Object, pv string) string {
 	t.Helper()
 	out, err := Refs("ns", objects, pv)
 	if err != nil {
@@ -1242,7 +1242,7 @@ func TestRefsDropsTheNamespaceDocument(t *testing.T) {
 	doc := func(api, kind, name string) string {
 		return "apiVersion: " + api + "\nkind: " + kind + "\nmetadata:\n  name: \"" + name + "\"\n  namespace: \"ns\"\n"
 	}
-	objects := []nsgate.Object{
+	objects := []kube.Object{
 		{Kind: "Service", Name: "solmq"}, {Kind: "Deployment", Name: "solmq"},
 		{Kind: "Secret", Name: "solmq-credentials"}, {Kind: "Secret", Name: "solmq-config"},
 	}
@@ -1261,7 +1261,8 @@ func TestRefsDropsTheNamespaceDocument(t *testing.T) {
 // `generate kubernetes` writes the module's Namespace first, with the
 // ownership labels and annotations of every document, then a separator; a
 // deploy omits it (OmitNamespace) and, when the namespace is absent, creates
-// the bare kube.NamespaceManifest on its own.
+// it on its own from a kubernetes.Manifest holding only the Namespace, which carries
+// the same ownership labels and annotations.
 func TestNamespaceGenerateWritesAndDeployCreates(t *testing.T) {
 	k := baseKube()
 	full := mustRender(t, plainInput(k))
@@ -1281,11 +1282,12 @@ func TestNamespaceGenerateWritesAndDeployCreates(t *testing.T) {
 	if !strings.HasPrefix(full, want) {
 		t.Errorf("generate should start with the module's Namespace, got:\n%s\nwant prefix:\n%s", full, want)
 	}
-	shared, err := kube.NamespaceManifest(k.Namespace)
+	alone, err := kubernetes.Manifest{Owner: spec.Owner(k.Name, plainInput(k).Version),
+		Docs: []kubernetes.Doc{kubernetes.Namespace{Meta: kubernetes.Meta{Name: k.Namespace}}}}.Render()
 	if err != nil {
-		t.Fatalf("kube.NamespaceManifest(%q): %v", k.Namespace, err)
+		t.Fatalf("the Namespace alone: %v", err)
 	}
-	if got, want := string(shared), "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ns\n"; got != want {
+	if got, want := string(alone)+"---\n", want; got != want {
 		t.Errorf("deploy creates the namespace from\n%s\nwant:\n%s", got, want)
 	}
 }
@@ -1329,7 +1331,7 @@ func TestOmitNamespaceDropsOnlyTheNamespace(t *testing.T) {
 // Secret only when a store is carried in it, the image-pull Secret only when its
 // pull secret is built.
 func TestWrittenIsWhatTheRenderEmits(t *testing.T) {
-	kinds := func(os []nsgate.Object) string {
+	kinds := func(os []kube.Object) string {
 		var parts []string
 		for _, o := range os {
 			parts = append(parts, o.Kind+"/"+o.Name)
@@ -1371,7 +1373,7 @@ func TestWrittenIsWhatTheRenderEmits(t *testing.T) {
 // only when one is given -- an instance that made none is never asked the
 // cluster-wide permission deleting it needs.
 func TestRefsPutsTheVolumeAfterItsClaim(t *testing.T) {
-	objects := []nsgate.Object{
+	objects := []kube.Object{
 		{Kind: "Deployment", Name: "solmq"}, {Kind: "PersistentVolumeClaim", Name: "solmq-libs"}, {Kind: "Secret", Name: "solmq-config"},
 	}
 	pv := spec.LibsPVName("ns", "solmq-libs")
@@ -1393,7 +1395,7 @@ func TestRefsPutsTheVolumeAfterItsClaim(t *testing.T) {
 // a namespace or a separator -- no label, no type, no data, no spec -- so
 // remove resolves no credential and opens no store to write one.
 func TestRefsNamesSecretsOnly(t *testing.T) {
-	objects := []nsgate.Object{
+	objects := []kube.Object{
 		{Kind: "Deployment", Name: "solmq"}, {Kind: "PersistentVolumeClaim", Name: "solmq-libs"},
 		{Kind: "Secret", Name: "solmq-image-pull"}, {Kind: "Secret", Name: "solmq-stores"}, {Kind: "Secret", Name: "solmq-credentials"},
 		{Kind: "Secret", Name: "solmq-config"},
@@ -1422,7 +1424,7 @@ func TestRefsNamesSecretsOnly(t *testing.T) {
 // one is refused by the module as well.
 func TestRefsRefusesAKindItNeverDeploys(t *testing.T) {
 	for _, kind := range []string{"StatefulSet", "PersistentVolume", "Namespace"} {
-		out, err := Refs("ns", []nsgate.Object{{Kind: "Deployment", Name: "solmq"}, {Kind: kind, Name: "x"}}, "")
+		out, err := Refs("ns", []kube.Object{{Kind: "Deployment", Name: "solmq"}, {Kind: kind, Name: "x"}}, "")
 		if err == nil || out != "" || !strings.Contains(err.Error(), kind+" is not a kind this tool deploys") {
 			t.Errorf("Refs with a %s = %q, %v, want no manifest and an error naming the kind", kind, out, err)
 		}

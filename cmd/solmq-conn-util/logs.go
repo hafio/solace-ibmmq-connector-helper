@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	gdurunner "github.com/hafio/go-deploy-utility/runner"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/runner"
@@ -27,8 +26,8 @@ const (
 )
 
 // tailFlag is --tail: a whole number of trailing lines, never a word.
-// runner.TailAll is the unset value rather than 0, since 0 is a request the
-// platforms honour.
+// This tool's runner.TailAll (internal/runner) is the unset value rather than 0,
+// since 0 is a request the platforms honour.
 type tailFlag struct{ n int }
 
 func (t *tailFlag) String() string { return "" } // flag.Value needs a zero-value String; nothing to show before parsing
@@ -82,9 +81,9 @@ type logsOpts struct {
 }
 
 // forRunner is what the Target's Logs takes. Which container to read is not among
-// it: the kubernetes Target names spec.ConnectorContainerName itself. TailAll is
-// the option's default (the whole log), 0 is "the flags only" (FromNow), and N is
-// the last N lines.
+// it: the kubernetes Target names spec.ConnectorContainerName itself. This tool's
+// runner.TailAll (internal/runner) is the option's default (the whole log), 0 is
+// "the flags only" (FromNow), and N is the last N lines.
 func (o logsOpts) forRunner() gdurunner.LogOptions {
 	lo := gdurunner.LogOptions{
 		Follow:     o.follow,
@@ -194,7 +193,7 @@ func actLogs(o logsOpts, a app) int {
 	}
 
 	if o.previous && sess.platform != validate.PlatformKubernetes {
-		return a.usageMsg("logs", "%s", containercli.NoPrevious(containercli.Engine(sess.platform)))
+		return a.usageMsg("logs", "--previous is not supported on %s: it applies to kubernetes", sess.platform)
 	}
 
 	// The same read-only preflight probe status runs, for the same reason: fail

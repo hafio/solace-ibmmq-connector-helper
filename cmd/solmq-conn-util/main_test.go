@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -32,7 +33,6 @@ import (
 	"github.com/hafio/go-deploy-utility/filetest"
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/kubetest"
-	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"github.com/hafio/go-deploy-utility/notice"
 	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/podman/podmantest"
@@ -1430,7 +1430,7 @@ func TestRemoveTeardownManifestOmitsTheNamespace(t *testing.T) {
 // whether or not the namespace exists -- and `generate kubernetes`, which is applied
 // by hand, still does: the module's Namespace, first, owned like every other
 // document and carrying the tool's version (main's version) as an annotation.
-// The Namespace deploy creates stays kube.NamespaceManifest (TestDeployNamespaceFlow).
+// The Namespace deploy creates carries the same ownership labels (TestDeployNamespaceFlow).
 func TestDeployManifestOmitsTheNamespace(t *testing.T) {
 	env := kubeFixture(t, kubeEnv)
 	f := newFake()
@@ -1462,7 +1462,15 @@ func TestDeployManifestOmitsTheNamespace(t *testing.T) {
 // its own before the manifest.
 func TestDeployNamespaceFlow(t *testing.T) {
 	notFoundErr := errors.New("exit status 1")
-	const nsDoc = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: solace-connectors\n"
+	nsDoc := "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: \"solace-connectors\"\n  labels:\n" +
+		"    \"app.kubernetes.io/managed-by\": \"solmq-conn-util\"\n" +
+		"    \"services.solace.com/product\": \"solmq-conn-util\"\n" +
+		"    \"services.solace.com/solution\": \"accelerator\"\n" +
+		"    \"services.solace.com/developed-by\": \"apac-psg\"\n" +
+		"    \"deploy.solace.com/instance\": \"solmq-connector\"\n" +
+		"  annotations:\n" +
+		"    \"deploy.solace.com/lib\": \"go-deploy-devel\"\n" +
+		"    \"deploy.solace.com/version\": \"" + version + "\"\n"
 	exists := queuedResp{"namespace/solace-connectors\n", nil}
 	absent := queuedResp{"", nil}
 	unreadable := queuedResp{`Error from server (Forbidden): namespaces "solace-connectors" is forbidden`, notFoundErr}
@@ -1961,7 +1969,7 @@ var gateBoth = actionOpts{action: "remove", noPrompt: true, deleteNamespace: tru
 
 // gateOwned is what a remove of gateKube with a credential stated deletes, and
 // so what the gate counts as the release's own.
-var gateOwned = []nsgate.Object{
+var gateOwned = []kube.Object{
 	{Kind: "Deployment", Name: "solmq-connector"}, {Kind: "Secret", Name: "solmq-connector-credentials"}, {Kind: "Secret", Name: "solmq-connector-config"},
 }
 
@@ -2041,7 +2049,7 @@ kubernetes:
           server: nfs1
           path: /libs
 `
-	ownedBy := func(env string) map[nsgate.Object]bool {
+	ownedBy := func(env string) map[kube.Object]bool {
 		t.Helper()
 		e, err := spec.ParseEnv([]byte(env))
 		if err != nil {
@@ -2051,14 +2059,14 @@ kubernetes:
 		if err != nil {
 			t.Fatalf("KubernetesRemoveSet: %v", err)
 		}
-		owned := map[nsgate.Object]bool{}
+		owned := map[kube.Object]bool{}
 		for _, o := range set.Objects {
 			owned[o] = true
 		}
 		return owned
 	}
 	owned := ownedBy(everything)
-	for _, want := range []nsgate.Object{
+	for _, want := range []kube.Object{
 		{Kind: "Deployment", Name: "solmq-connector"}, {Kind: "Service", Name: "solmq-connector"},
 		{Kind: "Secret", Name: "solmq-connector-config"}, {Kind: "Secret", Name: "solmq-connector-credentials"},
 		{Kind: "Secret", Name: "solmq-connector-stores"}, {Kind: "Secret", Name: "solmq-connector-image-pull"},
@@ -2318,23 +2326,38 @@ func TestRemoveNamespaceGateDecisions(t *testing.T) {
 	}
 }
 
+// readFunc is an io.Reader made of a function.
+type readFunc func(p []byte) (int, error)
+
+func (f readFunc) Read(p []byte) (int, error) { return f(p) }
+
 // TestRemoveNamespaceQuestionsHaveTheirOwnWayOut pins the way out each namespace question
 // names when it cannot be answered: with a terminal but no input, the yes asks for
 // `--no-prompt --delete-namespace` (not the teardown's `--no-prompt` alone, which never
-// deletes a namespace), and so does the typed name that never comes. Either way the
-// namespace stays, with a warning, and the remove exits 0.
+// deletes a namespace), and so does the typed name that never comes, or a terminal that goes away
+// after the yes. Whichever, the namespace stays, with a warning, and the remove exits 0.
 func TestRemoveNamespaceQuestionsHaveTheirOwnWayOut(t *testing.T) {
 	instead := "pass --no-prompt --delete-namespace instead"
 	for _, c := range []struct {
 		name, input, want string
+		termLost          bool // the terminal goes away once the yes is read
 	}{
-		{"the yes is never answered", "", "confirming the namespace removal interactively"},
-		{"the name is never typed", "y\n", "no name was typed; " + instead},
+		{"the yes is never answered", "", "confirming the namespace removal interactively", false},
+		{"the name is never typed", "y\n", "no name was typed; " + instead, false},
+		{"the terminal is lost after the yes", "y\n", "could not be asked about: " + confirm.ErrNotTerminal.Error(), true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			q := queueFake(gateResp())
 			a := testApp(nil)
 			withPrompter(&a, true, c.input)
+			if c.termLost {
+				term := true
+				a.prompter = confirm.New(confirm.Options{
+					IsTerminal: func() bool { return term },
+					In:         readFunc(func(p []byte) (int, error) { term = false; return strings.NewReader(c.input).Read(p) }),
+					Out:        &bytes.Buffer{},
+				})
+			}
 			var code int
 			stderr := capturetest.Stderr(t, func() {
 				code = removeNamespace(gateClient(t, q), actionOpts{action: "remove", prompter: a.prompter}, gateKube("prod"), gateOwned)
@@ -3148,6 +3171,11 @@ docker:
       - 8090
 `
 
+// dirInfo is the FileInfo of a directory, the only part of a Stat the session repair reads.
+type dirInfo struct{ fs.FileInfo }
+
+func (dirInfo) IsDir() bool { return true }
+
 // testHost is the host a podman test runs on unless it says otherwise: an
 // ordinary user (euid 1000, "alice") whose home is home, with an empty
 // environment, no session to repair (not Linux, so no linger or subordinate-id
@@ -3159,7 +3187,7 @@ func testHost(home string) hostFacts {
 			Euid:   1000,
 			Getenv: func(string) string { return "" },
 			Home:   func() (string, error) { return home, nil },
-			IsDir:  func(string) (bool, error) { return true, nil },
+			Stat:   func(string) (fs.FileInfo, error) { return dirInfo{}, nil },
 			Linux:  false,
 		},
 		readFile:       func(string) ([]byte, error) { return nil, os.ErrNotExist },
@@ -7746,11 +7774,8 @@ func TestLogsPreviousIsKubernetesOnly(t *testing.T) {
 			if code != 2 {
 				t.Fatalf("exit=%d, want 2", code)
 			}
-			// containercli.NoPrevious spells the engine as a message does (Docker).
-			for _, w := range []string{"--previous", "kubernetes", platform} {
-				if !strings.Contains(strings.ToLower(stderr), w) {
-					t.Errorf("stderr should name %q, got:\n%s", w, stderr)
-				}
+			if want := "--previous is not supported on " + platform + ": it applies to kubernetes"; !strings.Contains(stderr, want) {
+				t.Errorf("stderr should say %q, got:\n%s", want, stderr)
 			}
 			if len(q.Calls()) != 0 {
 				t.Errorf("nothing may run, got %d calls: %+v", len(q.Calls()), q.Calls())

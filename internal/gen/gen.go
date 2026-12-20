@@ -21,7 +21,7 @@ import (
 
 	"github.com/hafio/go-deploy-utility/containerart/quadlet"
 	"github.com/hafio/go-deploy-utility/envref"
-	"github.com/hafio/go-deploy-utility/kube/nsgate"
+	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/consolidate"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/deploy"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/dockergen"
@@ -246,7 +246,7 @@ type KubeOpts struct {
 	// Written, when non-nil, receives the objects the rendered set writes, by kind
 	// and name (deploy.Written), for the permission probes that run before the
 	// apply.
-	Written *[]nsgate.Object
+	Written *[]kube.Object
 	// Probes, when non-nil, receives the Secrets the rendered pod reads but the
 	// tool does not write -- each operator Secret a store names
 	// (existing.secret) and an existing credentials Secret -- with the keys the

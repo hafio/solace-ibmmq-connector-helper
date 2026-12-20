@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/hafio/go-deploy-utility/kube/nsgate"
+	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/consolidate"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/deploy"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
@@ -26,7 +26,7 @@ import (
 // PersistentVolume, cluster-scoped, "" when there is none.
 type KubernetesRemoval struct {
 	Namespace string
-	Objects   []nsgate.Object
+	Objects   []kube.Object
 	PV        string
 }
 
@@ -81,7 +81,7 @@ func KubernetesRemoveSet(e *spec.Env) (KubernetesRemoval, error) {
 		if kind == "Secret" && slices.Contains(theirs, n) {
 			return
 		}
-		out.Objects = append(out.Objects, nsgate.Object{Kind: kind, Name: n})
+		out.Objects = append(out.Objects, kube.Object{Kind: kind, Name: n})
 	}
 	if k.HasService() {
 		add("Service", name)

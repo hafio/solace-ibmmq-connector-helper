@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,7 +22,7 @@ import (
 	"strings"
 
 	"github.com/hafio/go-deploy-utility/exitcode"
-	"github.com/hafio/go-deploy-utility/kube/nsgate"
+	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/podman"
@@ -33,7 +34,7 @@ import (
 // Deploy actions shared by every target. These are the CLI verbs, and they reach
 // the operator verbatim (the closing line "[ ok ] remove kubernetes", runAction's
 // flag-error prefix), so they stay spelled as the verbs are. The platform subcommands they
-// map to are separate literals -- kube.Delete is kubectl's own "delete", the
+// map to are separate literals -- the kube client's delete is kubectl's own "delete", the
 // probe's verb the can-i permission of the same name, Docker compose's "down".
 const (
 	ActionDeploy = "deploy"
@@ -80,7 +81,7 @@ var kindResources = map[string]string{
 //
 // can-i's verbs are its own -- create/delete, not apply/delete, the manifest verbs --
 // because can-i asks about a permission, not a subcommand.
-func KubernetesProbes(action, namespace string, written []nsgate.Object, pv bool) ([]rbac.Probe, error) {
+func KubernetesProbes(action, namespace string, written []kube.Object, pv bool) ([]rbac.Probe, error) {
 	switch action {
 	case ActionDeploy, ActionRemove:
 		verb := "create"
@@ -164,11 +165,11 @@ type QuadletScope struct {
 // functions so a test supplies its own and nothing is read from, or set in, the
 // real environment.
 type ScopeEnv struct {
-	Euid   int                        // effective uid, -1 where there is none
-	Getenv func(string) string        // os.Getenv
-	Home   func() (string, error)     // os.UserHomeDir
-	IsDir  func(string) (bool, error) // whether a directory exists; an error is a probe that could not run
-	Linux  bool                       // the host runs systemd, so a rootless scope has a session to repair
+	Euid   int                               // effective uid, -1 where there is none
+	Getenv func(string) string               // os.Getenv
+	Home   func() (string, error)            // os.UserHomeDir
+	Stat   func(string) (fs.FileInfo, error) // os.Stat; fs.ErrNotExist is a missing path, any other error a probe that could not run
+	Linux  bool                              // the host runs systemd, so a rootless scope has a session to repair
 }
 
 // LiveScopeEnv is ScopeEnv read from this process.
@@ -177,22 +178,9 @@ func LiveScopeEnv() ScopeEnv {
 		Euid:   os.Geteuid(),
 		Getenv: os.Getenv,
 		Home:   os.UserHomeDir,
-		IsDir:  statIsDir,
+		Stat:   os.Stat,
 		Linux:  runtime.GOOS == "linux",
 	}
-}
-
-// statIsDir reports whether path is an existing directory: a missing path is
-// false with no error, and any other failure to look is an error.
-func statIsDir(path string) (bool, error) {
-	info, err := os.Stat(path)
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return info.IsDir(), nil
 }
 
 // ResolveQuadletScope derives the unit directory, the systemctl mode and the
@@ -207,7 +195,7 @@ func statIsDir(path string) (bool, error) {
 //
 // A refusal from Decide or QuadletDir is marked as a usage error (exit 2), since
 // it is the operator's setting or environment that is wrong. A rootless scope on
-// Linux then repairs the session sudo, su and cron strip (rootless.UserSession); a
+// Linux then repairs the session sudo, su and cron strip (rootless.Host.UserSession); a
 // session that cannot be repaired is a plain error (exit 1), because the host is
 // what is not ready.
 func ResolveQuadletScope(env ScopeEnv, rootful bool) (QuadletScope, error) {
@@ -221,7 +209,8 @@ func ResolveQuadletScope(env ScopeEnv, rootful bool) (QuadletScope, error) {
 	}
 	sc := QuadletScope{Dir: dir, UserMode: rootlessMode, Euid: env.Euid}
 	if rootlessMode && env.Linux {
-		session, err := rootless.UserSession(env.Euid, env.Getenv, env.IsDir)
+		host := rootless.Host{Getenv: env.Getenv, Stat: env.Stat, Linux: env.Linux}
+		session, err := host.UserSession(env.Euid)
 		if err != nil {
 			return QuadletScope{}, err
 		}
@@ -264,7 +253,7 @@ func ProbeLinger(ctx context.Context, sd *systemd.Client, euid int) (string, err
 	return state, nil
 }
 
-// ServiceRunning reports whether the unit is active or reloading (systemd.State, whose
+// ServiceRunning reports whether the unit is active or reloading (systemd.Client.State, whose
 // stdout alone is used: is-active exits non-zero for every state but an active one).
 // Any other answer -- inactive, failed, unknown, or none because systemctl itself
 // failed -- is not running, and start's own error then says what is wrong.

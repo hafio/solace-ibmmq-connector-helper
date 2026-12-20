@@ -12,6 +12,7 @@ import (
 	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/containercli/inspect"
 	"github.com/hafio/go-deploy-utility/kube"
+	"github.com/hafio/go-deploy-utility/runner"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
 
@@ -531,7 +532,7 @@ const ComposeProjectLabel = "com.docker.compose.project"
 //
 // inspect.Decode, which the client ran, settled where the two engines differ
 // (docker's leading slash on the name, the healthcheck key), and every string the
-// engine supplied is passed through inspect.Printable on the way into the report,
+// engine supplied is passed through runner.Printable on the way into the report,
 // so a terminal escape inside a name, a mount path or an error text never reaches
 // the screen.
 func InstancesFromInspect(cs []inspect.Container, now time.Time) []Instance {
@@ -544,13 +545,13 @@ func InstancesFromInspect(cs []inspect.Container, now time.Time) []Instance {
 
 func instanceFromInspect(ec inspect.Container, now time.Time) Instance {
 	// inspect.Decode has already dropped docker's leading slash from the name.
-	inst := Instance{Name: inspect.Printable(ec.Name)}
-	inst.Group = inspect.Printable(ec.Labels[ComposeProjectLabel])
+	inst := Instance{Name: runner.Printable(ec.Name)}
+	inst.Group = runner.Printable(ec.Labels[ComposeProjectLabel])
 
 	restarts := ec.RestartCount
 	c := &Container{
 		Restarts:  &restarts,
-		Image:     inspect.Printable(ec.Image),
+		Image:     runner.Printable(ec.Image),
 		StartedAt: ec.State.StartedAt,
 		Ready:     NotApplicable,
 		Health:    NotApplicable,
@@ -577,9 +578,9 @@ func instanceFromInspect(ec inspect.Container, now time.Time) Instance {
 	case ec.State.OOMKilled:
 		c.Reason = "OOMKilled"
 	case ec.State.Error != "":
-		c.Reason = inspect.Printable(ec.State.Error)
+		c.Reason = runner.Printable(ec.State.Error)
 	}
-	if h := inspect.Printable(ec.State.Health.Status); h != "" {
+	if h := runner.Printable(ec.State.Health.Status); h != "" {
 		c.Health = h
 	}
 	if c.StartedAt == "" {
@@ -608,21 +609,21 @@ func instanceFromInspect(ec inspect.Container, now time.Time) Instance {
 func engineComponents(ec inspect.Container) []Component {
 	var out []Component
 	for _, m := range ec.Mounts {
-		name := inspect.Printable(m.Name)
+		name := runner.Printable(m.Name)
 		if name == "" {
-			name = inspect.Printable(m.Source)
+			name = runner.Printable(m.Source)
 		}
-		kind := inspect.Printable(m.Type)
+		kind := runner.Printable(m.Type)
 		if kind == "" {
 			kind = "mount"
 		}
-		out = append(out, Component{Kind: kind, Name: name, Status: "attached", Detail: inspect.Printable(m.Destination)})
+		out = append(out, Component{Kind: kind, Name: name, Status: "attached", Detail: runner.Printable(m.Destination)})
 	}
 	for _, n := range ec.Networks {
-		out = append(out, Component{Kind: "network", Name: inspect.Printable(n), Status: "attached"})
+		out = append(out, Component{Kind: "network", Name: runner.Printable(n), Status: "attached"})
 	}
-	for _, n := range ec.Secrets {
-		out = append(out, Component{Kind: "secret", Name: inspect.Printable(n), Status: "attached"})
+	for _, n := range ec.SecretRefs {
+		out = append(out, Component{Kind: "secret", Name: runner.Printable(n.Name), Status: "attached"})
 	}
 	// Sort the whole list by kind then name, so a repeated run prints the same
 	// block.

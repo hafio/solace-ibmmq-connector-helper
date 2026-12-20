@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/hafio/go-deploy-utility/podman"
 	"github.com/hafio/go-deploy-utility/rootless"
@@ -87,24 +86,14 @@ func subIDsAsksPodman(ra spec.RunAsID) bool {
 }
 
 // subIDRefusal is cause followed by the fix: the usermod line for a range no
-// other user holds, computed from /etc/subuid and /etc/subgid, then this tool's own
-// alternative. With either file unreadable the line says the range was not
-// computed.
+// other user holds, computed from /etc/subuid and /etc/subgid (rootless.SubIDRefusal),
+// then this tool's own alternative. With either file unreadable the line says the
+// range was not computed.
 func subIDRefusal(cause error, ra spec.RunAsID, h hostFacts) error {
-	var files strings.Builder
-	computed := true
-	for _, f := range []string{"/etc/subuid", "/etc/subgid"} {
-		b, err := h.readFile(f)
-		if err != nil {
-			computed = false
-			continue
-		}
-		files.Write(b)
-		files.WriteByte('\n')
-	}
-	start, end := rootless.NextFreeRange(files.String(), max(ra.UID, ra.GID)+1)
-	return fmt.Errorf("%w.\n%s\n  Or set podman.runAs to an id inside the range, or to default, which keeps the "+
-		"image's own user", cause, rootless.SubIDFix(h.userName(), start, end, computed))
+	ids := rootless.Host{ReadFile: h.readFile}.SubIDs()
+	login := rootless.Login{UID: h.scope.Euid, Name: h.userName()}
+	return fmt.Errorf("%w\n  Or set podman.runAs to an id inside the range, or to default, which keeps the "+
+		"image's own user", rootless.SubIDRefusal(cause, login, ra.UID, ra.GID, ids))
 }
 
 // rootlessHostErrors are validate's host errors for a rootless podman unit on

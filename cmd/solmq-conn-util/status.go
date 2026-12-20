@@ -1174,7 +1174,7 @@ type watchIO struct {
 	redraw bool
 	out    io.Writer
 
-	// sleep pauses for d or until ctx is done; the shared watch.Sleep when nil.
+	// sleep pauses for d or until ctx is done; the module's own sleep when nil.
 	sleep func(ctx context.Context, d time.Duration) error
 }
 

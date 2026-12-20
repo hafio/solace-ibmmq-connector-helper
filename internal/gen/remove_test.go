@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hafio/go-deploy-utility/kube/nsgate"
+	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
 
@@ -48,7 +48,7 @@ const rmStoresOnDerived = "tls:\n  stores:\n    ts:\n      existing:\n        pk
 // optional object only when the keys that make it are stated -- exactly that
 // object -- in delete order, and never a Secret an existing: key names.
 func TestKubernetesRemoveSet(t *testing.T) {
-	obj := func(kind, name string) nsgate.Object { return nsgate.Object{Kind: kind, Name: name} }
+	obj := func(kind, name string) kube.Object { return kube.Object{Kind: kind, Name: name} }
 	var (
 		svc     = obj("Service", "c")
 		dep     = obj("Deployment", "c")
@@ -58,30 +58,30 @@ func TestKubernetesRemoveSet(t *testing.T) {
 		creds   = obj("Secret", "c-credentials")
 		cm      = obj("Secret", "c-config")
 		libsPV  = spec.LibsPVName("ns", "c-libs")
-		nameAll = []nsgate.Object{dep, cm}
+		nameAll = []kube.Object{dep, cm}
 	)
 	for _, c := range []struct {
 		name string
 		env  string
-		want []nsgate.Object
+		want []kube.Object
 		pv   string
 	}{
 		{"name only", rmKube, nameAll, ""},
-		{"service ports", rmKube + rmService, []nsgate.Object{svc, dep, cm}, ""},
-		{"libs.pvc.create naming nfs", rmKube + rmLibsNFS, []nsgate.Object{dep, claim, cm}, libsPV},
-		{"libs.pvc.create without nfs", rmKube + rmLibsNoNFS, []nsgate.Object{dep, claim, cm}, ""},
-		{"an image account", rmAccount + rmKube, []nsgate.Object{dep, pull, cm}, ""},
+		{"service ports", rmKube + rmService, []kube.Object{svc, dep, cm}, ""},
+		{"libs.pvc.create naming nfs", rmKube + rmLibsNFS, []kube.Object{dep, claim, cm}, libsPV},
+		{"libs.pvc.create without nfs", rmKube + rmLibsNoNFS, []kube.Object{dep, claim, cm}, ""},
+		{"an image account", rmAccount + rmKube, []kube.Object{dep, pull, cm}, ""},
 		{"an image account beside imagePull.existing", rmAccount + rmKube + rmTheirPull, nameAll, ""},
-		{"a store the tool holds", rmHeldStore + rmKube, []nsgate.Object{dep, stores, cm}, ""},
+		{"a store the tool holds", rmHeldStore + rmKube, []kube.Object{dep, stores, cm}, ""},
 		{"a store in an operator Secret", rmTheirStore + rmKube, nameAll, ""},
 		{"a store Secret of the operator's on the derived name", rmStoresOnDerived + rmKube, nameAll, ""},
-		{"a store password", rmStorePass + rmKube, []nsgate.Object{dep, creds, cm}, ""},
-		{"a connection credential", rmConnection + rmKube, []nsgate.Object{dep, creds, cm}, ""},
+		{"a store password", rmStorePass + rmKube, []kube.Object{dep, creds, cm}, ""},
+		{"a connection credential", rmConnection + rmKube, []kube.Object{dep, creds, cm}, ""},
 		{"a credential beside credentials.existing", rmConnection + rmKube + rmTheirCreds, nameAll, ""},
 		{"credentials.existing on the derived name", rmConnection + rmKube + rmDerivedCreds, nameAll, ""},
-		{"an operator Secret on the config Secret's derived name", rmKube + rmDerivedCfg, []nsgate.Object{dep}, ""},
+		{"an operator Secret on the config Secret's derived name", rmKube + rmDerivedCfg, []kube.Object{dep}, ""},
 		{"everything", rmAccount + rmHeldStore + rmConnection + rmKube + rmService + rmLibsNFS,
-			[]nsgate.Object{svc, dep, claim, pull, stores, creds, cm}, libsPV},
+			[]kube.Object{svc, dep, claim, pull, stores, creds, cm}, libsPV},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got, err := KubernetesRemoveSet(removeEnv(t, c.env))
@@ -135,7 +135,7 @@ func TestKubernetesRemovalManifest(t *testing.T) {
 // never writes has no document to delete, so the manifest is an error naming
 // the kind, and nothing is written.
 func TestKubernetesRemovalManifestRefusesAnUnknownKind(t *testing.T) {
-	set := KubernetesRemoval{Namespace: "ns", Objects: []nsgate.Object{{Kind: "Pod", Name: "c"}}}
+	set := KubernetesRemoval{Namespace: "ns", Objects: []kube.Object{{Kind: "Pod", Name: "c"}}}
 	got, err := set.Manifest()
 	if got != "" || err == nil || !strings.Contains(err.Error(), "Pod is not a kind this tool deploys") {
 		t.Errorf("Manifest = %q, err %v; want no manifest and the kind refused", got, err)

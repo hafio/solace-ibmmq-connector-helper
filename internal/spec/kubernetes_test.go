@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/envblock"
-	"github.com/hafio/go-deploy-utility/kube/nsgate"
+	"github.com/hafio/go-deploy-utility/kube"
 	"gopkg.in/yaml.v3"
 )
 
@@ -347,7 +347,7 @@ func TestDerivedObjectNames(t *testing.T) {
 // always, the image-pull Secret when the image states an account -- each with
 // its kind.
 func TestCreatedNames(t *testing.T) {
-	always := []nsgate.Object{
+	always := []kube.Object{
 		{Kind: "Deployment", Name: "solmq"}, {Kind: "Service", Name: "solmq"}, {Kind: "Secret", Name: "solmq-config"},
 	}
 	all := parseKube(t, `  libs:
@@ -357,22 +357,22 @@ func TestCreatedNames(t *testing.T) {
           server: nfs1
           path: /libs
 `)
-	want := append(append([]nsgate.Object{}, always...),
-		nsgate.Object{Kind: "Secret", Name: "solmq-credentials"}, nsgate.Object{Kind: "Secret", Name: "solmq-stores"},
-		nsgate.Object{Kind: "Secret", Name: "solmq-image-pull"}, nsgate.Object{Kind: "PersistentVolumeClaim", Name: "solmq-libs"})
+	want := append(append([]kube.Object{}, always...),
+		kube.Object{Kind: "Secret", Name: "solmq-credentials"}, kube.Object{Kind: "Secret", Name: "solmq-stores"},
+		kube.Object{Kind: "Secret", Name: "solmq-image-pull"}, kube.Object{Kind: "PersistentVolumeClaim", Name: "solmq-libs"})
 	if got := all.CreatedNames(pullAccount(), true); !reflect.DeepEqual(got, want) {
 		t.Errorf("CreatedNames(account, creds) = %v, want %v", got, want)
 	}
 
 	bare := parseKube(t, "")
-	if got, want := bare.CreatedNames(nil, false), append(append([]nsgate.Object{}, always...),
-		nsgate.Object{Kind: "Secret", Name: "solmq-stores"}); !reflect.DeepEqual(got, want) {
+	if got, want := bare.CreatedNames(nil, false), append(append([]kube.Object{}, always...),
+		kube.Object{Kind: "Secret", Name: "solmq-stores"}); !reflect.DeepEqual(got, want) {
 		t.Errorf("CreatedNames(nil, no creds) = %v, want %v -- no credential referenced, no account, no claim", got, want)
 	}
 
 	referenced := parseKube(t, "  secrets:\n    credentials:\n      existing: their-creds\n    imagePull:\n      existing: regcred\n")
-	if got, want := referenced.CreatedNames(pullAccount(), true), append(append([]nsgate.Object{}, always...),
-		nsgate.Object{Kind: "Secret", Name: "solmq-stores"}); !reflect.DeepEqual(got, want) {
+	if got, want := referenced.CreatedNames(pullAccount(), true), append(append([]kube.Object{}, always...),
+		kube.Object{Kind: "Secret", Name: "solmq-stores"}); !reflect.DeepEqual(got, want) {
 		t.Errorf("CreatedNames = %v, want %v -- a referenced object is not the tool's, the stores Secret always is", got, want)
 	}
 }

@@ -1,12 +1,9 @@
 # Getting started with solmq-conn-util
 
-> [!WARNING]
-> **Not a supported Solace product.** `solmq-conn-util` was created by Solace
-> Professional Services and is supported only by Solace Professional Services --
-> not by Solace Support. For help with this tool, contact your Solace
-> Professional Services representative rather than opening a Solace Support
-> case. This notice covers this tool only, not the Solace PubSub+ Connector for
-> IBM MQ that it configures and deploys.
+> [!IMPORTANT]
+> **Supported by Solace Professional Services only.** `solmq-conn-util` was
+> created by Solace Professional Services, who support it. For help with this
+> tool, contact your Solace Professional Services representative.
 
 From nothing to a running connector in six steps. Each step links to the
 reference when you need more.

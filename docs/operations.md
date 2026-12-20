@@ -1,12 +1,9 @@
 # solmq-conn-util operations reference
 
-> [!WARNING]
-> **Not a supported Solace product.** `solmq-conn-util` was created by Solace
-> Professional Services and is supported only by Solace Professional Services --
-> not by Solace Support. For help with this tool, contact your Solace
-> Professional Services representative rather than opening a Solace Support
-> case. This notice covers this tool only, not the Solace PubSub+ Connector for
-> IBM MQ that it configures and deploys.
+> [!IMPORTANT]
+> **Supported by Solace Professional Services only.** `solmq-conn-util` was
+> created by Solace Professional Services, who support it. For help with this
+> tool, contact your Solace Professional Services representative.
 
 Every verb, what it runs, and what it prints. The `env.yaml` keys are in
 [configuration.md](configuration.md); the generated flag reference with an
@@ -211,7 +208,8 @@ probes and before the apply, the tool reads the namespace (`get namespace <ns>`)
 
 - it exists: nothing more, and no cluster-wide permission is asked;
 - it is absent: `auth can-i create namespaces` is asked, and the Namespace is
-  applied on its own, before the manifest. If this identity may not create it,
+  applied on its own, before the manifest, with the ownership labels and
+  annotations `generate` writes. If this identity may not create it,
   the deploy stops with the namespace's name and who can create it (`kubectl
   create namespace <ns>`); a probe that cannot be answered (no login) is its own
   error;

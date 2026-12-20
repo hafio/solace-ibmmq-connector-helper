@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -369,7 +370,7 @@ func TestPodmanScopeRefusals(t *testing.T) {
 	})
 	t.Run("no user runtime directory", func(t *testing.T) {
 		h := linuxHost(t.TempDir(), nil)
-		h.scope.IsDir = func(string) (bool, error) { return false, nil }
+		h.scope.Stat = func(string) (fs.FileInfo, error) { return nil, fs.ErrNotExist }
 		a := testApp(nil)
 		useHost(&a, h)
 		for _, verb := range []string{"deploy", "remove", "start"} {

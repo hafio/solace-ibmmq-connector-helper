@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/hafio/go-deploy-utility/confirm"
+	"github.com/hafio/go-deploy-utility/containerart/kubernetes"
+	"github.com/hafio/go-deploy-utility/containerart/workload"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/hafio/go-deploy-utility/kube/nsgate"
@@ -46,16 +48,17 @@ import (
 // permission when it already does (docs/developer.md, the shared module's rules):
 //
 //   - exists: nothing more.
-//   - absent: probe `create namespaces`, then apply the Namespace on its own. A
+//   - absent: probe `create namespaces`, then apply the Namespace on its own (a kubernetes.Manifest holding
+//     only the Namespace, so it carries the ownership labels). A
 //     refused probe is kube.Client.MissingNamespace, a failure; an unanswered one (no
 //     login, no cluster) is its own error.
 //   - unknown (the read was refused or failed): the same probe. Allowed, apply it.
 //     Refused, warn and carry on, since the apply's own write stops a deploy into a
-//     namespace that is not there. Unanswered is an error.
+//     namespace that is not there. An unanswered probe is an error.
 //
 // ok is false when the deploy must stop, with the exit code to return; the closing line is
 // already printed. What the clients wrote showed as it happened.
-func (a *app) ensureNamespace(kc *kube.Client, ns string) (code int, ok bool) {
+func (a *app) ensureNamespace(kc *kube.Client, ns string, owner workload.Identity) (code int, ok bool) {
 	state, _, _ := kc.With(nil, nil).NamespaceState(bg(), ns)
 	if state == kube.NamespaceExists {
 		return exitcode.OK, true
@@ -64,7 +67,8 @@ func (a *app) ensureNamespace(kc *kube.Client, ns string) (code int, ok bool) {
 	var refused *rbac.RefusedError
 	switch {
 	case perr == nil:
-		manifest, merr := kube.NamespaceManifest(ns)
+		manifest, merr := kubernetes.Manifest{Owner: owner,
+			Docs: []kubernetes.Doc{kubernetes.Namespace{Meta: kubernetes.Meta{Name: ns}}}}.Render()
 		if merr != nil {
 			return a.finish(runner.ActionDeploy+" "+tgtKubernetes, merr), false
 		}
@@ -101,14 +105,14 @@ func (a *app) ensureNamespace(kc *kube.Client, ns string) (code int, ok bool) {
 // (gen.KubernetesRemoveSet). An object an earlier deploy built that this file
 // does not name was not deleted, so it is an occupant and keeps the namespace,
 // and so is a Secret the file names as the operator's.
-func removeNamespace(kc *kube.Client, o actionOpts, k *spec.Kubernetes, owned []nsgate.Object) int {
+func removeNamespace(kc *kube.Client, o actionOpts, k *spec.Kubernetes, owned []kube.Object) int {
 	ns := k.Namespace
 	s := o.a.progress()
 	if ns == "" {
 		s.Warn("no namespace in env.yaml to remove")
 		return exitcode.OK
 	}
-	if nsgate.Protected(ns) {
+	if kube.Protected(ns) {
 		s.Warn("%s is a cluster namespace and is never removed", ns)
 		return exitcode.OK
 	}
@@ -184,12 +188,12 @@ func (a *app) askNamespaceRemoval(p *confirm.Prompter, ns string) bool {
 		s.Warn("namespace %s was left in place, as answered", ns)
 		return false
 	}
-	matched, answered, nerr := p.AskName(fmt.Sprintf("type the namespace name (%s) to confirm its removal: ", ns), ns)
+	matched, nerr := p.AskName(fmt.Sprintf("type the namespace name (%s) to confirm its removal: ", ns), ns)
 	switch {
+	case errors.Is(nerr, confirm.ErrNoReply):
+		s.Warn("namespace %s was left in place, since no name was typed; %s instead", ns, instead)
 	case nerr != nil:
 		s.Warn("namespace %s was left in place, since it could not be asked about: %v; %s instead", ns, nerr, instead)
-	case !answered:
-		s.Warn("namespace %s was left in place, since no name was typed; %s instead", ns, instead)
 	case !matched:
 		s.Warn("namespace %s was left in place: the name typed is not %s", ns, ns)
 	default:

@@ -12,22 +12,6 @@ import (
 	"github.com/hafio/go-deploy-utility/paritydoc"
 )
 
-// supportNoticeDocs are the hand-written docs that must carry supportNotice
-// verbatim, as paths relative to the repository root. They have no renderer to
-// take it from, so this list is what keeps them from drifting away from
-// support.go.
-var supportNoticeDocs = []string{
-	"README.md",
-	"docs/getting-started.md",
-	"docs/configuration.md",
-	"docs/operations.md",
-	"docs/troubleshooting.md",
-	"docs/DESIGN.md",
-	"docs/DEVELOPMENT.md",
-	"docs/parity.md",
-	"docs/test.md",
-}
-
 const supportNoticePagePath = "../../solmq-conn-util-generator.html"
 
 // supportNoticeElemRE finds the generator page's notice <div> by its id, so the
@@ -44,8 +28,8 @@ var htmlTagRE = regexp.MustCompile(`<[^>]+>`)
 // and the in-binary output.
 func TestSupportNoticeInHandWrittenDocs(t *testing.T) {
 	noticetest.AssertASCII(t, "the support notice", supportNotice.Lines())
-	noticetest.AssertASCII(t, "the short support notice", notice.Short())
-	noticetest.AssertDocs(t, supportNotice, "../..", noticetest.Options{Files: supportNoticeDocs})
+	noticetest.AssertASCII(t, "the support notice constant", []string{notice.Support})
+	noticetest.AssertDocs(t, supportNotice, "../..", noticetest.Options{})
 }
 
 // TestSupportNoticeInGeneratedDocs pins the notice at the top of both

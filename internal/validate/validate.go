@@ -18,8 +18,8 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/hafio/go-deploy-utility/charset"
+	"github.com/hafio/go-deploy-utility/containerart/workload"
 	"github.com/hafio/go-deploy-utility/envref"
-	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
 
@@ -1202,7 +1202,7 @@ func checkSecretName(add func(string, string, ...any), field, name string) {
 		add(fileEnv, "%s is required", field)
 		return
 	}
-	if !kube.ValidLabel(name) {
+	if !workload.ValidDNSLabel(name) {
 		add(fileEnv, "%s %q is not a valid DNS-1123 label", field, name)
 	}
 }

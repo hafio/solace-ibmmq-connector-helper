@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"github.com/hafio/go-deploy-utility/containerart/artifacttest"
-	"github.com/hafio/go-deploy-utility/kube/nsgate"
+	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/certfixture"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/consolidate"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/logback"
@@ -671,21 +671,21 @@ func TestGenerateKubernetesWorkflowCap(t *testing.T) {
 // the manifest writes for its permission probes; the default render, which
 // `generate kubernetes` prints, keeps the Namespace first.
 func TestGenerateKubernetesOmitNamespaceAndWritten(t *testing.T) {
-	kube := &File{Name: "env.yaml", Data: []byte("image:\n  name: img\n  tag: v1\nkubernetes:\n  cli: kubectl\n" +
+	envFile := &File{Name: "env.yaml", Data: []byte("image:\n  name: img\n  tag: v1\nkubernetes:\n  cli: kubectl\n" +
 		"  name: solmq\n  namespace: ns\n  secrets:\n    credentials:\n      existing: their-creds\n")}
-	req := Request{Env: kube, Workflows: synthWorkflowFiles(1)}
+	req := Request{Env: envFile, Workflows: synthWorkflowFiles(1)}
 	res := Resolver{Rand: fixedStatusRand}
 
 	full, errs, _ := GenerateKubernetes(req, res, KubeOpts{})
 	if len(errs) > 0 || !strings.HasPrefix(full, "apiVersion: v1\nkind: Namespace\n") {
 		t.Fatalf("generate keeps the Namespace first, errs %v, got:\n%s", errs, full)
 	}
-	var written []nsgate.Object
+	var written []kube.Object
 	out, errs, _ := GenerateKubernetes(req, res, KubeOpts{OmitNamespace: true, Written: &written})
 	if len(errs) > 0 || strings.Contains(out, "kind: Namespace") {
 		t.Fatalf("a deploy render carries no Namespace, errs %v, got:\n%s", errs, out)
 	}
-	if want := []nsgate.Object{{Kind: "Deployment", Name: "solmq"}, {Kind: "Secret", Name: "solmq-config"}}; !slices.Equal(written, want) {
+	if want := []kube.Object{{Kind: "Deployment", Name: "solmq"}, {Kind: "Secret", Name: "solmq-config"}}; !slices.Equal(written, want) {
 		t.Errorf("written = %v, want %v (no Service: no service.ports; no stores Secret: no store is carried)", written, want)
 	}
 }

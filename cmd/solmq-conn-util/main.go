@@ -38,7 +38,6 @@ import (
 	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/kube"
-	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/notice"
 	"github.com/hafio/go-deploy-utility/output"
@@ -720,7 +719,7 @@ func actKubernetes(o actionOpts, r gdurunner.Runner) int {
 	// A deploy renders without the Namespace document (OmitNamespace):
 	// ensureNamespace creates it, and only when it is absent.
 	var probes []gen.SecretProbe
-	var written []nsgate.Object
+	var written []kube.Object
 	res := resolver(envDir)
 	manifest, errs, warns := gen.GenerateKubernetes(req, res, gen.KubeOpts{OmitNamespace: true, Written: &written, Probes: &probes, Version: version})
 	o.a.printWarnings(warns)
@@ -753,7 +752,7 @@ func actKubernetes(o actionOpts, r gdurunner.Runner) int {
 			return o.a.fail(action+" "+tgtKubernetes, errors.Join(perrs...))
 		}
 	}
-	if code, ok := o.a.ensureNamespace(kc, ns); !ok {
+	if code, ok := o.a.ensureNamespace(kc, ns, spec.Owner(k.Name, version)); !ok {
 		return code
 	}
 	_, rerr := kc.Apply(bg(), []byte(manifest))
@@ -1287,14 +1286,12 @@ func (a *app) announcePlatform(name, how string, e *spec.Env) error {
 }
 
 // promptPlatformMenu lists present as a numbered menu and reads the operator's
-// choice through the prompter's Choose. A non-TTY refusal, an unanswered prompt or a reply
-// that is no choice is wrapped with a --platform hint so the operator has an immediate next
-// step instead of a bare "not a terminal" error.
+// choice through the prompter's Choose. A non-TTY refusal (confirm.ErrNotTerminal),
+// input that ended before a reply (confirm.ErrNoReply) or a reply that is no choice is
+// wrapped with a --platform hint so the operator has an immediate next step instead of
+// a bare "not a terminal" error.
 func (a *app) promptPlatformMenu(present []string) (string, error) {
-	i, answered, err := a.prompter.Choose("multiple platforms are configured in env.yaml; choose one:", present)
-	if err == nil && !answered {
-		err = confirm.Unanswered()
-	}
+	i, err := a.prompter.Choose("multiple platforms are configured in env.yaml; choose one:", present)
 	if err != nil {
 		return "", fmt.Errorf("choosing a platform interactively: %w; pass --platform instead", err)
 	}

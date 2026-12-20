@@ -1,12 +1,9 @@
 # solmq-conn-util design notes
 
-> [!WARNING]
-> **Not a supported Solace product.** `solmq-conn-util` was created by Solace
-> Professional Services and is supported only by Solace Professional Services --
-> not by Solace Support. For help with this tool, contact your Solace
-> Professional Services representative rather than opening a Solace Support
-> case. This notice covers this tool only, not the Solace PubSub+ Connector for
-> IBM MQ that it configures and deploys.
+> [!IMPORTANT]
+> **Supported by Solace Professional Services only.** `solmq-conn-util` was
+> created by Solace Professional Services, who support it. For help with this
+> tool, contact your Solace Professional Services representative.
 
 Why the tool behaves the way it does. This is for someone changing it or judging
 a change. For using it, read [getting-started.md](getting-started.md),
@@ -229,7 +226,7 @@ terminal to ask on (`--no-prompt --delete-namespace` answers it) and a failed
 delete each keep the namespace with one `[warn]` row and exit 0. The deploy manifest
 carries no Namespace document either (`generate` emits one, for a manual apply):
 the namespace is read, and only an absent one is created, on its own, when this
-identity may.
+identity may, with the same ownership labels and annotations `generate` writes.
 
 **Teardown deletes what the file names, workload first.** Only `validate`,
 `generate` and `deploy` need the whole env file. `remove` decodes it strictly,
@@ -446,15 +443,15 @@ A key could only name a directory systemd ignores or the account cannot write.
 
 **Rootless needs a session, and linger.** `sudo`, `su` and cron strip
 `XDG_RUNTIME_DIR` and the bus address, which `systemctl --user` and `loginctl`
-need. `runner.ResolveQuadletScope` has `rootless.UserSession` derive what is
+need. `runner.ResolveQuadletScope` has `rootless.Host.UserSession` derive what is
 missing (and refuse a runtime directory that does not exist, exit 1), and the scope
 carries the result as `Env` for those calls alone: nothing is set
 process-wide, and podman's own calls never carry it. Without linger the user's
 manager stops at logout and starts nothing at boot, so a rootless deploy asks
-logind (`systemd.ShowLinger`) after the redeploy question and before any write
+logind (`systemd.Client.Linger`) after the redeploy question and before any write
 (a declined deploy changes nothing; when nothing changed and the unit is running,
 nothing is enabled or written), and turns
-it on for the user's own account (`systemd.EnableLinger`, which needs no
+it on for the user's own account (`systemd.Client.EnableLinger`, which needs no
 privilege). A refusal ends the deploy with the `sudo loginctl enable-linger <user>`
 an administrator runs. `validate` changes nothing, so a user that does not linger
 is a host error there.
@@ -483,9 +480,9 @@ restarts a unit. Nothing is written before the answer:
 
 1. The podman version is read first. The rendered unit is compared with the
    file on disk (a missing one is a change), and on podman 4.7 and newer each
-   secret's stored value is read back (`podman.SecretData`, `secret inspect
+   secret's stored value is read back (`podman.Client.SecretMatches`, `secret inspect
    --showsecret`, the release that also brings `secret create --replace`) and
-   compared exactly (`podman.SecretMatches`); a missing secret or a failed probe
+   compared exactly; a missing secret or a failed probe
    is a change. Below 4.7, or with a version that cannot be read, every secret
    counts as changed and none is probed. No digest of a value is written as a
    label, since a label goes on `secret create`'s argv, which any local user can
@@ -565,9 +562,9 @@ any uid. Group 0 is the default gid because the image's own files belong to it.
 **Rootless podman** maps uid 0 to the invoking user and higher ids into the
 subordinate ranges, which `useradd` sizes at 65536. `deploy` and `validate` ask
 `podman info` what is actually mapped (`podman.IDMap`), which covers a range an NSS
-source such as SSSD grants and which the files cannot show, and `rootless.CheckIDMap`
-refuses a numeric run-as id outside it. A refusal appends `rootless.SubIDFix`, the
-`usermod` line for a range `rootless.NextFreeRange` computes from `/etc/subuid` and
+source such as SSSD grants and which the files cannot show, and `rootless.CheckIDMaps`
+refuses a numeric run-as id outside it. A refusal appends `rootless.SubIDRefusal`, the
+`usermod` line for a range it computes from `/etc/subuid` and
 `/etc/subgid` (marked as not computed when they cannot be read), then this tool's
 own alternatives. Id 0 and `runAs: default` need no range. Deploy exits 1 before it
 stores or writes anything; validate reports a host error. The static
@@ -871,13 +868,13 @@ The docker and podman commands are built by the shared `containercli` package (t
 preflight `info` and its one failure message, compose with its file on stdin, the
 lifecycle verbs, the container listing, exec, upload and logs) and read back with
 `containercli/inspect`, which decodes `container inspect` and strips control
-characters (`inspect.Printable`) from anything the engine supplied before it is
+characters (`runner.Printable`) from anything the engine supplied before it is
 printed. This module calls the clients through the `runner.Runner` it hands in. Names
 read back from the engine are held to `containercli.ValidName` before they can reach an
 argv.
 
-- **Capture** is the module's: `runner.Combined` returns stdout and stderr merged in
-  arrival order, even when the command fails, and `runner.Split` keeps them apart, so
+- **Capture** is the module's: the runner returns stdout and stderr merged in
+  arrival order, even when the command fails, or keeps them apart, so
   a platform CLI that writes a warning to stderr whenever it likes (OpenShift greets
   `oc get` with a deprecation notice) cannot land that line in front of the JSON a
   client parses. The module's `kube`, `containercli`, `podman` and `systemd` clients

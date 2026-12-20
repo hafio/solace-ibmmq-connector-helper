@@ -6,9 +6,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hafio/go-deploy-utility/containerart/workload"
 	"github.com/hafio/go-deploy-utility/envblock"
 	"github.com/hafio/go-deploy-utility/envref"
-	"github.com/hafio/go-deploy-utility/kube"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/spec"
 )
 
@@ -346,7 +346,7 @@ func checkLibs(add func(string, string, ...any), k *spec.Kubernetes) {
 			add(fileEnv, "libs.pvc must set exactly one of 'create' or 'existing'")
 			return
 		}
-		if p.Existing != "" && !kube.ValidLabel(p.Existing) {
+		if p.Existing != "" && !workload.ValidDNSLabel(p.Existing) {
 			add(fileEnv, "libs.pvc.existing %q is not a valid DNS-1123 label", p.Existing)
 		}
 		if c := p.Create; c != nil {
@@ -382,7 +382,7 @@ func checkLibs(add func(string, string, ...any), k *spec.Kubernetes) {
 				add(fileEnv, "libs.download url %q must be http(s) and contain no spaces, quotes, or control characters", u)
 			}
 		}
-		if d.PVC != "" && !kube.ValidLabel(d.PVC) {
+		if d.PVC != "" && !workload.ValidDNSLabel(d.PVC) {
 			add(fileEnv, "libs.download.pvc %q is not a valid DNS-1123 label", d.PVC)
 		}
 	}

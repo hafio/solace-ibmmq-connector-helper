@@ -20,7 +20,7 @@ import (
 	"github.com/hafio/go-deploy-utility/containerart/kubernetes"
 	"github.com/hafio/go-deploy-utility/containerart/workload"
 	"github.com/hafio/go-deploy-utility/containerart/writer"
-	"github.com/hafio/go-deploy-utility/kube/nsgate"
+	"github.com/hafio/go-deploy-utility/kube"
 	"gopkg.in/yaml.v3"
 
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/consolidate"
@@ -609,7 +609,7 @@ func plainKey(key string) bool {
 // Namespace document: deleting one cascades to everything inside it, including
 // workloads this tool never deployed, so remove settles the namespace on its
 // own, separately confirmed. A kind the set never holds is an error.
-func Refs(namespace string, objects []nsgate.Object, pv string) (string, error) {
+func Refs(namespace string, objects []kube.Object, pv string) (string, error) {
 	var docs []kubernetes.Doc
 	for _, o := range objects {
 		d, err := nameOnly(o.Kind, kubernetes.Meta{Name: o.Name, Namespace: namespace})
@@ -682,10 +682,10 @@ func ManagementPort(in Input) int {
 // and the image-pull Secret only when its pull secret is built -- so the probes and
 // the objects written cannot drift. The libs PersistentVolume is cluster-scoped and
 // not listed.
-func Written(in Input) []nsgate.Object {
+func Written(in Input) []kube.Object {
 	storesName, _ := in.Kube.StoresSecretName()
 	pullName, _ := in.Kube.ImagePullSecretName(in.Image)
-	var out []nsgate.Object
+	var out []kube.Object
 	for _, o := range in.Kube.CreatedNames(in.Image, usesCredentials(in)) {
 		switch {
 		case o.Kind == "Service" && !in.Kube.HasService():

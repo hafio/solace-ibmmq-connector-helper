@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,7 +15,6 @@ import (
 	"github.com/hafio/go-deploy-utility/containercli"
 	"github.com/hafio/go-deploy-utility/exitcode"
 	"github.com/hafio/go-deploy-utility/kube"
-	"github.com/hafio/go-deploy-utility/kube/nsgate"
 	"github.com/hafio/go-deploy-utility/kube/rbac"
 	"github.com/hafio/go-deploy-utility/output"
 	"github.com/hafio/go-deploy-utility/podman"
@@ -36,6 +36,11 @@ func sysd(t *testing.T, f *runnertest.Fake, user bool, env ...string) *systemd.C
 	return c
 }
 
+// dirInfo is the FileInfo of a directory, the only part of a Stat the session repair reads.
+type dirInfo struct{ fs.FileInfo }
+
+func (dirInfo) IsDir() bool { return true }
+
 // scopeEnv is a ScopeEnv for a test: a fixed euid, the given environment, home
 // /home/alice, and a runtime directory that exists only where dirs says so. It
 // reads nothing from the real process.
@@ -44,13 +49,13 @@ func scopeEnv(euid int, vars map[string]string, dirs ...string) ScopeEnv {
 		Euid:   euid,
 		Getenv: func(k string) string { return vars[k] },
 		Home:   func() (string, error) { return "/home/alice", nil },
-		IsDir: func(p string) (bool, error) {
+		Stat: func(p string) (fs.FileInfo, error) {
 			for _, d := range dirs {
 				if d == p {
-					return true, nil
+					return dirInfo{}, nil
 				}
 			}
-			return false, nil
+			return nil, fs.ErrNotExist
 		},
 		Linux: true,
 	}
@@ -156,14 +161,14 @@ func TestResolveQuadletScope(t *testing.T) {
 			t.Errorf("a missing runtime directory is a plain failure (exit 1) naming it, got %v", err)
 		}
 		probeFails := scopeEnv(1000, nil)
-		probeFails.IsDir = func(string) (bool, error) { return false, errors.New("permission denied") }
+		probeFails.Stat = func(string) (fs.FileInfo, error) { return nil, errors.New("permission denied") }
 		if _, err = ResolveQuadletScope(probeFails, false); err == nil || !strings.Contains(err.Error(), "permission denied") {
 			t.Errorf("a probe that cannot run is an error carrying the cause, got %v", err)
 		}
 		// Off Linux there is no session to repair, and nothing is probed.
 		other := scopeEnv(1000, nil)
 		other.Linux = false
-		other.IsDir = func(string) (bool, error) { t.Error("no probe off Linux"); return false, nil }
+		other.Stat = func(string) (fs.FileInfo, error) { t.Error("no probe off Linux"); return nil, fs.ErrNotExist }
 		if got, err = ResolveQuadletScope(other, false); err != nil || len(got.Env) != 0 {
 			t.Errorf("non-Linux has no session: env=%v err=%v", got.Env, err)
 		}
@@ -174,8 +179,8 @@ func TestResolveQuadletScope(t *testing.T) {
 	})
 }
 
-// LiveScopeEnv reads this process, and statIsDir tells a missing path (no
-// answer to give) from one that cannot be looked at (an error).
+// LiveScopeEnv reads this process, and its Stat tells a missing path (fs.ErrNotExist)
+// from one that cannot be looked at (another error).
 func TestLiveScopeEnv(t *testing.T) {
 	env := LiveScopeEnv()
 	if env.Euid != os.Geteuid() || env.Linux != (runtime.GOOS == "linux") || env.Getenv == nil || env.Home == nil {
@@ -189,13 +194,16 @@ func TestLiveScopeEnv(t *testing.T) {
 	for _, c := range []struct {
 		path string
 		want bool
-	}{{dir, true}, {file, false}, {filepath.Join(dir, "gone"), false}} {
-		if got, err := env.IsDir(c.path); err != nil || got != c.want {
-			t.Errorf("IsDir(%q) = %v, %v, want %v, nil", c.path, got, err, c.want)
+	}{{dir, true}, {file, false}} {
+		if info, err := env.Stat(c.path); err != nil || info.IsDir() != c.want {
+			t.Errorf("Stat(%q) = %v, %v, want IsDir %v, nil", c.path, info, err, c.want)
 		}
 	}
-	if _, err := env.IsDir("bad\x00path"); err == nil {
-		t.Error("a path that cannot be looked at is an error, not a missing directory")
+	if _, err := env.Stat(filepath.Join(dir, "gone")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a missing path is fs.ErrNotExist, got %v", err)
+	}
+	if _, err := env.Stat("bad\x00path"); err == nil || errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a path that cannot be looked at is an error, not a missing directory, got %v", err)
 	}
 }
 
@@ -877,7 +885,7 @@ func TestKubernetesProbesUnknownAction(t *testing.T) {
 	if probes, err := KubernetesProbes("rollback", "", nil, false); err == nil || len(probes) != 0 {
 		t.Fatalf("unknown action must be rejected, got %+v, %v", probes, err)
 	}
-	if _, err := KubernetesProbes(ActionDeploy, "", []nsgate.Object{{Kind: "CronJob", Name: "x"}}, false); err == nil ||
+	if _, err := KubernetesProbes(ActionDeploy, "", []kube.Object{{Kind: "CronJob", Name: "x"}}, false); err == nil ||
 		!strings.Contains(err.Error(), "CronJob") {
 		t.Fatalf("a kind with no resource mapped must be an error naming it, got %v", err)
 	}
@@ -888,13 +896,13 @@ func TestKubernetesProbesUnknownAction(t *testing.T) {
 // claim's volume, and never namespaces: the namespace flow asks for that only when
 // the namespace is absent.
 func TestKubernetesProbesDeployAndRemoveSets(t *testing.T) {
-	base := []nsgate.Object{{Kind: "Deployment", Name: "d"}, {Kind: "Service", Name: "d"}, {Kind: "Secret", Name: "d-config"}}
-	withSecrets := append(append([]nsgate.Object(nil), base...),
-		nsgate.Object{Kind: "Secret", Name: "d-credentials"}, nsgate.Object{Kind: "Secret", Name: "d-stores"})
-	withPVC := append(append([]nsgate.Object(nil), withSecrets...), nsgate.Object{Kind: "PersistentVolumeClaim", Name: "d-libs"})
+	base := []kube.Object{{Kind: "Deployment", Name: "d"}, {Kind: "Service", Name: "d"}, {Kind: "Secret", Name: "d-config"}}
+	withSecrets := append(append([]kube.Object(nil), base...),
+		kube.Object{Kind: "Secret", Name: "d-credentials"}, kube.Object{Kind: "Secret", Name: "d-stores"})
+	withPVC := append(append([]kube.Object(nil), withSecrets...), kube.Object{Kind: "PersistentVolumeClaim", Name: "d-libs"})
 	for _, c := range []struct {
 		name    string
-		written []nsgate.Object
+		written []kube.Object
 		pv      bool
 		want    []string
 	}{

@@ -2,7 +2,7 @@ package spec
 
 import (
 	"github.com/hafio/go-deploy-utility/envblock"
-	"github.com/hafio/go-deploy-utility/kube/nsgate"
+	"github.com/hafio/go-deploy-utility/kube"
 	"gopkg.in/yaml.v3"
 )
 
@@ -255,24 +255,24 @@ func (k *Kubernetes) LibsPVCName() string {
 // remove derives its own set from the keys the file states
 // (gen.KubernetesRemoveSet). The libs PersistentVolume is cluster-scoped and
 // not listed.
-func (k *Kubernetes) CreatedNames(img *Image, creds bool) []nsgate.Object {
+func (k *Kubernetes) CreatedNames(img *Image, creds bool) []kube.Object {
 	name := k.Name
-	out := []nsgate.Object{
+	out := []kube.Object{
 		{Kind: "Deployment", Name: name},
 		{Kind: "Service", Name: name},
 		{Kind: "Secret", Name: name + ConfigSecretSuffix},
 	}
 	if n, created := k.CredentialsSecretName(); created && creds {
-		out = append(out, nsgate.Object{Kind: "Secret", Name: n})
+		out = append(out, kube.Object{Kind: "Secret", Name: n})
 	}
 	if n, created := k.StoresSecretName(); created {
-		out = append(out, nsgate.Object{Kind: "Secret", Name: n})
+		out = append(out, kube.Object{Kind: "Secret", Name: n})
 	}
 	if n, created := k.ImagePullSecretName(img); created {
-		out = append(out, nsgate.Object{Kind: "Secret", Name: n})
+		out = append(out, kube.Object{Kind: "Secret", Name: n})
 	}
 	if n := k.LibsPVCName(); n != "" {
-		out = append(out, nsgate.Object{Kind: "PersistentVolumeClaim", Name: n})
+		out = append(out, kube.Object{Kind: "PersistentVolumeClaim", Name: n})
 	}
 	return out
 }

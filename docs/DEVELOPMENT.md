@@ -1,12 +1,9 @@
 # solmq-conn-util -- development guide
 
-> [!WARNING]
-> **Not a supported Solace product.** `solmq-conn-util` was created by Solace
-> Professional Services and is supported only by Solace Professional Services --
-> not by Solace Support. For help with this tool, contact your Solace
-> Professional Services representative rather than opening a Solace Support
-> case. This notice covers this tool only, not the Solace PubSub+ Connector for
-> IBM MQ that it configures and deploys.
+> [!IMPORTANT]
+> **Supported by Solace Professional Services only.** `solmq-conn-util` was
+> created by Solace Professional Services, who support it. For help with this
+> tool, contact your Solace Professional Services representative.
 
 Building, testing and releasing `solmq-conn-util`. For why the code is shaped
 the way it is, see [DESIGN.md](DESIGN.md). For using the tool, start at
@@ -96,9 +93,9 @@ the build on drift. After changing a command:
 
 **Hand-written docs.** `TestSupportNoticeInHandWrittenDocs` requires the
 support notice built in `cmd/solmq-conn-util/support.go` (`supportNotice`, from
-the shared module's `notice` package) verbatim under the H1 of every
-hand-written doc (`README.md` and every page under `docs/`), and `TestSupportNoticeInGeneratorPage` holds the
-generator page to the same text.
+the shared module's `notice` package) verbatim under the H1 of every doc
+(`README.md` and every page under `docs/`, found by the check itself), and
+`TestSupportNoticeInGeneratorPage` holds the generator page to the same text.
 
 **Test catalogue.** [`test.md`](test.md) lists every test and case by package.
 Keep it in sync when a test or case changes. `TestTheCatalogueMatchesTheTests`
