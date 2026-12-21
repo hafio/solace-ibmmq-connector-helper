@@ -11,7 +11,7 @@ document: when a test or case is added, removed, or renamed, update the matching
 the same change. For build and release details see [DEVELOPMENT.md](DEVELOPMENT.md);
 for using the tool, see [getting-started.md](getting-started.md).
 
-Run the suite with `./scripts/dev.sh test` (`.\scripts\dev.ps1 test` on Windows);
+Run the suite with `./scripts/dev.sh test`;
 measure coverage with the `cov` task.
 
 Last recorded `cov` total, from `scripts/logs/cov.log` (2026-12-19): **96.5%**.
@@ -77,7 +77,7 @@ Last recorded `cov` total, from `scripts/logs/cov.log` (2026-12-19): **96.5%**.
 - Tests are cross-referenced by file and test name only -- no line numbers (they rot as
   tests move).
 
-73 test files, 1156 test functions, counted by the module's `cataloguetest` rule: a
+73 test files, 1155 test functions, counted by the module's `cataloguetest` rule: a
 top-level function named `Test` or `Test` and a non-lower-case rune, with one `*T`
 parameter and no result; `TestMain` is not counted, and the suite has none. The test below
 fails when this sentence, the table or a test row drifts from the tree. There is no `-update`
@@ -90,7 +90,7 @@ flag; edit the doc by hand.
 | internal/deploy | 2 | 48 |
 | internal/dockergen | 1 | 25 |
 | internal/examples | 1 | 11 |
-| internal/gen | 9 | 100 |
+| internal/gen | 9 | 99 |
 | internal/libs | 3 | 95 |
 | internal/logback | 1 | 4 |
 | internal/podmangen | 1 | 15 |
@@ -105,7 +105,7 @@ flag; edit the doc by hand.
 | internal/tls | 1 | 8 |
 | internal/validate | 13 | 141 |
 | internal/yamlwriter | 1 | 3 |
-| **Total** | 73 | 1156 |
+| **Total** | 73 | 1155 |
 
 ## internal/scan
 
@@ -156,7 +156,7 @@ Tests: [spec_test.go](../internal/spec/spec_test.go), [env_test.go](../internal/
 |------|------|----------|
 | TestParseWorkflowSolaceAndMQ | - | parses full solace source and mq target with dest kind, tls, truststore/keystore selections, key alias, props |
 | TestParseWorkflowConnRef | - | mq source with conn-ref resolves ConnRef, DestKind queue, Dest A.IN; SetsConnFields false |
-| TestBaseName | url / posix / windows / bare / empty | one shared BaseName splits on both separators, so a Windows-authored path resolves identically on Linux |
+| TestBaseName | url / posix / bare / empty | one shared BaseName splits on '/', so a path resolves identically wherever the CLI runs |
 | TestWorkflowFileLess | 10 vs 2 / workflow-10 vs workflow-2 / 1 vs 10 | names compare byte by byte, the order a directory listing shows, so 10.yaml takes an earlier id than 2.yaml and a name that is a prefix of another sorts first |
 | TestWorkflowFileLess | workflow-02 vs workflow-10 / 10.yaml vs 10.yml / B vs a | zero-padded names keep their numbers in step with their ids, equal stems fall through to the suffix, and the order is bytes, not a locale's collation (upper case first) |
 | TestWorkflowFileLess | reversed pairs / x vs x | the reverse of every pair is false and no name is less than itself -- the strict order sort.Slice requires |
@@ -275,7 +275,7 @@ Tests: [spec_test.go](../internal/spec/spec_test.go), [env_test.go](../internal/
 | TestImagePullAccount | - | UserCred, PassCred and HasPullAccount, nil-safe; any half counts |
 | TestNormalizeRunAs | empty / bare / pair / default / other | the default step before the module's check: empty is 1000:0, a bare uid is uid:0, anything else is kept |
 | TestParseCertAliases | list key / mapping key / empty / repeated | each is refused naming the store; distinct aliases parse |
-| TestLoadEnvExpandsEveryPathKey | - | every path key expands a leading ~ (backslashes turned to '/'); an alias stays a name; home is asked once per key |
+| TestLoadEnvExpandsEveryPathKey | - | every path key expands a leading ~; an alias stays a name; home is asked once per key |
 | TestLoadEnvLeavesOtherValuesAsWritten | - | paths without ~ and ${...} values (paths, javaOptions) stay as written; home is never asked |
 | TestLoadEnvPathRefusals | - | a nil home fails a ~ path; ~user is refused; a failing home keeps its cause; errors are joined with their keys; a decode error comes first |
 | TestExpandPathsOnAnEmptyEnv | - | nothing to expand returns nil |
@@ -739,7 +739,7 @@ Tests: [runner_test.go](../internal/runner/runner_test.go)
 
 | Test | Case | Verifies |
 |------|------|----------|
-| TestResolveQuadletScope | the six rootless decisions | scope resolved from injected inputs (euid, rootful, getenv, home, isDir, Linux), never the process, so there is no skip as root and no HOME redirect: non-root rootless, non-root asking for rootful refused, root asking for rootful rootful, root without it refused, and no euid (Windows) rootless or rootful with no session; a refusal is a usage error (exit 2) naming `podman.rootful` |
+| TestResolveQuadletScope | the six rootless decisions | scope resolved from injected inputs (euid, rootful, getenv, home, isDir, Linux), never the process, so there is no skip as root and no HOME redirect: non-root rootless, non-root asking for rootful refused, root asking for rootful rootful, root without it refused, and no euid rootless or rootful with no session; a refusal is a usage error (exit 2) naming `podman.rootful` |
 | TestResolveQuadletScope | XDG_CONFIG_HOME | an absolute value moves the rootless unit directory, a relative one is a usage error naming it, rootful ignores it |
 | TestResolveQuadletScope | unresolvable home | the home lookup error is carried in a usage error |
 | TestResolveQuadletScope | session | a stripped session is derived (XDG_RUNTIME_DIR and the bus), an inherited one is left alone, a missing runtime directory or a probe that cannot run is a plain error (exit 1), and non-Linux and rootful scopes have no session and probe nothing |
@@ -896,10 +896,10 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 | TestSafeTokenCharset | plain name / empty | accepted |
 | TestSafeTokenCharset | embedded tilde / leading tilde / metacharacter / $ / backslash / space | refused: charset.UnsafeChars plus '~' |
 | TestSafeTokenCharset | unicode space / next line / DEL / C1 as UTF-8 / zero-width space / invalid UTF-8 | refused: whitespace over all of Unicode, control (C0, DEL, C1) and invisible characters, and invalid UTF-8 |
-| TestSafeHostPathCharset | unix path / windows path / 8.3 short name | accepted: a host path admits a backslash and a tilde |
+| TestSafeHostPathCharset | unix path / embedded tilde / backslash / space / shell metacharacter / quote / C1 control / invisible character / invalid UTF-8 | a host path admits a tilde and refuses everything else SafeToken refuses, a backslash included |
 | TestSafeHostPathCharset | space / metacharacter / quote / C1 as UTF-8 / zero-width space / invalid UTF-8 | refused, the same as SafeToken |
-| TestSafeHostPathAllowsWindowsShortNames | RUNNER~1 / PROGRA~1 / ~/certs | a tilde is legal in a host path: 8.3 short names are real directories an operator cannot rename, and no sink expands one (argv only, no shell; systemd does not expand in a unit directive; ordinary inside a compose scalar) |
-| TestSafeHostPathAllowsWindowsShortNames | space / newline / $ / ; / \| / * / () / # / ! / backtick | every other metacharacter is still refused -- the tilde is the only concession, and only for paths |
+| TestSafeHostPathAllowsTildes | RUNNER~1 / PROGRA~1 / ~/certs | a tilde is legal in a host path: a POSIX directory name may hold one, and no sink expands one (argv only, no shell; systemd does not expand in a unit directive; ordinary inside a compose scalar) |
+| TestSafeHostPathAllowsTildes | space / newline / $ / ; / \| / * / () / # / ! / backtick / backslash | every other metacharacter is still refused -- the tilde is the only concession, and only for paths |
 | TestSafeToken | kubectl | SafeToken returns true |
 | TestSafeToken | docker | SafeToken returns true |
 | TestSafeToken | --context=prod | SafeToken returns true |
@@ -958,7 +958,7 @@ Tests: [validate_test.go](../internal/validate/validate_test.go), [validate_extr
 | TestRestartIsEachEnginesOwnWord | docker / podman | each engine's restart words pass and another word is the module's error naming the key |
 | TestCheckContainerHostPathsUnsafe | newline in tls.stores.ts.existing.pkcs12 | docker's bind-mounted store path rejected |
 | TestCheckContainerHostPathsUnsafe | space in libs.dir | podman.libs.dir rejected |
-| TestCheckContainerHostPathsUnsafe | windows paths | `C:\certs\...` store paths and `C:\libs` accepted (backslash and colon permitted) |
+| TestCheckContainerHostPathsUnsafe | a backslash in a store path / a colon in a store path | a store path with a backslash is refused naming its key; one with a colon validates |
 | TestCheckKubeSecretNames | credentials / imagePull existing | a Secret name that is not a DNS-1123 name is the module's error under kubernetes.secrets.credentials.existing or kubernetes.secrets.imagePull.existing |
 | TestCheckLibsNFSFields | newline in nfs.server | rejected against the host charset |
 | TestCheckLibsNFSFields | newline in nfs.path | rejected against the host-path charset |
@@ -1131,11 +1131,10 @@ Tests: [gen_extra_test.go](../internal/gen/gen_extra_test.go), [gen_runas_test.g
 | TestCreatedStoresOnEachPlatform | docker | the plan carries the store as a trusted docker store with no bind mount, the compose mounts its secret, and ResolveDockerStores returns its base64 -- the built truststore -- and a 64-hex digest that does not change while the store does not |
 | TestCreatedStoresOnEachPlatform | config | generate config references the created store at its mount path and reads nothing |
 | TestCreatedStoreWarningsSurface | kubernetes / podman | a created store's expiry warning reaches the operator on both build paths |
-| TestResolveDockerStoresLimits | over the limit | a store whose base64 form would not fit one environment variable fails naming the store, its sizes, the limit and the host |
+| TestResolveDockerStoresLimits | over the limit | a store whose base64 form would not fit one environment variable fails naming the store, its sizes and the limit |
 | TestResolveDockerStoresLimits | a build failure | a store that does not build stops the deploy |
 | TestResolveDockerStoresLimits | no selected store | no environment, no warning, no error |
 | TestResolveDockerStoresDigestsExistingStores | - | an existing store's bytes, read from its mount path, enter the digest: unchanged keeps it, replaced in place changes it; one its password does not open stops the deploy, one this user cannot read warns and stays out, a missing one is the host checks' to report |
-| TestEnvVarMax | windows / linux / darwin | 32767 on Windows, 131072 elsewhere |
 | TestValidateReadsWhatDeployReads | a readable existing store | kubernetes and podman read it, nothing is reported |
 | TestValidateReadsWhatDeployReads | a missing existing store, kubernetes / podman | each reports the unreadable store, naming its key and path |
 | TestValidateReadsWhatDeployReads | missing under two platforms | read once, reported once |
@@ -1152,14 +1151,14 @@ Tests: [gen_extra_test.go](../internal/gen/gen_extra_test.go), [gen_runas_test.g
 | TestValidateReadsWhatDeployReads | a store in an operator's Secret | not read or built on kubernetes |
 | TestValidateReadsWhatDeployReads | a store in an operator's Secret, podman | still read for podman, which needs its file |
 | TestValidateReadsWhatDeployReads | an expiring certificate | warned once across kubernetes, podman and docker |
-| TestValidateReadsWhatDeployReads | over the kubernetes Secret / a podman secret / a windows environment variable | each platform's size error; the same docker store fits on linux |
+| TestValidateReadsWhatDeployReads | over the kubernetes Secret / a podman secret / an environment variable | each platform's size error; a docker store within the environment variable limit passes |
 | TestValidateReadsWhatDeployReads | every case | a store nothing selects is never read |
 | TestValidateStoreBytesWithoutAccess | no file access | an existing store is reported unread, never passed |
 | TestValidateStoreBytesWithoutAccess | no environment access / a literal password | a created store is built with the stand-in, or with its literal as written |
 | TestKubernetesSecretProbes | - | the probes are each operator Secret a selected store names, with every key the volume lists, then an existing credentials Secret with every mount name |
 | TestKubeConfigSecretSizeError | - | the config Secret is held to the 256 KiB kubectl apply carries, counting each file in base64 as the stores Secret does (application.yml, the status script, the logback config): a set that fits passes, the cap itself passes, one more base64 group is refused, and the message names the Secret and each file's share |
 | TestKubeConfigSecretSizeAgreesAcrossValidateAndGenerate | - | a spec grown past what kubectl apply carries in base64 is refused by validate and by GenerateKubernetes with the one error naming the Secret `solmq-config`, one workflow passes validate, and a failing random source does not fail validate (it sizes with the placeholder password) |
-| TestDockerFilesSizeError | linux / windows / two-byte characters / surrogate pair | a generated file as `NAME=value` and its NUL fits one environment variable at the limit (131072 on Linux, 32767 on Windows) and is refused one over it, naming the file, its size, the limit and the remedy and never its text; Windows counts UTF-16 characters, not bytes |
+| TestDockerFilesSizeError | at the limit / over the limit / two-byte characters | a generated file as `NAME=value` and its NUL fits one environment variable at the limit (131072 bytes) and is refused one over it, naming the file, its size, the limit and the remedy and never its text; the size is counted in bytes |
 | TestDockerFileKVs | files / none | the environment for the generated files is each text under its variable in the plan's order, and nothing without files |
 | TestCheckExistingStore | a truststore / a keystore / a store used both ways | each opens with its password: no finding |
 | TestCheckExistingStore | the wrong password / the wrong literal | an error naming the store, its file and the password field |
@@ -1218,7 +1217,7 @@ Tests: [gen_extra_test.go](../internal/gen/gen_extra_test.go), [gen_runas_test.g
 | TestGenerateKubernetesCarriesStatusScript | - | the config Secret gets a quoted "status" key carrying the rendered script in base64, addressed to spec.StatusUserName on the resolved management port |
 | TestGenerateDockerCarriesStatusScript | - | compose gets a second top-level secret (`<name>-status`) read from `_GEN_STATUS_SCRIPT`, mounted at statusscript.ContainerPath, holding none of the script; the plan carries the rendered script under that variable |
 | TestGenerateDockerKeepsFileTextOutOfTheCompose | - | the plan lists each file under its variable (application.yml, status script, logback with syslog) with its text, the compose document reads each from its variable, and neither the first line of any file nor the status password taken from application.yml appears in it |
-| TestDockerFileSizeAgreesAcrossValidateAndGenerate | windows at the limit / windows over the limit / linux over the windows limit | a spec grown to one character under and over the 32767 an environment variable holds on Windows: validate and generate both accept the first and both refuse the second with the one error naming the application.yml and its variable, and both accept the second on Linux |
+| TestDockerFileSizeAgreesAcrossValidateAndGenerate | at the limit / over the limit | a spec grown to one byte under and over the 131072 an environment variable holds: validate and generate both accept the first and both refuse the second with the one error naming the application.yml and its variable |
 | TestGeneratePodmanCarriesStatusScript | - | the plan carries `<name>-application.yml` and `<name>-status-script` with their rendered content, the unit mounts each from podman's secret store at its fixed path, and no Volume= appears without libs |
 | TestGeneratePodmanCarriesLogbackOnlyWithSyslog | no syslog | neither a `<name>-logback-spring.xml` file on the plan nor any logback mount in the unit |
 | TestGeneratePodmanCarriesLogbackOnlyWithSyslog | syslog | the plan carries the rendered logback-spring.xml as `<name>-logback-spring.xml` and the unit mounts it from the secret store at the image's logback path |
@@ -1717,23 +1716,23 @@ Tests: [main_test.go](../cmd/solmq-conn-util/main_test.go), [lifecycle_test.go](
 | TestAbbreviationDocTableShape | - | every table row has its header's cell count, counted honouring the `\|` escape tableCell writes, so an unescaped delimiter in a flag Meaning fails instead of silently rendering a broken table |
 | TestVerbUsagePages | one subtest per verb | every per-command page carries its Synopsis, description, every target word (and set) with its summary, every modeled flag the verb takes -- each spelling plus its terse Usage text, wrap-tolerantly asserted -- and its example; no alias appears and no line exceeds the width budget |
 | TestVerbUsagePages | orphans and platform shorts | every modeled flag is listed by at least one verb (a flag no verb lists would appear on no help page at all), and `--platform`'s Usage text names each short spelling from platformAliasList |
-| TestAutoCompleteDispatchPrintsScript | bash / zsh / fish / powershell | `auto-complete <shell>` exits 0, writes the script to stdout, and never reaches the runner |
-| TestCompletionGoldenInSync | bash / zsh / fish / powershell | each rendered script equals its snapshot under cmd/solmq-conn-util/testdata/completions; -update rewrites them |
-| TestCompletionCoversModel | bash / zsh / fish / powershell | every modeled verb, target, flag spelling and verb alias reaches every shell (fish exempts a verb with no targets/posarg/flags, e.g. version, which has nothing beyond word 1 to normalize), with descriptions in the three shells that show them |
+| TestAutoCompleteDispatchPrintsScript | bash / zsh / fish | `auto-complete <shell>` exits 0, writes the script to stdout, and never reaches the runner |
+| TestCompletionGoldenInSync | bash / zsh / fish | each rendered script equals its snapshot under cmd/solmq-conn-util/testdata/completions; -update rewrites them |
+| TestCompletionCoversModel | bash / zsh / fish | every modeled verb, target, flag spelling and verb alias reaches every shell (fish exempts a verb with no targets/posarg/flags, e.g. version, which has nothing beyond word 1 to normalize), with descriptions in the two shells that show them |
 | TestCompletionOnlyDownloadJarHasSets | - | pins the third command level to exactly where the model puts it: no target other than download/jar carries a non-empty Sets list |
-| TestCompletionThirdLevelOffersSets | bash / zsh / fish / powershell | once "download jar" (or alias "dl jar") is typed, every renderer offers the mq/syslog sets by name and description |
-| TestCompletionThirdLevelUnlocksPosArg | bash / zsh / fish / powershell | the trailing [dir] positional is offered only after all three words (verb, target, set) are typed, never after just "download jar" |
-| TestCompletionRecognizesFlagAliases | bash / zsh / powershell | every spelling flag.Parse accepts (-e, --e, -env, `--env`) is in the value-skipping table, so a value is never mistaken for a positional |
+| TestCompletionThirdLevelOffersSets | bash / zsh / fish | once "download jar" (or alias "dl jar") is typed, every renderer offers the mq/syslog sets by name and description |
+| TestCompletionThirdLevelUnlocksPosArg | bash / zsh / fish | the trailing [dir] positional is offered only after all three words (verb, target, set) are typed, never after just "download jar" |
+| TestCompletionRecognizesFlagAliases | bash / zsh | every spelling flag.Parse accepts (-e, --e, -env, `--env`) is in the value-skipping table, so a value is never mistaken for a positional |
 | TestCompletionDownloadFlagsDescribed | - | all four download flags (`--url`, `--version`, `--omit-lib-file`, `--include-provided`) are modeled by exact Long spelling, with the description reaching every shell that carries one (bash compgen word lists carry none) |
-| TestCompletionOmitLibFileCompletesFiles | bash / zsh / fish / powershell | `--omit-lib-file` completes file paths in every shell, the same value kind `-e`, `--env` already gets |
-| TestCompletionShellStructure | bash / zsh / fish / powershell | each script keeps the registration line that makes it load, and the zsh script opens with #compdef |
-| TestCompletionVerbAliasesResolveToCanonical | bash / zsh / fish / powershell | each shell's own alias-normalization construct ($verb= case arm, __fish_seen_subcommand_from, $verbAlias[...]) maps every verb alias to its canonical verb name (same fish exemption as TestCompletionCoversModel) |
-| TestCompletionVerbAliasesNotOfferedAtWordOne | bash / zsh / fish / powershell | no verb alias appears in the position-1 candidate list (compgen -W, the zsh verbs array, the __fish_use_subcommand lines, the powershell $verbs array) -- recognized everywhere, but never offered on TAB |
-| TestCompletionValueKindsReachScripts | bash / zsh / fish / powershell | a path flag completes files and `examples` completes directories in every shell |
-| TestCompletionOutputIsPlainASCIILF | bash / zsh / fish / powershell | generated scripts are plain ASCII, LF only, newline-terminated |
-| TestCompletionModelMetadataComplete | - | every verb has a description and a known PosArg, every flag a known Arg and a non-empty Meaning, every modeled shell a renderer and a snapshot; verb/target names and verb/target aliases stay [a-z0-9-] for unquoted case patterns, no alias collides with another verb, another alias, a target under the same verb, or -h/`--help`, and no description carries an apostrophe -- fish escapes it, powershell doubles it and zsh passes it through bashQuote, so the raw text would never appear in those scripts |
+| TestCompletionOmitLibFileCompletesFiles | bash / zsh / fish | `--omit-lib-file` completes file paths in every shell, the same value kind `-e`, `--env` already gets |
+| TestCompletionShellStructure | bash / zsh / fish | each script keeps the registration line that makes it load, and the zsh script opens with #compdef |
+| TestCompletionVerbAliasesResolveToCanonical | bash / zsh / fish | each shell's own alias-normalization construct ($verb= case arm, __fish_seen_subcommand_from) maps every verb alias to its canonical verb name (same fish exemption as TestCompletionCoversModel) |
+| TestCompletionVerbAliasesNotOfferedAtWordOne | bash / zsh / fish | no verb alias appears in the position-1 candidate list (compgen -W, the zsh verbs array, the __fish_use_subcommand lines) -- recognized everywhere, but never offered on TAB |
+| TestCompletionValueKindsReachScripts | bash / zsh / fish | a path flag completes files and `examples` completes directories in every shell |
+| TestCompletionOutputIsPlainASCIILF | bash / zsh / fish | generated scripts are plain ASCII, LF only, newline-terminated |
+| TestCompletionModelMetadataComplete | - | every verb has a description and a known PosArg, every flag a known Arg and a non-empty Meaning, every modeled shell a renderer and a snapshot; verb/target names and verb/target aliases stay [a-z0-9-] for unquoted case patterns, no alias collides with another verb, another alias, a target under the same verb, or -h/`--help`, and no description carries an apostrophe -- fish escapes it and zsh passes it through bashQuote, so the raw text would never appear in those scripts |
 | TestPlainText | code spans stripped / newline folded / tab and CR folded / whitespace runs collapse / trimmed / control chars dropped / empty / only backticks / punctuation preserved | model text is reduced to a single-line tooltip that cannot break the enclosing shell statement |
-| TestShellQuoting | plain / empty / apostrophe / backslash / dollar and backtick / double quote / semicolon and pipe | bashQuote, fishQuote and psQuote each neutralize their shell's escape rules |
+| TestShellQuoting | plain / empty / apostrophe / backslash / dollar and backtick / double quote / semicolon and pipe | bashQuote and fishQuote each neutralize their shell's escape rules |
 | TestZshEntry | plain / colon in the value escaped / colon in the description left alone / apostrophe quoted / empty description | _describe entries split on the intended colon only |
 | TestFlagAliasesAndOffered | short and long pair / long only | flagOffered suggests the documented spellings, flagAliases lists all four dash forms, fishFlagSpec renders -s/-l correctly |
 | TestTheCatalogueMatchesTheTests | - | `cataloguetest.Assert` over the repository root: every test function is listed by name (one row per function, one table per same-named function), no row names a test that is gone, the summary sentence and the Package, Files, Tests table match the tree by the module's counting rule |
@@ -1754,7 +1753,7 @@ The `logs` verb shares status's platform resolution and instance discovery (inst
 | TestLogsPreviousIsKubernetesOnly | docker / podman | the one refusal that needs the resolved platform: `--previous` is refused as `--previous is not supported on <platform>: it applies to kubernetes`, before the preflight probe, so a flag that cannot work does not first make the operator wait on a daemon |
 | TestLogsPreviousReachesTheKubernetesArgv | - | where the concept exists, `--previous` arrives as kubectl's own -p |
 | TestLogsFollowReadsTheOneInstance | - | the accepted case: -f reaches the argv and a clean end is exit 0 |
-| TestLogsFollowCancelledByTheOperatorEndsClean | - | the operator's Ctrl-C ends a follow with exit 0 and nothing on stderr: the shared runner reports the cancel as an error wrapping `context.Canceled`, and logs reads it as the clean end (skipped on windows, where a process cannot be sent an interrupt) |
+| TestLogsFollowCancelledByTheOperatorEndsClean | - | the operator's Ctrl-C ends a follow with exit 0 and nothing on stderr: the shared runner reports the cancel as an error wrapping `context.Canceled`, and logs reads it as the clean end |
 | TestLogsFollowFailureIsNotACleanEnd | follow, engine failure | a follow that fails without being cancelled exits 1 and names the instance |
 | TestLogsFollowFailureIsNotACleanEnd | follow, canceled error but a live context | an error that merely wraps `context.Canceled` while the follow's own context is live is a failure, not a cancel |
 | TestLogsFollowFailureIsNotACleanEnd | one-shot read, canceled error | only `--follow` has a clean end: a one-shot read that wraps `context.Canceled` is exit 1 |
@@ -1811,7 +1810,7 @@ names-only teardown cases),
 
 | Test | Case | Verifies |
 |------|------|----------|
-| TestInstanceCommandResolution | kubeConfig and clientNotices: section / default x kubernetes, docker, podman / nil env | the kubernetes client keys (cli, contextFile with backslashes turned to `/`, context), docker's and podman's cli keys reach the clients' configs; a nil section is the defaults; a non-standard program is named in the notice |
+| TestInstanceCommandResolution | kubeConfig and clientNotices: section / default x kubernetes, docker, podman / nil env | the kubernetes client keys (cli, contextFile as written, context), docker's and podman's cli keys reach the clients' configs; a nil section is the defaults; a non-standard program is named in the notice |
 | TestInstanceNamespaceResolution | override / section / absent / nil env / docker / podman | the same three steps for the namespace, and that it stays empty on docker/podman, which have no such concept |
 | TestConfiguredInstanceName | docker / podman / each section absent / nil env | the single container name each engine section names, and that a missing-section error names the section that is absent rather than just reporting nothing found |
 | TestNoPodsFoundExplainsTheBranchItCameFrom | image search / deployment / named pods | an empty result is explained in the terms of whichever discovery produced it, so a deployment is never quoted back at someone who named pods directly |

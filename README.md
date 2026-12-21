@@ -11,6 +11,8 @@ IBM MQ** (2.x and 3.x), generates the Kubernetes, Docker Compose or Podman
 artifacts that run it, and deploys, inspects and tears those down by driving
 `kubectl`/`oc`, `docker` or `podman`.
 
+Supported hosts: Linux and macOS.
+
 - One `env.yaml` holds the connector defaults, reusable connections, named TLS
   stores and a section per platform.
 - Credentials are declared as environment variable names and reach the

@@ -37,7 +37,7 @@ command model in
 - `validate` (`vld`)
 - `examples` (`eg`) `[dir]`
 - `download` (`dl`) -> `jar` -> `mq` | `syslog`
-- `auto-complete` -> `bash` | `zsh` | `fish` | `powershell`
+- `auto-complete` -> `bash` | `zsh` | `fish`
 - `help` (`-h`, `--help`)
 
 ## All commands
@@ -64,7 +64,6 @@ command model in
 | `solmq-conn-util auto-complete bash` | Print the bash completion script |
 | `solmq-conn-util auto-complete zsh` | Print the zsh completion script |
 | `solmq-conn-util auto-complete fish` | Print the fish completion script |
-| `solmq-conn-util auto-complete powershell` | Print the PowerShell completion script |
 | `solmq-conn-util help [verb]` | Print this summary, or the help page of one verb |
 
 ## Flags
@@ -404,14 +403,6 @@ Print the fish completion script.
 
 ```sh
 solmq-conn-util auto-complete fish > ~/.config/fish/completions/solmq-conn-util.fish
-```
-
-#### `solmq-conn-util auto-complete powershell`
-
-Print the PowerShell completion script.
-
-```sh
-solmq-conn-util auto-complete powershell > solmq-conn-util-completion.ps1
 ```
 
 ### help

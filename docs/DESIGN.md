@@ -332,9 +332,8 @@ set, as text, in the environment of the compose child only (`_GEN_APPLICATION_YM
 `_GEN_STATUS_SCRIPT`, `_GEN_LOGBACK`, `_GEN_STORES_INIT`), next to the created
 stores, and taken into the deploy digest, so a changed file is noticed and the
 redeploy question is asked. The prefix is reserved for the tool, so no credential or
-created store can take one. Each must fit one environment variable (131072 bytes on
-Linux, 32767 characters on Windows); `validate`, `generate` and `deploy` refuse one
-that does not, naming the file.
+created store can take one. Each must fit one environment variable (131072 bytes);
+`validate`, `generate` and `deploy` refuse one that does not, naming the file.
 
 **Secrets use compose's environment provider** and the long `secrets:` syntax.
 The short form always lands at `/run/secrets/<name>`, and the connector reads
@@ -348,8 +347,8 @@ every such store into a `tmpfs` at `/app/external/classpath/truststores` on
 every start and then runs the image's own command. Setting `entrypoint:` drops
 the image's command, so the compose file carries it as `command:`; `deploy`
 compares that with the image the engine reports and refuses an image that starts
-any other way. A store too large for one environment variable (131072 bytes on
-Linux, 32767 characters on Windows) fails the deploy by name.
+any other way. A store too large for one environment variable (131072 bytes) fails the
+deploy by name.
 
 **The `deploy-sha256` label makes compose recreate on any change, and tells
 `deploy` whether it will.** Compose compares a service's configuration, which
@@ -895,8 +894,8 @@ argv.
   own exit status and reserves the error for a child that never started. No context: a
   session is ended from inside by typing `exit`, and the runner never interrupts it.
   The module's `Attach` (`clientcore.Attach`, reached through the runner) catches
-  Ctrl-C for every session and turns on escape processing on a Windows terminal; this
-  tool does neither itself. It catches the signal with `signal.Notify` onto a channel
+  Ctrl-C for every session; this
+  tool does not itself. It catches the signal with `signal.Notify` onto a channel
   nobody reads, which keeps the parent alive while the terminal delivers the interrupt
   to the child. Not `signal.Ignore`, whose `SIG_IGN` would be inherited across exec and
   leave the container's shell uninterruptible.

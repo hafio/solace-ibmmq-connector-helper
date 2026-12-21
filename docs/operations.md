@@ -39,7 +39,7 @@ example per command is [commands.md](commands.md); every short spelling is in
 | `validate` | `vld` | lint `env.yaml` and the workflows |
 | `examples [dir]` | `eg` | write a starter set |
 | `download jar mq\|syslog [dir]` | `dl` | fetch jars from Maven Central |
-| `auto-complete bash\|zsh\|fish\|powershell` | | print a completion script |
+| `auto-complete bash\|zsh\|fish` | | print a completion script |
 | `version` | `ver` | print the build's version |
 | `help [verb]` | | usage, or one verb's page |
 
@@ -870,7 +870,7 @@ added.
 ## 12. Shell completion
 
 ```sh
-solmq-conn-util auto-complete bash|zsh|fish|powershell
+solmq-conn-util auto-complete bash|zsh|fish
 ```
 
 Prints a completion script for verbs, targets, flags, a path after `-e`/`-o`
@@ -891,16 +891,11 @@ solmq-conn-util auto-complete zsh > ~/.zsh/completions/_solmq-conn-util
 #   in ~/.zshrc, ahead of compinit:  fpath=(~/.zsh/completions $fpath)
 ```
 
-```powershell
-solmq-conn-util auto-complete powershell >> $PROFILE
-```
-
 | Shell | Gotcha |
 |---|---|
 | bash | `/etc/bash_completion.d/` is read only where the bash-completion package is installed; the `source` line needs nothing |
 | zsh | `compinit` caches: `rm -f ~/.zcompdump* && exec zsh` |
 | fish | `solmq-conn-util auto-complete fish \| source` covers the current session |
-| PowerShell | `\| Out-String \| Invoke-Expression` is the current session only |
 
 The scripts complete the command named `solmq-conn-util`. Rename a downloaded
 release binary (`solmq-conn-util-linux-amd64`) to that name, or completion will

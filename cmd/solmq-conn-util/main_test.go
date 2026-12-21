@@ -3180,7 +3180,7 @@ func (dirInfo) IsDir() bool { return true }
 // ordinary user (euid 1000, "alice") whose home is home, with an empty
 // environment, no session to repair (not Linux, so no linger or subordinate-id
 // probe) and no subuid or subgid file. It reads nothing from the real process, so
-// a podman test passes the same as root, as another user, or on Windows.
+// a podman test passes the same as root or as another user.
 func testHost(home string) hostFacts {
 	return hostFacts{
 		scope: runner.ScopeEnv{
@@ -3213,8 +3213,7 @@ func useHost(a *app, h hostFacts) {
 func podmanQuadletHome(t *testing.T, a *app) string {
 	t.Helper()
 	home := t.TempDir()
-	t.Setenv("HOME", home)        // unix
-	t.Setenv("USERPROFILE", home) // windows
+	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", "")
 	useHost(a, testHost(home))
 	return filepath.Join(home, ".config", "containers", "systemd")
@@ -3855,7 +3854,6 @@ tls:
 	if _, err := os.Stat(unit); err != nil {
 		t.Fatalf("unit not written to %s: %v", quadletDir, err)
 	}
-	// AssertMode skips Windows, where perms are not faithfully reproduced on the CI runner.
 	filetest.AssertMode(t, unit, quadlet.FileMode)
 	if ents, _ := os.ReadDir(quadletDir); len(ents) != 1 {
 		t.Errorf("the quadlet dir should hold only the unit, got %d entries", len(ents))
@@ -7821,9 +7819,6 @@ func TestLogsFollowReadsTheOneInstance(t *testing.T) {
 // error wrapping context.Canceled, and logs reads that as the operator ending
 // the follow, so it exits 0 with nothing on stderr.
 func TestLogsFollowCancelledByTheOperatorEndsClean(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("a process cannot be sent os.Interrupt on windows")
-	}
 	q := streamFake([]queuedResp{{"", nil}}, []streamed{{interrupt: true}})
 	var code int
 	stderr := capturetest.Stderr(t, func() {
@@ -8800,11 +8795,10 @@ func TestInstanceCommandResolution(t *testing.T) {
 		})
 	}
 
-	// The kubeconfig path a Windows config writes is read with '/', which every
-	// kubectl reads the same.
-	kc := kubeConfig(&spec.Kubernetes{Kubernetes: envblock.Kubernetes{ContextFile: `C:\kube\config`, Context: "prod"}})
-	if kc.ContextFile != "C:/kube/config" || kc.Context != "prod" {
-		t.Errorf("kubeConfig = %+v, want the file with '/' and the context", kc)
+	// The context file passes through as written.
+	kc := kubeConfig(&spec.Kubernetes{Kubernetes: envblock.Kubernetes{ContextFile: "/kube/config", Context: "prod"}})
+	if kc.ContextFile != "/kube/config" || kc.Context != "prod" {
+		t.Errorf("kubeConfig = %+v, want the file and the context as written", kc)
 	}
 	if kc := kubeConfig(nil); kc.CLI != "" || kc.ContextFile != "" || kc.Context != "" {
 		t.Errorf("a nil section is the defaults, got %+v", kc)
@@ -8946,8 +8940,6 @@ func TestVersionOutputShape(t *testing.T) {
 // ---- absPath ----------------------------------------------------------------------
 
 func TestAbsPath(t *testing.T) {
-	// t.TempDir is absolute on every platform; a rooted path without a volume
-	// (a bare backslash prefix) is NOT absolute on Windows, so it cannot serve here.
 	abs := t.TempDir()
 	if got := absPath("base", abs); got != abs {
 		t.Errorf("absolute input must pass through: got %q", got)

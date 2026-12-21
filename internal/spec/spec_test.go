@@ -476,15 +476,11 @@ func TestUserSecretLiteralAndEnv(t *testing.T) {
 
 func TestBaseName(t *testing.T) {
 	// One definition serves the store mount path, the Kubernetes stores-Secret
-	// data key, and the libs download filename, so it must resolve a
-	// Windows-authored path the same way wherever the CLI runs. The deploy copy
-	// used to leave backslashes alone, which only stayed safe because validation
-	// happened to reject them upstream.
+	// data key, and the libs download filename, so it must resolve a path the
+	// same way wherever the CLI runs.
 	cases := []struct{ in, want string }{
 		{"https://repo/a.jar", "a.jar"},
 		{"a/b/c.jks", "c.jks"},
-		{`a\b\c.jks`, "c.jks"},
-		{`C:\certs\truststore.jks`, "truststore.jks"},
 		{"noslash", "noslash"},
 		{"", ""},
 	}

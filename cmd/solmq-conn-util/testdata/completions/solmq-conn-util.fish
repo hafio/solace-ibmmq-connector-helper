@@ -43,10 +43,9 @@ complete -c solmq-conn-util -n '__fish_seen_subcommand_from status sts; and not 
 complete -c solmq-conn-util -n '__fish_seen_subcommand_from status sts; and not __fish_seen_subcommand_from container cnt application app all' -a 'application' -d 'Report what the connector knows: leader-election state, health and workflows'
 complete -c solmq-conn-util -n '__fish_seen_subcommand_from status sts; and not __fish_seen_subcommand_from container cnt application app all' -a 'all' -d 'Report both halves: the container table, then the application block per instance'
 complete -c solmq-conn-util -n '__fish_seen_subcommand_from download dl; and not __fish_seen_subcommand_from jar' -a 'jar' -d 'Download a set of jars and their dependencies into a directory'
-complete -c solmq-conn-util -n '__fish_seen_subcommand_from auto-complete; and not __fish_seen_subcommand_from bash zsh fish powershell' -a 'bash' -d 'Print the bash completion script'
-complete -c solmq-conn-util -n '__fish_seen_subcommand_from auto-complete; and not __fish_seen_subcommand_from bash zsh fish powershell' -a 'zsh' -d 'Print the zsh completion script'
-complete -c solmq-conn-util -n '__fish_seen_subcommand_from auto-complete; and not __fish_seen_subcommand_from bash zsh fish powershell' -a 'fish' -d 'Print the fish completion script'
-complete -c solmq-conn-util -n '__fish_seen_subcommand_from auto-complete; and not __fish_seen_subcommand_from bash zsh fish powershell' -a 'powershell' -d 'Print the PowerShell completion script'
+complete -c solmq-conn-util -n '__fish_seen_subcommand_from auto-complete; and not __fish_seen_subcommand_from bash zsh fish' -a 'bash' -d 'Print the bash completion script'
+complete -c solmq-conn-util -n '__fish_seen_subcommand_from auto-complete; and not __fish_seen_subcommand_from bash zsh fish' -a 'zsh' -d 'Print the zsh completion script'
+complete -c solmq-conn-util -n '__fish_seen_subcommand_from auto-complete; and not __fish_seen_subcommand_from bash zsh fish' -a 'fish' -d 'Print the fish completion script'
 
 # Sets, the third command level: a target's own further words, offered
 # once the verb and that specific target are both seen and until one is

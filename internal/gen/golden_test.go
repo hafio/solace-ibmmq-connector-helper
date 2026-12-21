@@ -172,8 +172,8 @@ func mustRead(t *testing.T, p string) []byte {
 }
 
 // norm collapses CRLF to LF so byte-for-byte comparison is independent of the
-// checkout's line-ending setting (this is a Windows-first repo; the tool's
-// output contract is defined in LF).
+// checkout's line-ending setting (the tool's output contract is defined in
+// LF).
 func norm(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
 
 func TestGoldenConfig(t *testing.T) {

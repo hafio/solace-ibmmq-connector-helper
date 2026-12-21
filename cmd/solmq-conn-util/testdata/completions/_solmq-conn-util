@@ -46,7 +46,7 @@ _solmq_conn_util_targets() {
     generate) t=('config:Emit application.yml') ;;
     status) t=('container:Report what the engine knows: state, restarts, age and image per instance' 'application:Report what the connector knows: leader-election state, health and workflows' 'all:Report both halves: the container table, then the application block per instance') ;;
     download) t=('jar:Download a set of jars and their dependencies into a directory') ;;
-    auto-complete) t=('bash:Print the bash completion script' 'zsh:Print the zsh completion script' 'fish:Print the fish completion script' 'powershell:Print the PowerShell completion script') ;;
+    auto-complete) t=('bash:Print the bash completion script' 'zsh:Print the zsh completion script' 'fish:Print the fish completion script') ;;
     *) return 1 ;;
   esac
   _describe -t targets 'target' t

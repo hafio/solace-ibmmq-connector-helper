@@ -51,9 +51,8 @@ var progressFrames = []string{"-", "\\", "|", "/"}
 
 // progressLineWidth caps the live line at one row of a classic 80-column
 // console. Nothing here can ask the terminal how wide it is -- that needs an
-// ioctl on unix and a console call on Windows, and this file deliberately
-// depends on neither -- so the narrowest width worth designing for is the cap.
-// It has to hold, because a line that wraps is a line the erase cannot undo: a
+// ioctl, and this file deliberately depends on none -- so the narrowest width
+// worth designing for is the cap. It has to hold, because a line that wraps is a line the erase cannot undo: a
 // carriage return goes to column 0 of the row the cursor is on and leaves
 // whatever wrapped above it on screen for the report to land under. Labels do
 // reach that far -- a pod name alone can be 63 characters -- so the label is

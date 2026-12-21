@@ -5,12 +5,12 @@ import "strings"
 // This file renders the shell completion scripts printed by `solmq-conn-util
 // completion <shell>`. Every verb, target, flag and description in them comes
 // from the cliVerbs/cliFlags model in commands.go, so a command added there
-// reaches all four shells without a second edit -- and TestCompletionGoldenInSync
+// reaches all three shells without a second edit -- and TestCompletionGoldenInSync
 // gates the rendered output against a committed snapshot, so a model change the
 // renderers do not handle shows up as a reviewable diff instead of silently
 // completing nothing.
 //
-// The completion logic is the same in all four shells:
+// The completion logic is the same in all three shells:
 //
 //	word 1                          the verb names, plus -h/--help
 //	word 2 after a verb             that verb's targets, or a directory (PosArg)
@@ -122,8 +122,7 @@ func flattenTarget(tg cliTarget) completionItem {
 
 // verbsWithAliases returns the flattened verbs that declare at least one
 // alias, in cliVerbs order. Shared by the bash/zsh alias-normalization case
-// blocks and the powershell $verbAlias table, so a verb with no alias adds
-// nothing to any of them.
+// blocks, so a verb with no alias adds nothing to either.
 func verbsWithAliases() []completionVerb {
 	var out []completionVerb
 	for _, v := range completionVerbs() {
@@ -201,13 +200,6 @@ func fishQuote(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, "'", `\'`)
 	return "'" + s + "'"
-}
-
-// psQuote single-quotes s for PowerShell, where an embedded single quote is
-// written by doubling it. A single-quoted PowerShell string is literal, so `$`
-// and the backtick escape character need no further handling.
-func psQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
 // zshEntry builds one "value:description" entry for zsh's _describe, which
@@ -443,8 +435,7 @@ func renderBashCompletion() string {
 	add("  COMPREPLY=()")
 	add("}")
 	add("")
-	add("# .exe as well, for a Windows binary driven from git-bash.")
-	add("complete -F _solmq_conn_util solmq-conn-util solmq-conn-util.exe")
+	add("complete -F _solmq_conn_util solmq-conn-util")
 
 	return strings.Join(l, "\n") + "\n"
 }
@@ -827,255 +818,6 @@ func fishFlagSpec(f completionFlag) string {
 		return "-l " + long
 	}
 	return "-s " + short + " -l " + long
-}
-
-// ---- powershell ---------------------------------------------------------------
-
-func renderPowerShellCompletion() string {
-	var l []string
-	add := func(s string) { l = append(l, s) }
-
-	l = append(l, scriptHeader("PowerShell", "#", []string{
-		"Register-ArgumentCompleter below is per-session, so appending to the",
-		"profile is what makes it stick:",
-		"solmq-conn-util auto-complete powershell >> $PROFILE",
-		"",
-		"This session only, without touching the profile:",
-		"solmq-conn-util auto-complete powershell | Out-String | Invoke-Expression",
-	})...)
-
-	add("# Windows PowerShell 5.1 compatible: no &&/||, no ternary, no null-coalescing.")
-	add("# Both command names are registered because the Windows binary is solmq-conn-util.exe.")
-	add("Register-ArgumentCompleter -Native -CommandName @('solmq-conn-util', 'solmq-conn-util.exe') -ScriptBlock {")
-	add("    param($wordToComplete, $commandAst, $cursorPosition)")
-	add("")
-
-	add("    # Value kind each flag consumes. Both the one- and two-dash spellings are")
-	add("    # present because Go's flag package accepts either.")
-	add("    $flagArg = @{}")
-	for _, f := range completionFlags() {
-		if f.Arg == argNone {
-			continue
-		}
-		for _, a := range f.Aliases {
-			add("    $flagArg[" + psQuote(a) + "] = " + psQuote(f.Arg))
-		}
-	}
-	add("")
-
-	add("    # Aliases are deliberately absent from $verbs -- the TAB menu for word 1")
-	add("    # keeps showing only canonical verbs.")
-	add("    $verbs = @(")
-	for _, v := range completionVerbs() {
-		add("        @{ Name = " + psQuote(v.Name) + "; Desc = " + psQuote(v.Desc) + " }")
-	}
-	add("        @{ Name = '-h'; Desc = 'Print the usage summary' }")
-	add("        @{ Name = '--help'; Desc = 'Print the usage summary' }")
-	add("    )")
-	add("")
-
-	add("    # Every alias resolves to its canonical verb below, once, so $targets/")
-	add("    # $flags/$posArg stay keyed by canonical verb names only.")
-	add("    $verbAlias = @{}")
-	for _, v := range verbsWithAliases() {
-		for _, a := range v.Aliases {
-			add("    $verbAlias[" + psQuote(a) + "] = " + psQuote(v.Name))
-		}
-	}
-	add("")
-
-	add("    $targets = @{}")
-	for _, v := range completionVerbs() {
-		if len(v.Targets) == 0 {
-			continue
-		}
-		items := make([]string, 0, len(v.Targets))
-		for _, tg := range v.Targets {
-			items = append(items, "@{ Name = "+psQuote(tg.Name)+"; Desc = "+psQuote(tg.Desc)+" }")
-		}
-		add("    $targets[" + psQuote(v.Name) + "] = @(" + strings.Join(items, ", ") + ")")
-	}
-	add("")
-
-	add("    # Target aliases, resolved to their canonical word before the lookups")
-	add("    # below, exactly as $verbAlias is for verbs. Aliases are absent from")
-	add("    # $targets above, so the TAB menu keeps showing one spelling per target.")
-	add("    $targetAlias = @{}")
-	for _, v := range completionVerbs() {
-		for _, tg := range v.Targets {
-			for _, a := range tg.Aliases {
-				add("    $targetAlias[" + psQuote(a) + "] = " + psQuote(tg.Name))
-			}
-		}
-	}
-	add("")
-
-	add("    # A target's own further words -- the third command level -- keyed by")
-	add("    # verb then by target name; only download/jar has any today.")
-	add("    $sets = @{}")
-	for _, v := range completionVerbs() {
-		for _, tg := range v.Targets {
-			if len(tg.Sets) == 0 {
-				continue
-			}
-			items := make([]string, 0, len(tg.Sets))
-			for _, s := range tg.Sets {
-				items = append(items, "@{ Name = "+psQuote(s.Name)+"; Desc = "+psQuote(s.Desc)+" }")
-			}
-			add("    if (-not $sets.ContainsKey(" + psQuote(v.Name) + ")) { $sets[" + psQuote(v.Name) + "] = @{} }")
-			add("    $sets[" + psQuote(v.Name) + "][" + psQuote(tg.Name) + "] = @(" + strings.Join(items, ", ") + ")")
-		}
-	}
-	add("")
-
-	add("    $flags = @{}")
-	for _, v := range completionVerbs() {
-		if len(v.Flags) == 0 {
-			continue
-		}
-		items := make([]string, 0, 2*len(v.Flags))
-		for _, f := range v.Flags {
-			for _, sp := range f.Offer {
-				items = append(items, "@{ Name = "+psQuote(sp)+"; Desc = "+psQuote(f.Desc)+" }")
-			}
-		}
-		add("    $flags[" + psQuote(v.Name) + "] = @(" + strings.Join(items, ", ") + ")")
-	}
-	add("")
-
-	add("    $posArg = @{}")
-	for _, v := range completionVerbs() {
-		if v.PosArg == posNone {
-			continue
-		}
-		add("    $posArg[" + psQuote(v.Name) + "] = " + psQuote(v.PosArg))
-	}
-	add("")
-
-	add("    $emit = {")
-	add("        param($items, $word)")
-	add("        foreach ($it in $items) {")
-	add("            if ($it.Name.StartsWith($word, [System.StringComparison]::OrdinalIgnoreCase)) {")
-	add("                [System.Management.Automation.CompletionResult]::new(")
-	add("                    $it.Name, $it.Name, 'ParameterValue', $it.Desc)")
-	add("            }")
-	add("        }")
-	add("    }")
-	add("")
-
-	add("    # Path completion, keeping whatever directory prefix the user already typed.")
-	add("    $emitPaths = {")
-	add("        param($word, $dirsOnly)")
-	add("        $prefix = ''")
-	add("        $leaf = $word")
-	add("        $cut = $word.LastIndexOfAny([char[]]@('\\', '/'))")
-	add("        if ($cut -ge 0) {")
-	add("            $prefix = $word.Substring(0, $cut + 1)")
-	add("            $leaf = $word.Substring($cut + 1)")
-	add("        }")
-	add("        $dir = '.'")
-	add("        if ($prefix -ne '') { $dir = $prefix }")
-	add("        $items = Get-ChildItem -LiteralPath $dir -ErrorAction SilentlyContinue")
-	add("        foreach ($it in $items) {")
-	add("            if ($dirsOnly -and (-not $it.PSIsContainer)) { continue }")
-	add("            if (-not $it.Name.StartsWith($leaf, [System.StringComparison]::OrdinalIgnoreCase)) { continue }")
-	add("            $path = $prefix + $it.Name")
-	add("            $text = $path")
-	add("            if ($text.Contains(' ')) { $text = \"'\" + $text + \"'\" }")
-	add("            $kind = 'ProviderItem'")
-	add("            if ($it.PSIsContainer) { $kind = 'ProviderContainer' }")
-	add("            [System.Management.Automation.CompletionResult]::new($text, $path, $kind, $path)")
-	add("        }")
-	add("    }")
-	add("")
-
-	add("    # The words already typed, excluding the command and the word under the cursor.")
-	add("    $words = @()")
-	add("    $elements = $commandAst.CommandElements")
-	add("    for ($i = 1; $i -lt $elements.Count; $i++) { $words += [string]$elements[$i].Extent.Text }")
-	add("    if ($wordToComplete -ne '' -and $words.Count -gt 0) {")
-	add("        if ($words[$words.Count - 1] -eq $wordToComplete) {")
-	add("            if ($words.Count -eq 1) { $words = @() }")
-	add("            else { $words = $words[0..($words.Count - 2)] }")
-	add("        }")
-	add("    }")
-	add("")
-
-	add("    # A value for the flag just typed wins over everything else.")
-	add("    $prev = ''")
-	add("    if ($words.Count -gt 0) { $prev = $words[$words.Count - 1] }")
-	add("    if ($flagArg.ContainsKey($prev)) {")
-	add("        if ($flagArg[$prev] -eq 'file') { & $emitPaths $wordToComplete $false }")
-	add("        return")
-	add("    }")
-	add("")
-
-	add("    # Walk what is typed, skipping flags and their values, to find the verb,")
-	add("    # its first two positional arguments (target and, if the target itself")
-	add("    # fans out into a further word, that word), and how many positional")
-	add("    # arguments already follow the verb in total.")
-	add("    $verb = ''")
-	add("    $arg1 = ''")
-	add("    $arg2 = ''")
-	add("    $positional = 0")
-	add("    $i = 0")
-	add("    while ($i -lt $words.Count) {")
-	add("        $w = $words[$i]")
-	add("        if ($w.StartsWith('-')) {")
-	add("            if (-not $w.Contains('=')) {")
-	add("                if ($flagArg.ContainsKey($w)) { $i++ }")
-	add("            }")
-	add("        }")
-	add("        else {")
-	add("            if ($verb -eq '') { $verb = $w }")
-	add("            elseif ($arg1 -eq '') { $arg1 = $w; $positional++ }")
-	add("            elseif ($arg2 -eq '') { $arg2 = $w; $positional++ }")
-	add("            else { $positional++ }")
-	add("        }")
-	add("        $i++")
-	add("    }")
-	add("")
-
-	add("    if ($verbAlias.ContainsKey($verb)) { $verb = $verbAlias[$verb] }")
-	add("    if ($targetAlias.ContainsKey($arg1)) { $arg1 = $targetAlias[$arg1] }")
-	add("")
-
-	add("    if ($verb -eq '') {")
-	add("        & $emit $verbs $wordToComplete")
-	add("        return")
-	add("    }")
-	add("")
-	add("    if ($wordToComplete.StartsWith('-')) {")
-	add("        if ($flags.ContainsKey($verb)) { & $emit $flags[$verb] $wordToComplete }")
-	add("        return")
-	add("    }")
-	add("")
-	add("    if ($positional -eq 0) {")
-	add("        if ($targets.ContainsKey($verb)) {")
-	add("            & $emit $targets[$verb] $wordToComplete")
-	add("            return")
-	add("        }")
-	add("        if ($posArg.ContainsKey($verb)) {")
-	add("            & $emitPaths $wordToComplete ($posArg[$verb] -eq 'dir')")
-	add("            return")
-	add("        }")
-	add("    }")
-	add("    elseif ($positional -eq 1) {")
-	add("        if ($sets.ContainsKey($verb) -and $sets[$verb].ContainsKey($arg1)) {")
-	add("            & $emit $sets[$verb][$arg1] $wordToComplete")
-	add("            return")
-	add("        }")
-	add("    }")
-	add("    elseif ($positional -eq 2) {")
-	add("        if ($sets.ContainsKey($verb) -and $sets[$verb].ContainsKey($arg1)) {")
-	add("            if ($posArg.ContainsKey($verb)) {")
-	add("                & $emitPaths $wordToComplete ($posArg[$verb] -eq 'dir')")
-	add("            }")
-	add("        }")
-	add("    }")
-	add("}")
-
-	return strings.Join(l, "\n") + "\n"
 }
 
 // ---- small shared formatters --------------------------------------------------

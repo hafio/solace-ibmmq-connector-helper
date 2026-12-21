@@ -11,7 +11,6 @@ import (
 	"io/fs"
 	"strings"
 	"syscall"
-	"unicode/utf16"
 
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/consolidate"
 	"github.com/solacecommunity/hafio-solace/connectors/ibmmq/solmq-conn/internal/dockergen"
@@ -319,7 +318,7 @@ func dockerCreated(stores []DockerStore) []dockergen.CreatedStore {
 // returns the environment `docker compose up` runs with for them: each store
 // base64-encoded under its secret's name -- an environment variable cannot hold
 // the NUL bytes of a PKCS12 -- and the digest the service's stores label is
-// filled from. A value longer than envMax, the most one variable holds on host,
+// filled from. A value longer than envMax, the most one variable holds,
 // is an error naming the store, rather than docker's bare "argument list too
 // long". The result is secret material: callers hand it to the child
 // environment only.
@@ -330,7 +329,7 @@ func dockerCreated(stores []DockerStore) []dockergen.CreatedStore {
 // container as a changed created store does. A file it cannot read follows
 // dockerOnlyRead; the host checks, which run first, have already refused a
 // missing one.
-func ResolveDockerStores(plan DockerPlan, res Resolver, envMax int, host string) ([]KV, []Issue, error) {
+func ResolveDockerStores(plan DockerPlan, res Resolver, envMax int) ([]KV, []Issue, error) {
 	if !plan.Digest {
 		return nil, nil, nil
 	}
@@ -344,7 +343,7 @@ func ResolveDockerStores(plan DockerPlan, res Resolver, envMax int, host string)
 		}
 		warns = append(warns, w...)
 		enc := b64(data)
-		if err := dockerEnvSizeError(ds, len(data), len(enc), envMax, host); err != nil {
+		if err := dockerEnvSizeError(ds, len(data), len(enc), envMax); err != nil {
 			return nil, nil, err
 		}
 		out = append(out, KV{Key: ds.Secret, Val: enc})
@@ -375,41 +374,31 @@ func ResolveDockerStores(plan DockerPlan, res Resolver, envMax int, host string)
 // dockerEnvSizeError refuses a created store whose base64 encoding, n raw
 // bytes and enc once encoded, overflows the environment variable that carries
 // it: NAME=value and its terminating NUL, as the OS holds it, past envMax.
-func dockerEnvSizeError(ds DockerStore, n, enc, envMax int, host string) error {
+func dockerEnvSizeError(ds DockerStore, n, enc, envMax int) error {
 	if len(ds.Secret)+1+enc+1 <= envMax {
 		return nil
 	}
-	return fmt.Errorf("tls.stores.%s is %d bytes, %d once base64-encoded, over the %d an environment variable holds on %s; trim the certificates, or deploy with podman or kubernetes", ds.Build.Name, n, enc, envMax, host)
+	return fmt.Errorf("tls.stores.%s is %d bytes, %d once base64-encoded, over the %d an environment variable holds; trim the certificates, or deploy with podman or kubernetes", ds.Build.Name, n, enc, envMax)
 }
 
 // dockerFilesSizeError refuses each generated file whose text, as the environment
-// variable that carries it to compose, overflows what one variable holds on
-// host (EnvVarMax): NAME=value and its terminating NUL, in bytes, or on Windows
-// in the UTF-16 characters the OS counts. The message names the file, its size
-// and the limit, and never the text.
-func dockerFilesSizeError(files []dockergen.File, host string) []error {
-	limit := EnvVarMax(host)
-	unit := "bytes"
-	if host == "windows" {
-		unit = "characters"
-	}
+// variable that carries it to compose, overflows what one variable holds
+// (EnvVarMax): NAME=value and its terminating NUL, in bytes. The message names
+// the file, its size and the limit, and never the text.
+func dockerFilesSizeError(files []dockergen.File) []error {
 	var out []error
 	for _, f := range files {
-		if n := envEntrySize(f.Var, f.Text, host); n > limit {
-			out = append(out, fmt.Errorf("the %s would be %d %s as the environment variable %s, over the %d one holds on %s; split these workflows across instances, or deploy with podman or kubernetes", f.What, n, unit, f.Var, limit, host))
+		if n := envEntrySize(f.Var, f.Text); n > EnvVarMax {
+			out = append(out, fmt.Errorf("the %s would be %d bytes as the environment variable %s, over the %d one holds; split these workflows across instances, or deploy with podman or kubernetes", f.What, n, f.Var, EnvVarMax))
 		}
 	}
 	return out
 }
 
-// envEntrySize is what the variable name=value takes in the environment on
-// host, its terminating NUL included: bytes, or UTF-16 characters on Windows.
-func envEntrySize(name, value, host string) int {
-	entry := name + "=" + value
-	if host == "windows" {
-		return len(utf16.Encode([]rune(entry))) + 1
-	}
-	return len(entry) + 1
+// envEntrySize is what the variable name=value takes in the environment, its
+// terminating NUL included, in bytes.
+func envEntrySize(name, value string) int {
+	return len(name+"="+value) + 1
 }
 
 // DockerFileKVs is the environment `docker compose up` runs with for the
@@ -434,15 +423,9 @@ func issuesOf(errs []error) []Issue {
 }
 
 // EnvVarMax is the most one environment variable -- NAME=value and its
-// terminating NUL -- may hold on goos: Windows caps a variable at 32767
-// characters; Linux caps one string at 131072 bytes (MAX_ARG_STRLEN), which is
-// also kept as the bound everywhere else.
-func EnvVarMax(goos string) int {
-	if goos == "windows" {
-		return 32767
-	}
-	return 131072
-}
+// terminating NUL -- may hold: Linux caps one string at 131072 bytes
+// (MAX_ARG_STRLEN), which is also kept as the bound on macOS.
+const EnvVarMax = 131072
 
 // storePasswordStandIn encrypts a created store validate builds without its
 // real password. The store is discarded, so only the build's checks of its
@@ -468,7 +451,6 @@ const storePasswordStandIn = "validate-only-stand-in"
 func validateStores(e *spec.Env, stores []consolidate.StoreUse, res Resolver) (errs, warns []Issue) {
 	kube := e.Kubernetes != nil
 	docker, podman := e.Docker != nil, e.Podman != nil
-	host := res.goos()
 	fail := func(err error) { errs = append(errs, Issue{File: fileEnv, Msg: err.Error()}) }
 	total := 0
 	var sizes []string
@@ -514,7 +496,7 @@ func validateStores(e *spec.Env, stores []consolidate.StoreUse, res Resolver) (e
 			}
 		}
 		if docker && sb != nil {
-			if err := dockerEnvSizeError(DockerStore{Build: *sb, Secret: dockerStoreSecret(st.Name)}, len(data), enc, EnvVarMax(host), host); err != nil {
+			if err := dockerEnvSizeError(DockerStore{Build: *sb, Secret: dockerStoreSecret(st.Name)}, len(data), enc, EnvVarMax); err != nil {
 				fail(err)
 			}
 		}

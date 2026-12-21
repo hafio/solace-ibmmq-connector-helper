@@ -208,11 +208,11 @@ const (
 // cliFlag documents one global flag.
 //
 // Meaning, like every other description in this file (cliTarget.Summary,
-// cliVerb.Blurb/Summary), must not contain an apostrophe: the fish, zsh and
-// powershell emitters each escape one differently (quote-doubling idioms and
-// backslashes), while TestCompletionCoversModel looks for the description
-// verbatim in the rendered script, so an apostrophe fails that test and reads
-// badly in the shell besides. Write "the namespace of the deployment" rather
+// cliVerb.Blurb/Summary), must not contain an apostrophe: the fish and zsh
+// emitters each escape one differently (backslashes), while
+// TestCompletionCoversModel looks for the description verbatim in the rendered
+// script, so an apostrophe fails that test and reads badly in the shell
+// besides. Write "the namespace of the deployment" rather
 // than "the deployment's namespace".
 type cliFlag struct {
 	// Key, when set, is what a verb's Flags list names the flag by instead of Short: two flags
@@ -526,14 +526,13 @@ var cliVerbs = []cliVerb{
 	},
 	{
 		Name: "auto-complete", Args: "", Flags: nil, PosArg: posNone,
-		Synopsis: "auto-complete <bash|zsh|fish|powershell>",
+		Synopsis: "auto-complete <bash|zsh|fish>",
 		Blurb:    "Print a shell completion script",
 		Detail:   "Prints a completion script for the named shell on stdout, for you to source or drop into the shell's completion directory (see the per-shell examples below). The script is rendered from the same command model as this help, so the completion a binary prints always matches the verbs that binary accepts.",
 		Targets: []cliTarget{
 			{Name: "bash", Summary: "Print the bash completion script", Example: "solmq-conn-util auto-complete bash > /etc/bash_completion.d/solmq-conn-util"},
 			{Name: "zsh", Summary: "Print the zsh completion script", Example: "solmq-conn-util auto-complete zsh > ~/.zsh/completions/_solmq-conn-util"},
 			{Name: "fish", Summary: "Print the fish completion script", Example: "solmq-conn-util auto-complete fish > ~/.config/fish/completions/solmq-conn-util.fish"},
-			{Name: "powershell", Summary: "Print the PowerShell completion script", Example: "solmq-conn-util auto-complete powershell > solmq-conn-util-completion.ps1"},
 		},
 	},
 	{

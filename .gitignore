@@ -1,6 +1,5 @@
 # Build outputs
 /solmq-conn-util
-/solmq-conn-util.exe
 /dist/
 
 # Coverage artifacts (produced by scripts/dev.* cov)

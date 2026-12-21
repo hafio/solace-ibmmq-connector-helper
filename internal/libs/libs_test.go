@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -166,12 +165,8 @@ func TestDownloadRejectsNonHTTPSURL(t *testing.T) {
 // TestDownloadWritesJarsWorldReadable pins the mode a downloaded jar lands
 // with. The connector reads the libs directory as its run-as uid, which does
 // not own these files, so a jar has to be readable by everyone; os.CreateTemp
-// would leave it 0600. Windows keeps no Unix modes, so there is nothing to
-// check there.
+// would leave it 0600.
 func TestDownloadWritesJarsWorldReadable(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows file modes carry no Unix permission bits")
-	}
 	dir := t.TempDir()
 	urlStr := "https://repo1.maven.org/maven2/a/b/1/b-1.jar"
 	body := "jar-bytes"

@@ -237,7 +237,7 @@ func TestCreatedStoresOnEachPlatform(t *testing.T) {
 	if !strings.Contains(dp.Compose, "    - source: \"_GEN_TLS_TS_STORE\"\n      target: \"/app/external/var/stores/ts\"\n") {
 		t.Errorf("the compose does not carry the created store:\n%s", dp.Compose)
 	}
-	env, _, err := ResolveDockerStores(dp, res, 131072, "linux")
+	env, _, err := ResolveDockerStores(dp, res, 131072)
 	if err != nil || len(env) != 2 || env[0].Key != "_GEN_TLS_TS_STORE" || env[1].Key != "_GEN_TLS_STORES_SHA256" || len(env[1].Val) != 64 {
 		t.Fatalf("docker store environment = %v, err %v", env, err)
 	}
@@ -248,7 +248,7 @@ func TestCreatedStoresOnEachPlatform(t *testing.T) {
 	if _, err := pkcs12.DecodeTrustStore(raw, storePW); err != nil {
 		t.Errorf("the docker secret is not the built truststore: %v", err)
 	}
-	if again, _, _ := ResolveDockerStores(dp, res, 131072, "linux"); again[1].Val != env[1].Val {
+	if again, _, _ := ResolveDockerStores(dp, res, 131072); again[1].Val != env[1].Val {
 		t.Error("an unchanged created store must keep its digest, or every deploy recreates the container")
 	}
 	reads = nil
@@ -282,22 +282,22 @@ func hasIssue(issues []Issue, sub string) bool {
 	return false
 }
 
-// A docker store over what one environment variable holds on the host fails
-// the deploy naming the store, its sizes and the host, instead of docker's bare
+// A docker store over what one environment variable holds fails
+// the deploy naming the store and its sizes, instead of docker's bare
 // "argument list too long"; a build failure stops it too; a plan without
 // selected store needs no environment at all.
 func TestResolveDockerStoresLimits(t *testing.T) {
 	ca := certfixture.CA(t, "Root")
 	res := Resolver{Env: storeEnv, ReadFile: storeFiles(map[string][]byte{"./ca.pem": certfixture.PEM(ca)})}
 	plan := DockerPlan{Digest: true, Stores: []DockerStore{{Build: StoreBuild{Name: "ts", Store: createdCA("./ca.pem"), Trusted: true}, Secret: "_GEN_TLS_TS_STORE"}}}
-	if _, _, err := ResolveDockerStores(plan, res, 100, "windows"); err == nil || !strings.Contains(err.Error(), "once base64-encoded, over the 100 an environment variable holds on windows; trim the certificates, or deploy with podman or kubernetes") || !strings.HasPrefix(err.Error(), "tls.stores.ts is ") {
+	if _, _, err := ResolveDockerStores(plan, res, 100); err == nil || !strings.Contains(err.Error(), "once base64-encoded, over the 100 an environment variable holds; trim the certificates, or deploy with podman or kubernetes") || !strings.HasPrefix(err.Error(), "tls.stores.ts is ") {
 		t.Errorf("err = %v", err)
 	}
 	bad := DockerPlan{Digest: true, Stores: []DockerStore{{Build: StoreBuild{Name: "ts", Store: createdCA("./gone.pem")}, Secret: "_GEN_TLS_TS_STORE"}}}
-	if _, _, err := ResolveDockerStores(bad, res, 131072, "linux"); err == nil || !strings.Contains(err.Error(), `reading tls.stores.ts.create.certs[0] "./gone.pem"`) {
+	if _, _, err := ResolveDockerStores(bad, res, 131072); err == nil || !strings.Contains(err.Error(), `reading tls.stores.ts.create.certs[0] "./gone.pem"`) {
 		t.Errorf("a build failure must stop the deploy: %v", err)
 	}
-	if env, warns, err := ResolveDockerStores(DockerPlan{}, res, 131072, "linux"); env != nil || warns != nil || err != nil {
+	if env, warns, err := ResolveDockerStores(DockerPlan{}, res, 131072); env != nil || warns != nil || err != nil {
 		t.Errorf("no selected store: %v %v %v", env, warns, err)
 	}
 }
@@ -317,7 +317,7 @@ func TestResolveDockerStoresDigestsExistingStores(t *testing.T) {
 	plan := DockerPlan{Digest: true, Existing: []DockerExisting{ex}}
 	digest := func() string {
 		t.Helper()
-		env, warns, err := ResolveDockerStores(plan, res, 131072, "linux")
+		env, warns, err := ResolveDockerStores(plan, res, 131072)
 		if err != nil || len(warns) != 0 || len(env) != 1 || env[0].Key != "_GEN_TLS_STORES_SHA256" {
 			t.Fatalf("env %v, warns %v, err %v", env, warns, err)
 		}
@@ -332,26 +332,16 @@ func TestResolveDockerStoresDigestsExistingStores(t *testing.T) {
 		t.Error("a store replaced in place must change the digest")
 	}
 	res.Env = func(string) (string, bool) { return "not-it", true }
-	if _, _, err := ResolveDockerStores(plan, res, 131072, "linux"); err == nil || !strings.Contains(err.Error(), "does not open with the value of CA_PW") {
+	if _, _, err := ResolveDockerStores(plan, res, 131072); err == nil || !strings.Contains(err.Error(), "does not open with the value of CA_PW") {
 		t.Errorf("a store its password does not open stops the deploy, got %v", err)
 	}
 	res = Resolver{Env: storeEnv, ReadFile: func(string) ([]byte, error) { return nil, fs.ErrPermission }}
-	if env, warns, err := ResolveDockerStores(plan, res, 131072, "linux"); err != nil || len(env) != 1 || !hasIssue(warns, "so it is left out of the stores digest") {
+	if env, warns, err := ResolveDockerStores(plan, res, 131072); err != nil || len(env) != 1 || !hasIssue(warns, "so it is left out of the stores digest") {
 		t.Errorf("an unreadable store warns and stays out: env %v, warns %v, err %v", env, warns, err)
 	}
 	res.ReadFile = func(string) ([]byte, error) { return nil, fs.ErrNotExist }
-	if _, warns, err := ResolveDockerStores(plan, res, 131072, "linux"); err != nil || len(warns) != 0 {
+	if _, warns, err := ResolveDockerStores(plan, res, 131072); err != nil || len(warns) != 0 {
 		t.Errorf("a missing store is the host checks' to report: warns %v, err %v", warns, err)
-	}
-}
-
-// One environment variable holds 32767 characters on Windows; 131072 bytes is
-// Linux's cap on one string, kept everywhere else.
-func TestEnvVarMax(t *testing.T) {
-	for goos, want := range map[string]int{"windows": 32767, "linux": 131072, "darwin": 131072} {
-		if got := EnvVarMax(goos); got != want {
-			t.Errorf("EnvVarMax(%s) = %d, want %d", goos, got, want)
-		}
 	}
 }
 
@@ -392,7 +382,7 @@ func TestValidateReadsWhatDeployReads(t *testing.T) {
 	ca := certfixture.PEM(certfixture.CA(t, "Root"))
 	soon := certfixture.PEM(certfixture.CA(t, "Soon", certfixture.Validity(now.Add(-time.Hour), now.Add(5*24*time.Hour))))
 	var many []certfixture.Cert
-	for i := 0; i < 80; i++ {
+	for i := 0; i < 400; i++ {
 		many = append(many, certfixture.CA(t, fmt.Sprintf("CA %d", i)))
 	}
 	root := certfixture.CA(t, "Store Root")
@@ -407,7 +397,6 @@ func TestValidateReadsWhatDeployReads(t *testing.T) {
 	for _, c := range []struct {
 		name      string
 		req       Request
-		goos      string
 		errs      []string // each reported exactly once, and nothing else
 		warns     []string // each reported exactly once
 		readsNone bool
@@ -450,13 +439,13 @@ func TestValidateReadsWhatDeployReads(t *testing.T) {
 			errs: []string{"the stores Secret would hold"}},
 		{name: "over a podman secret", req: validateEnv(existing("ts", "./mid.p12")+existing("ks", "./k.p12"), podman),
 			errs: []string{`tls.stores.ts.existing.pkcs12 "./mid.p12" is 600000 bytes, over the 511999 bytes podman's secret store holds`}},
-		{name: "over a windows environment variable", goos: "windows", req: validateEnv(created("ts", "CA_PW", "./many.pem")+existing("ks", "./k.p12"), docker),
-			errs: []string{"an environment variable holds on windows"}},
-		{name: "within a linux environment variable", goos: "linux", req: validateEnv(created("ts", "CA_PW", "./many.pem")+existing("ks", "./k.p12"), docker)},
+		{name: "over an environment variable", req: validateEnv(created("ts", "CA_PW", "./many.pem")+existing("ks", "./k.p12"), docker),
+			errs: []string{"an environment variable holds"}},
+		{name: "within an environment variable", req: validateEnv(created("ts", "CA_PW", "./ca.pem")+existing("ks", "./k.p12"), docker)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var reads []string
-			res := Resolver{Env: storeEnv, Now: func() time.Time { return now }, GOOS: c.goos, Abs: envAbs, ReadFile: func(p string) ([]byte, error) {
+			res := Resolver{Env: storeEnv, Now: func() time.Time { return now }, Abs: envAbs, ReadFile: func(p string) ([]byte, error) {
 				reads = append(reads, p)
 				return storeFiles(files)(p)
 			}}
@@ -567,46 +556,36 @@ func TestKubeConfigSecretSizeError(t *testing.T) {
 }
 
 // A generated file travels in one environment variable, NAME=value and its NUL
-// within what one variable holds on the host: at the limit it passes, one byte
-// over it is refused with the file, its size, the limit and what to do named --
-// and never its text. Windows counts UTF-16 characters, not bytes.
+// within what one variable holds: at the limit it passes, one byte over it is
+// refused with the file, its size, the limit and what to do named -- and never
+// its text.
 func TestDockerFilesSizeError(t *testing.T) {
 	file := func(text string) []dockergen.File {
 		return []dockergen.File{{What: "application.yml", Var: "_GEN_APPLICATION_YML", Text: text}}
 	}
 	overhead := len("_GEN_APPLICATION_YML=") + 1
-	for _, c := range []struct {
-		host string
-		max  int
-	}{{"linux", 131072}, {"windows", 32767}} {
-		if errs := dockerFilesSizeError(file(strings.Repeat("a", c.max-overhead)), c.host); len(errs) != 0 {
-			t.Errorf("%s: a file at the limit is refused: %v", c.host, errs)
-		}
-		errs := dockerFilesSizeError(file("secret-text"+strings.Repeat("a", c.max-overhead)), c.host)
-		if len(errs) != 1 {
-			t.Fatalf("%s: a file over the limit gives %v, want one error", c.host, errs)
-		}
-		for _, w := range []string{"the application.yml", "_GEN_APPLICATION_YML", fmt.Sprint(c.max), "on " + c.host, "split these workflows across instances", "podman or kubernetes"} {
-			if !strings.Contains(errs[0].Error(), w) {
-				t.Errorf("%s: error lacks %q: %v", c.host, w, errs[0])
-			}
-		}
-		if strings.Contains(errs[0].Error(), "secret-text") {
-			t.Errorf("%s: the error shows the text of the file: %v", c.host, errs[0])
+	if errs := dockerFilesSizeError(file(strings.Repeat("a", EnvVarMax-overhead))); len(errs) != 0 {
+		t.Errorf("a file at the limit is refused: %v", errs)
+	}
+	errs := dockerFilesSizeError(file("secret-text" + strings.Repeat("a", EnvVarMax-overhead)))
+	if len(errs) != 1 {
+		t.Fatalf("a file over the limit gives %v, want one error", errs)
+	}
+	for _, w := range []string{"the application.yml", "_GEN_APPLICATION_YML", fmt.Sprint(EnvVarMax), "split these workflows across instances", "podman or kubernetes"} {
+		if !strings.Contains(errs[0].Error(), w) {
+			t.Errorf("error lacks %q: %v", w, errs[0])
 		}
 	}
-	// 32764 two-byte characters are 65528 bytes but 32764 UTF-16 characters: over
-	// the limit counted in bytes, within it as Windows counts.
-	wide := strings.Repeat("\u00e9", 32767-overhead)
-	if errs := dockerFilesSizeError(file(wide), "windows"); len(errs) != 0 {
-		t.Errorf("windows counts characters, not bytes: %v", errs)
+	if strings.Contains(errs[0].Error(), "secret-text") {
+		t.Errorf("the error shows the text of the file: %v", errs[0])
 	}
-	if errs := dockerFilesSizeError(file(wide+"a"), "windows"); len(errs) != 1 {
-		t.Errorf("one character more is over the limit on windows: %v", errs)
+	// Two-byte characters count by bytes: 65525 of them are 131050 bytes.
+	wide := strings.Repeat("\u00e9", (EnvVarMax-overhead)/2)
+	if errs := dockerFilesSizeError(file(wide)); len(errs) != 0 {
+		t.Errorf("a file at the limit counted in bytes is refused: %v", errs)
 	}
-	// A character outside the BMP is two UTF-16 characters.
-	if errs := dockerFilesSizeError(file(strings.Repeat("a", 32767-overhead-1)+"\U0001F600"), "windows"); len(errs) != 1 {
-		t.Errorf("a surrogate pair is two characters on windows: %v", errs)
+	if errs := dockerFilesSizeError(file(wide + "a")); len(errs) != 1 {
+		t.Errorf("a file one byte over the limit counted in bytes is accepted: %v", errs)
 	}
 }
 

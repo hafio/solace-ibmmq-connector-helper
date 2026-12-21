@@ -69,8 +69,8 @@ func TestResolveQuadletScope(t *testing.T) {
 	user := "/home/alice/.config/containers/systemd"
 	sess := []string{"XDG_RUNTIME_DIR=" + runtimeDir, "DBUS_SESSION_BUS_ADDRESS=unix:path=" + runtimeDir + "/bus"}
 	t.Run("the six rootless decisions", func(t *testing.T) {
-		windows := scopeEnv(-1, nil)
-		windows.Linux = false
+		noEuid := scopeEnv(-1, nil)
+		noEuid.Linux = false
 		for _, c := range []struct {
 			name    string
 			env     ScopeEnv
@@ -86,9 +86,9 @@ func TestResolveQuadletScope(t *testing.T) {
 				QuadletScope{Dir: "/etc/containers/systemd", Euid: 0}, ""},
 			{"root, rootful unset: refused", scopeEnv(0, nil), false,
 				QuadletScope{}, "set podman.rootful=true to deploy the rootful engine"},
-			{"no euid, rootful unset: rootless, no session", windows, false,
+			{"no euid, rootful unset: rootless, no session", noEuid, false,
 				QuadletScope{Dir: "/home/alice/.config/containers/systemd", UserMode: true, Euid: -1}, ""},
-			{"no euid, rootful: rootful", windows, true,
+			{"no euid, rootful: rootful", noEuid, true,
 				QuadletScope{Dir: "/etc/containers/systemd", Euid: -1}, ""},
 		} {
 			t.Run(c.name, func(t *testing.T) {
@@ -113,12 +113,7 @@ func TestResolveQuadletScope(t *testing.T) {
 	})
 
 	t.Run("XDG_CONFIG_HOME", func(t *testing.T) {
-		// Windows calls a path absolute only with a drive, as an XDG_CONFIG_HOME set
-		// on that host would carry.
 		xdg := "/srv/xdg"
-		if runtime.GOOS == "windows" {
-			xdg = `C:\srv\xdg`
-		}
 		got, err := ResolveQuadletScope(scopeEnv(1000, map[string]string{"XDG_CONFIG_HOME": xdg}, runtimeDir), false)
 		if err != nil || got.Dir != filepath.ToSlash(xdg)+"/containers/systemd" {
 			t.Errorf("an absolute XDG_CONFIG_HOME is honoured: dir=%q err=%v", got.Dir, err)

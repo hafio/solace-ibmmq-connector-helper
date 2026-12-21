@@ -833,20 +833,14 @@ const healthPretty = `{
 }`
 
 // testShell finds a POSIX sh to run the rendered script's functions under:
-// the one on PATH, else Git for Windows' own. Without one, the test that needs
-// it is skipped -- the only skip in this package, since every other test here
+// the one on PATH. Without one, the test that needs it is skipped -- the only skip in this package, since every other test here
 // only reads the rendered text.
 func testShell(t *testing.T) string {
 	t.Helper()
 	if sh, err := exec.LookPath("sh"); err == nil {
 		return sh
 	}
-	for _, sh := range []string{`C:\Program Files\Git\bin\sh.exe`, `C:\Program Files\Git\usr\bin\sh.exe`} {
-		if _, err := os.Stat(sh); err == nil {
-			return sh
-		}
-	}
-	t.Skip("no POSIX sh on PATH or in Git for Windows, so the rendered health parse cannot be run here")
+	t.Skip("no POSIX sh on PATH, so the rendered health parse cannot be run here")
 	return ""
 }
 

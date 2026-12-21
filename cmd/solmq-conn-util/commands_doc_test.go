@@ -16,7 +16,7 @@ import (
 var updateDoc = flag.Bool("update", false, "regenerate generated docs (docs/commands.md, docs/abbreviation.md)")
 
 // normLF collapses CRLF to LF so the byte comparison is independent of the
-// checkout's line-ending setting (Windows-first repo; output contract is LF).
+// checkout's line-ending setting (the output contract is LF).
 func normLF(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
 
 const commandsDocPath = "../../docs/commands.md"

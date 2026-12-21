@@ -856,20 +856,6 @@ func unsafeRune(r rune) bool {
 	return unicode.IsSpace(r) || charset.IsControl(r) || charset.IsInvisible(r)
 }
 
-// pathShellMeta is charset.UnsafeChars minus '\', for host paths only. A
-// Windows-authored path (C:\certs\truststore.jks) is legitimate and carries
-// backslashes, so a host path admits them. A tilde was never in UnsafeChars, so a
-// Windows 8.3 short name -- C:\Users\RUNNER~1\..., the form %TEMP% takes on a
-// GitHub Windows runner, and PROGRA~1 for Program Files -- also passes, and SafeToken
-// adds the tilde back for argv tokens.
-//
-// It is safe to allow both in these sinks specifically: no shell is ever invoked
-// (the runner runs an argv slice), systemd does not expand a tilde in a unit
-// directive, and inside a compose plain scalar neither is special. It is derived
-// from charset.UnsafeChars rather than spelled out so the two cannot drift apart
-// if the shared charset gains a character.
-var pathShellMeta = strings.ReplaceAll(charset.UnsafeChars, "\\", "")
-
 // safeHostPath gates a config-declared host path that a docker/podman renderer
 // concatenates unquoted into a mount argument (`Volume=` in a quadlet unit, a
 // compose `volumes:` entry). It rejects invalid UTF-8, whitespace, control and
@@ -877,13 +863,15 @@ var pathShellMeta = strings.ReplaceAll(charset.UnsafeChars, "\\", "")
 // newline would open a new unit directive or YAML key, and a space would split the
 // mount argument in two.
 //
-// Unlike SafeToken it permits '\' and ':' so a Windows-authored path
-// (C:\certs\truststore.jks) still validates, and '~' for the short-name reason
-// pathShellMeta records. Only the value as written in env.yaml is checked, never
+// Unlike SafeToken it permits '~', which a POSIX path may hold. No shell is
+// ever invoked (the runner runs an argv slice), systemd does not expand a tilde
+// in a unit directive, and inside a compose plain scalar it is not special. It
+// refuses a backslash, as charset.UnsafeChars does, because a backslash is the
+// escape character in a unit directive and in a compose quoted scalar. Only the value as written in env.yaml is checked, never
 // the absolute path it resolves to, which is the developer's own working
 // directory.
 func safeHostPath(s string) bool {
-	return utf8.ValidString(s) && !strings.ContainsFunc(s, unsafeRune) && !strings.ContainsAny(s, pathShellMeta)
+	return utf8.ValidString(s) && !strings.ContainsFunc(s, unsafeRune) && !strings.ContainsAny(s, charset.UnsafeChars)
 }
 
 // selectedStoreNames lists, without repeats and in order of first use, the
@@ -1229,7 +1217,7 @@ func checkContainerStores(add func(string, string, ...any), section, platform st
 			continue
 		}
 		if !safeHostPath(path) {
-			add(fileEnv, "%s bind-mounts tls.stores.%s.existing.pkcs12 %q, which contains an unsafe character (no whitespace, quotes, control chars, or shell metacharacters)", section, name, path)
+			add(fileEnv, "%s bind-mounts tls.stores.%s.existing.pkcs12 %q, which contains an unsafe character (no whitespace, quotes, backslash, control chars, or shell metacharacters)", section, name, path)
 		}
 	}
 }

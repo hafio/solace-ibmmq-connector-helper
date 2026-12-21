@@ -23,10 +23,9 @@ const completionGoldenDir = "testdata/completions"
 // completionGolden names each modeled shell's snapshot file, using that shell's
 // own convention (zsh loads a completion from a file named _<command>).
 var completionGolden = map[string]string{
-	"bash":       "solmq-conn-util.bash",
-	"zsh":        "_solmq-conn-util",
-	"fish":       "solmq-conn-util.fish",
-	"powershell": "solmq-conn-util.ps1",
+	"bash": "solmq-conn-util.bash",
+	"zsh":  "_solmq-conn-util",
+	"fish": "solmq-conn-util.fish",
 }
 
 // renderedCompletions renders every modeled shell, failing if the model and the
@@ -73,21 +72,19 @@ func TestCompletionCoversModel(t *testing.T) {
 	// by its letters rather than its spelling ("-s e -l env"), so it needs the
 	// production renderer rather than the offered spellings.
 	flagLiterals := map[string]func(completionFlag) []string{
-		"bash":       func(f completionFlag) []string { return f.Offer },
-		"zsh":        func(f completionFlag) []string { return f.Offer },
-		"powershell": func(f completionFlag) []string { return f.Offer },
-		"fish":       func(f completionFlag) []string { return []string{fishFlagSpec(f)} },
+		"bash": func(f completionFlag) []string { return f.Offer },
+		"zsh":  func(f completionFlag) []string { return f.Offer },
+		"fish": func(f completionFlag) []string { return []string{fishFlagSpec(f)} },
 	}
 
 	// bash's compgen word lists carry no descriptions; the other three do.
-	describes := map[string]bool{"zsh": true, "fish": true, "powershell": true}
+	describes := map[string]bool{"zsh": true, "fish": true}
 
 	// The -h/--help pair is spelled the same way flags are, per shell.
 	helpLiterals := map[string][]string{
-		"bash":       {"-h", "--help"},
-		"zsh":        {"-h", "--help"},
-		"powershell": {"-h", "--help"},
-		"fish":       {"-s h -l help"},
+		"bash": {"-h", "--help"},
+		"zsh":  {"-h", "--help"},
+		"fish": {"-s h -l help"},
 	}
 
 	for shell, script := range renderedCompletions(t) {
@@ -110,9 +107,9 @@ func TestCompletionCoversModel(t *testing.T) {
 				if describes[shell] {
 					contains("verb description", v.Desc)
 				}
-				// fish has no single $verb variable to normalize (unlike bash/zsh/
-				// powershell): it recognizes an alias only by widening a condition
-				// scoped to that verb's targets/posarg/flags. A verb with none of
+				// fish has no single $verb variable to normalize (unlike bash/zsh): it
+				// recognizes an alias only by widening a condition scoped to that
+				// verb's targets/posarg/flags. A verb with none of
 				// those (version) has nothing in the fish script to widen, but also
 				// nothing beyond word 1 to complete either way, so there is no
 				// normalization to forget and the alias is exempt there.
@@ -188,7 +185,7 @@ func TestCompletionOnlyDownloadJarHasSets(t *testing.T) {
 // TestCompletionThirdLevelOffersSets checks the new third command level end to
 // end: download's only target (jar) fans out into its two sets, and every
 // renderer offers them once "download jar" (or the alias "dl jar") has been
-// typed. bash/zsh/powershell key their lookup construct by the CANONICAL verb
+// typed. bash/zsh key their lookup construct by the CANONICAL verb
 // name only, because $verb is normalized from an alias to its canonical
 // spelling once, before any position-based lookup runs (the same
 // normalization TestCompletionVerbAliasesResolveToCanonical checks elsewhere)
@@ -209,7 +206,6 @@ func TestCompletionThirdLevelOffersSets(t *testing.T) {
 		"zsh": "    download)\n" +
 			`      case "$2" in` + "\n" +
 			`        jar) s=(`,
-		"powershell": "$sets['download']['jar'] = @(",
 		"fish": "__fish_seen_subcommand_from download dl" +
 			"; and __fish_seen_subcommand_from jar" +
 			"; and not __fish_seen_subcommand_from mq syslog",
@@ -249,8 +245,6 @@ func TestCompletionThirdLevelUnlocksPosArg(t *testing.T) {
 			`    if [ -n "$(_solmq_conn_util_sets "$verb" "$arg1")" ]; then`,
 		"zsh": "  elif (( positional == 2 )); then\n" +
 			`    if _solmq_conn_util_has_sets "$verb" "$arg1"; then`,
-		"powershell": "elseif ($positional -eq 2) {\n" +
-			"        if ($sets.ContainsKey($verb) -and $sets[$verb].ContainsKey($arg1)) {",
 		"fish": "__fish_seen_subcommand_from download dl" +
 			"; and __fish_seen_subcommand_from jar" +
 			"; and __fish_seen_subcommand_from mq syslog",
@@ -272,7 +266,7 @@ func TestCompletionThirdLevelUnlocksPosArg(t *testing.T) {
 // table and covers the two documented spellings only.
 func TestCompletionRecognizesFlagAliases(t *testing.T) {
 	scripts := renderedCompletions(t)
-	for _, shell := range []string{"bash", "zsh", "powershell"} {
+	for _, shell := range []string{"bash", "zsh"} {
 		t.Run(shell, func(t *testing.T) {
 			for _, f := range completionFlags() {
 				if f.Arg == argNone {
@@ -296,7 +290,7 @@ func TestCompletionRecognizesFlagAliases(t *testing.T) {
 // only as an unnamed gap in the generic loop.
 func TestCompletionDownloadFlagsDescribed(t *testing.T) {
 	// bash's compgen word lists carry no descriptions; the other three do.
-	describes := map[string]bool{"zsh": true, "fish": true, "powershell": true}
+	describes := map[string]bool{"zsh": true, "fish": true}
 
 	scripts := renderedCompletions(t)
 	want := map[string]bool{
@@ -334,10 +328,9 @@ func TestCompletionDownloadFlagsDescribed(t *testing.T) {
 func TestCompletionOmitLibFileCompletesFiles(t *testing.T) {
 	scripts := renderedCompletions(t)
 	cases := map[string]string{
-		"bash":       "-omit-lib-file|--omit-lib-file) printf 'file' ;;",
-		"zsh":        "-omit-lib-file|--omit-lib-file) print -n 'file' ;;",
-		"fish":       "-l omit-lib-file -r -F",
-		"powershell": "$flagArg['--omit-lib-file'] = 'file'",
+		"bash": "-omit-lib-file|--omit-lib-file) printf 'file' ;;",
+		"zsh":  "-omit-lib-file|--omit-lib-file) print -n 'file' ;;",
+		"fish": "-l omit-lib-file -r -F",
 	}
 	for shell, want := range cases {
 		t.Run(shell, func(t *testing.T) {
@@ -353,10 +346,9 @@ func TestCompletionOmitLibFileCompletesFiles(t *testing.T) {
 // present and the file would simply do nothing.
 func TestCompletionShellStructure(t *testing.T) {
 	cases := map[string]string{
-		"bash":       "complete -F _solmq_conn_util solmq-conn-util solmq-conn-util.exe",
-		"zsh":        "compdef _solmq_conn_util solmq-conn-util",
-		"fish":       "complete -c solmq-conn-util -f",
-		"powershell": "Register-ArgumentCompleter -Native -CommandName @('solmq-conn-util', 'solmq-conn-util.exe')",
+		"bash": "complete -F _solmq_conn_util solmq-conn-util",
+		"zsh":  "compdef _solmq_conn_util solmq-conn-util",
+		"fish": "complete -c solmq-conn-util -f",
 	}
 	scripts := renderedCompletions(t)
 	// Driven off the model, not the table, so a shell added without a case here
@@ -383,10 +375,9 @@ func TestCompletionShellStructure(t *testing.T) {
 // examples. Both are what makes the completion useful rather than decorative.
 func TestCompletionValueKindsReachScripts(t *testing.T) {
 	cases := map[string]struct{ file, dir string }{
-		"bash":       {file: "printf 'file'", dir: "printf 'dir'"},
-		"zsh":        {file: "print -n 'file'", dir: "print -n 'dir'"},
-		"fish":       {file: "-r -F", dir: "__fish_complete_directories"},
-		"powershell": {file: "$flagArg['-e'] = 'file'", dir: "$posArg['examples'] = 'dir'"},
+		"bash": {file: "printf 'file'", dir: "printf 'dir'"},
+		"zsh":  {file: "print -n 'file'", dir: "print -n 'dir'"},
+		"fish": {file: "-r -F", dir: "__fish_complete_directories"},
 	}
 	for shell, script := range renderedCompletions(t) {
 		t.Run(shell, func(t *testing.T) {
@@ -482,10 +473,10 @@ func TestCompletionModelMetadataComplete(t *testing.T) {
 	}
 
 	// Every description reaching a completion script must avoid the apostrophe.
-	// fish escapes it, powershell doubles it, and zsh's entries pass through
-	// bashQuote, so the raw text never appears verbatim in those three scripts --
-	// which is what TestCompletionCoversModel checks for. Failing here names the
-	// one string to reword instead of three generated scripts that look wrong.
+	// fish escapes it, and zsh's entries pass through bashQuote, so the raw text
+	// never appears verbatim in those scripts -- which is what
+	// TestCompletionCoversModel checks for. Failing here names the one string to
+	// reword instead of generated scripts that look wrong.
 	for _, v := range completionVerbs() {
 		if strings.Contains(v.Desc, "'") {
 			t.Errorf("verb %q description carries an apostrophe, which three shells quote away: %q", v.Name, v.Desc)
@@ -553,10 +544,9 @@ func TestCompletionVerbAliasesResolveToCanonical(t *testing.T) {
 	scripts := renderedCompletions(t)
 
 	pairing := map[string]func(alias, canonical string) string{
-		"bash":       func(alias, canonical string) string { return alias + `) verb="` + canonical + `" ;;` },
-		"zsh":        func(alias, canonical string) string { return alias + `) verb="` + canonical + `" ;;` },
-		"fish":       func(alias, canonical string) string { return "__fish_seen_subcommand_from " + canonical + " " + alias },
-		"powershell": func(alias, canonical string) string { return "$verbAlias['" + alias + "'] = '" + canonical + "'" },
+		"bash": func(alias, canonical string) string { return alias + `) verb="` + canonical + `" ;;` },
+		"zsh":  func(alias, canonical string) string { return alias + `) verb="` + canonical + `" ;;` },
+		"fish": func(alias, canonical string) string { return "__fish_seen_subcommand_from " + canonical + " " + alias },
 	}
 
 	for shell, script := range scripts {
@@ -589,8 +579,8 @@ func TestCompletionVerbAliasesResolveToCanonical(t *testing.T) {
 // TestCompletionVerbAliasesNotOfferedAtWordOne is the other half of recognize-
 // but-do-not-suggest: no verb alias may appear in the position-1 candidate
 // list any shell's TAB menu draws from -- verbNamesAndHelp for bash, the zsh
-// verbs array, the fish __fish_use_subcommand lines, and the powershell
-// $verbs array. Checked against just that region, with word-boundary matching,
+// verbs array, the fish __fish_use_subcommand lines.
+// Checked against just that region, with word-boundary matching,
 // because an alias legitimately appears elsewhere in the script (the
 // normalization construct TestCompletionVerbAliasesResolveToCanonical checks)
 // and a plain substring search would also false-positive on a canonical verb
@@ -604,9 +594,6 @@ func TestCompletionVerbAliasesNotOfferedAtWordOne(t *testing.T) {
 			return between(t, script, "verbs=(", "_describe -t commands")
 		},
 		"fish": func(t *testing.T, script string) string { return linesContaining(script, "__fish_use_subcommand") },
-		"powershell": func(t *testing.T, script string) string {
-			return between(t, script, "$verbs = @(", "$verbAlias = @{}")
-		},
 	}
 
 	for shell, script := range scripts {
@@ -702,15 +689,15 @@ func TestPlainText(t *testing.T) {
 
 func TestShellQuoting(t *testing.T) {
 	cases := []struct {
-		name, in, bash, fish, ps string
+		name, in, bash, fish string
 	}{
-		{"plain", "abc", `'abc'`, `'abc'`, `'abc'`},
-		{"empty", "", `''`, `''`, `''`},
-		{"apostrophe", "don't", `'don'\''t'`, `'don\'t'`, `'don''t'`},
-		{"backslash", `a\b`, `'a\b'`, `'a\\b'`, `'a\b'`},
-		{"dollar and backtick", "$x `y`", "'$x `y`'", "'$x `y`'", "'$x `y`'"},
-		{"double quote", `say "hi"`, `'say "hi"'`, `'say "hi"'`, `'say "hi"'`},
-		{"semicolon and pipe", "a; b | c", `'a; b | c'`, `'a; b | c'`, `'a; b | c'`},
+		{"plain", "abc", `'abc'`, `'abc'`},
+		{"empty", "", `''`, `''`},
+		{"apostrophe", "don't", `'don'\''t'`, `'don\'t'`},
+		{"backslash", `a\b`, `'a\b'`, `'a\\b'`},
+		{"dollar and backtick", "$x `y`", "'$x `y`'", "'$x `y`'"},
+		{"double quote", `say "hi"`, `'say "hi"'`, `'say "hi"'`},
+		{"semicolon and pipe", "a; b | c", `'a; b | c'`, `'a; b | c'`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -719,9 +706,6 @@ func TestShellQuoting(t *testing.T) {
 			}
 			if got := fishQuote(c.in); got != c.fish {
 				t.Errorf("fishQuote(%q) = %q, want %q", c.in, got, c.fish)
-			}
-			if got := psQuote(c.in); got != c.ps {
-				t.Errorf("psQuote(%q) = %q, want %q", c.in, got, c.ps)
 			}
 		})
 	}

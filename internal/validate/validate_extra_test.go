@@ -536,19 +536,16 @@ func TestCheckPodman(t *testing.T) {
 	}
 }
 
-// TestSafeHostPathAllowsWindowsShortNames pins the tilde exception. A Windows 8.3
-// short name is a real directory an operator cannot rename -- RUNNER~1 is what
-// %TEMP% expands to on a GitHub Windows runner, and PROGRA~1 is Program Files --
-// so a path gate that rejects '~' rejects valid input. It reached us as a CI-only
-// failure precisely because no fixture had a tilde in it; this one does.
+// TestSafeHostPathAllowsTildes pins the tilde exception. A POSIX directory name
+// may hold a '~' (an editor backup, a versioned directory), so a path gate that
+// rejects '~' rejects valid input.
 //
 // The check is on safeHostPath directly because it guards every host path
 // (docker's tls.*.file, libs.dir, nfs.path), not just the one that surfaced it.
-func TestSafeHostPathAllowsWindowsShortNames(t *testing.T) {
+func TestSafeHostPathAllowsTildes(t *testing.T) {
 	for _, ok := range []string{
-		`C:\Users\RUNNER~1\AppData\Local\Temp\x`,
-		"C:/Users/RUNNER~1/AppData/Local/Temp/x",
-		`C:\PROGRA~1\solmq`,
+		"/home/u/RUNNER~1/certs/x",
+		"/opt/PROGRA~1/solmq",
 		"~/certs/truststore.jks",
 	} {
 		if !safeHostPath(ok) {
@@ -559,7 +556,7 @@ func TestSafeHostPathAllowsWindowsShortNames(t *testing.T) {
 	// concession, and only for paths.
 	for _, bad := range []string{
 		"/opt/a b", "/opt/a\nb", "/opt/$HOME", "/opt/a;rm", "/opt/a|b",
-		"/opt/a*b", "/opt/a(b)", "/opt/a#b", "/opt/a!b", "/opt/a`b",
+		"/opt/a*b", "/opt/a(b)", "/opt/a#b", "/opt/a!b", "/opt/a`b", `/opt/a\b`,
 	} {
 		if safeHostPath(bad) {
 			t.Errorf("safeHostPath(%q) = true, want false", bad)
@@ -913,8 +910,7 @@ func TestRestartIsEachEnginesOwnWord(t *testing.T) {
 func TestCheckContainerHostPathsUnsafe(t *testing.T) {
 	// Store files are bind-mount sources for docker, and libs.dir is one on
 	// docker and podman: whitespace or a metacharacter would split or extend the
-	// mount argument, so both are gated. A Windows-style path keeps validating -- '\'
-	// and ':' cannot escape any of the three sinks.
+	// mount argument, so both are gated. A ':' cannot escape any of the three sinks.
 	badStores := defsWithStores()
 	badStores.TLS.Stores["ts"].Existing.PKCS12 = "t.jks\nprivileged: true"
 	if e, _ := Run(Context{Workflows: wfOK(), Defaults: badStores, Image: imageOK(), Docker: dockerOK(), CheckDocker: true}); !hasErr(e, "tls.stores.ts.existing.pkcs12") {
@@ -925,13 +921,17 @@ func TestCheckContainerHostPathsUnsafe(t *testing.T) {
 	if e, _ := Run(Context{Workflows: wfOK(), Defaults: &spec.Defaults{}, Image: imageOK(), Podman: p, CheckPodman: true}); !hasErr(e, "podman.libs.dir") {
 		t.Errorf("want unsafe libs.dir rejection, got %v", e)
 	}
-	winStores := defsWithStores()
-	winStores.TLS.Stores["ts"].Existing.PKCS12 = `C:\certs\truststore.jks`
-	winStores.TLS.Stores["ks"].Existing.PKCS12 = `C:\certs\keystore.jks`
-	dWin := dockerOK()
-	dWin.Libs = &spec.LibsMount{Dir: `C:\libs`}
-	if e, _ := Run(Context{Workflows: wfOK(), Defaults: winStores, Image: imageOK(), Docker: dWin, CheckDocker: true}); hasErr(e, "unsafe character") {
-		t.Errorf("Windows-style host paths should validate, got %v", e)
+	bsStores := defsWithStores()
+	bsStores.TLS.Stores["ts"].Existing.PKCS12 = `certs\truststore.jks`
+	if e, _ := Run(Context{Workflows: wfOK(), Defaults: bsStores, Image: imageOK(), Docker: dockerOK(), CheckDocker: true}); !hasErr(e, "tls.stores.ts.existing.pkcs12") {
+		t.Errorf("want a backslash in a store path rejected, got %v", e)
+	}
+	okStores := defsWithStores()
+	okStores.TLS.Stores["ts"].Existing.PKCS12 = "/certs/trust:store.jks"
+	dOK := dockerOK()
+	dOK.Libs = &spec.LibsMount{Dir: "/libs"}
+	if e, _ := Run(Context{Workflows: wfOK(), Defaults: okStores, Image: imageOK(), Docker: dOK, CheckDocker: true}); hasErr(e, "unsafe character") {
+		t.Errorf("a path with ':' should validate, got %v", e)
 	}
 }
 
@@ -1641,8 +1641,7 @@ func TestSafeTokenCharset(t *testing.T) {
 }
 
 // TestSafeHostPathCharset pins the host-path gate against the same charset: it
-// admits '~' (a Windows 8.3 short name) and '\' (a Windows-authored path), and
-// refuses everything else SafeToken refuses.
+// admits '~' and refuses everything else SafeToken refuses, '\' included.
 func TestSafeHostPathCharset(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -1650,8 +1649,8 @@ func TestSafeHostPathCharset(t *testing.T) {
 		want bool
 	}{
 		{"unix path", "/opt/certs/truststore.jks", true},
-		{"windows path", `C:\certs\truststore.jks`, true},
-		{"short name tilde", `C:\Users\RUNNER~1\certs`, true},
+		{"embedded tilde", "/home/u/RUNNER~1/certs", true},
+		{"backslash", `/opt/certs\truststore.jks`, false},
 		{"space", "/opt/my libs", false},
 		{"shell metacharacter", "/opt/a;b", false},
 		{"quote", `/opt/a"b`, false},

@@ -33,21 +33,12 @@ func writeMode(t *testing.T, path string, mode os.FileMode) {
 	}
 }
 
-// skipOffUnix skips where file modes carry no Unix owner or permission bits.
-func skipOffUnix(t *testing.T) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows file modes carry no Unix owner or permission bits")
-	}
-}
-
 // TestHostReaderFollowsTheKernelsRule pins how a container's identity is
 // judged against a host file, as the kernel does: the owner bits when the uid
 // owns the file, else the group bits when the gid is its group, else the
 // other bits. The files belong to the test's own uid and gid, so a reader with
 // different ids sees only the other bits.
 func TestHostReaderFollowsTheKernelsRule(t *testing.T) {
-	skipOffUnix(t)
 	dir := t.TempDir()
 	me, myGroup := os.Getuid(), os.Getgid()
 	stranger := hostReader{uid: me + 1, gid: myGroup + 1}
@@ -112,7 +103,6 @@ func TestMountChecksLabelEachPathByItsKey(t *testing.T) {
 // key. Readable paths, non-jar files and paths that do not exist (the engine
 // reports those) are not named.
 func TestUnreadableMountsNamesWhatTheConnectorCannotRead(t *testing.T) {
-	skipOffUnix(t)
 	dir := t.TempDir()
 	open, trust, key := filepath.Join(dir, "open.jks"), filepath.Join(dir, "trust.jks"), filepath.Join(dir, "key.jks")
 	writeMode(t, open, 0o644)
@@ -169,7 +159,6 @@ func TestUnreadableMountsNamesWhatTheConnectorCannotRead(t *testing.T) {
 // owns any more than a non-root uid can. The platform gate checks on Linux
 // only, where the engine sees the host's modes.
 func TestUnreadableMountsJudgesRootByTheModeBits(t *testing.T) {
-	skipOffUnix(t)
 	if os.Getuid() == 0 {
 		t.Skip("the test's files must belong to a uid other than root")
 	}
@@ -205,7 +194,6 @@ func TestUnreadableMountsJudgesRootByTheModeBits(t *testing.T) {
 // through the group bits, a 0600 one is not, and a non-zero gid maps to no host
 // group. Container root -- uid 0, or the image's own -- is the invoking user.
 func TestRootlessReaderSeesTheInvokersGroup(t *testing.T) {
-	skipOffUnix(t)
 	dir := t.TempDir()
 	group, private := filepath.Join(dir, "g.jar"), filepath.Join(dir, "p.jar")
 	writeMode(t, group, 0o640)

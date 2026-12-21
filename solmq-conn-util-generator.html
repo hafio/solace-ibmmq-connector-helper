@@ -2713,7 +2713,7 @@ function checkLibs(add, warn, lb){
       add(ENV_FILE, 'libs.pvc.create requires nfs.server and nfs.path');
     } else {
       if(!RE_HOST.test(lb.nfsServer)) add(ENV_FILE, `libs.pvc.create nfs.server "${lb.nfsServer}" may only contain letters, digits, '.', ':', '_' and '-'`);
-      if(!safeHostPath(lb.nfsPath)) add(ENV_FILE, `libs.pvc.create nfs.path "${lb.nfsPath}" contains an unsafe character (no whitespace, quotes, control chars, or shell metacharacters)`);
+      if(!safeHostPath(lb.nfsPath)) add(ENV_FILE, `libs.pvc.create nfs.path "${lb.nfsPath}" contains an unsafe character (no whitespace, quotes, backslash, control chars, or shell metacharacters)`);
       checkExpansion(warn, ENV_FILE, 'libs.pvc.create.nfs.path', lb.nfsPath);
     }
     checkQuantity(add, warn, 'libs.pvc.create.storage', lb.storage);
@@ -2784,18 +2784,20 @@ const ESCALATORS = ['sudo', 'sudoedit', 'doas', 'su', 'pkexec', 'run0', 'runuser
 // privilege-escalation wrapper. It returns the rule, or '' when the key passes.
 function cliProblem(cli){
   if(!cli) return '';
-  const isAbs = /^[\\/]/.test(cli) || /^[A-Za-z]:[\\/]/.test(cli);
+  const isAbs = cli[0] === '/';
   let rule = '';
   if(cli[0] === '-') rule = "starts with '-', which would be read as a flag";
+  else if(/^\\\\/.test(cli) || /^[A-Za-z]:[\\/]/.test(cli)) rule = "is a drive-letter or UNC path, which is not supported; give an absolute path that starts with '/', or a bare program name";
   else if(isAbs){
     if(!/^[\x20-\x7e\u00a0-\uffff]*$/.test(cli) || /[\u0080-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad]/.test(cli)) rule = 'holds a control or invisible character';
     else if(/[\t\n\r\f\v\u00a0\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/.test(cli)) rule = 'holds whitespace other than a space';
+    else if(cli.indexOf('\\') >= 0) rule = 'holds a backslash; write the path with forward slashes';
     else if(/["'`$;|&<>*?[\]{}#!]/.test(cli)) rule = 'holds a shell character';
   }else if(/[\\/]/.test(cli)) rule = 'is a relative path; give a bare program name, or an absolute path';
-  else if(cli.indexOf(':') >= 0) rule = "holds a ':', which makes a bare name a drive-relative path; give a bare program name, or an absolute path";
+  else if(cli.indexOf(':') >= 0) rule = "holds a ':', which a bare program name may not; give a bare program name, or an absolute path";
   else if(!safeShellChars(cli) || /[;|&<>()*?[\]{}#!]/.test(cli) || cli[0] === '~' || /[\s\u0080-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad]/.test(cli)) rule = 'is not one word: no whitespace, control, invisible or shell character, and no leading ~';
   if(rule) return rule + ' (the value is not shown)';
-  const name = cli.split(/[\\/]/).pop().replace(/\.exe$/i, '').toLowerCase();
+  const name = cli.split('/').pop().replace(/\.exe$/i, '').toLowerCase();
   if(ESCALATORS.indexOf(name) >= 0) return 'is a privilege-escalation wrapper, which is never run in front of a tool\'s commands; run the tool itself under it instead';
   return '';
 }
@@ -2813,16 +2815,16 @@ function checkSecretName(add, field, name){
 }
 
 // safeHostPath gates a config-declared host path that a docker/podman renderer
-// concatenates unquoted into a mount argument. Unlike safeToken it permits '\'
-// and ':' so a Windows-authored path (C:\certs\truststore.jks) still validates;
-// it still rejects whitespace, control characters, quotes, backtick, '$', and
-// the shell metacharacters (mirrors Go's safeHostPath).
+// concatenates unquoted into a mount argument. Unlike safeToken it permits '~',
+// which a POSIX path may hold; it rejects whitespace, control characters,
+// quotes, backslash, backtick, '$', and the shell metacharacters (mirrors Go's
+// safeHostPath).
 function safeHostPath(s){
   for(let i = 0; i < s.length; i++){
     const c = s.charCodeAt(i), ch = s[i];
-    if(c <= 0x20 || c === 0x7f || ch === "'" || ch === '"' || ch === '`' || ch === '$') return false;
+    if(c <= 0x20 || c === 0x7f || ch === "'" || ch === '"' || ch === '\\' || ch === '`' || ch === '$') return false;
   }
-  for(let i = 0; i < s.length; i++){ if(SHELL_META.indexOf(s[i]) >= 0) return false; }
+  for(let i = 0; i < s.length; i++){ if(s[i] !== '~' && SHELL_META.indexOf(s[i]) >= 0) return false; }
   return true;
 }
 
@@ -2844,7 +2846,7 @@ function checkContainerTarget(add, warn, m, c){
   checkContainerResources(add, warn, c.section, c);
   checkContainerStores(add, c.section, m);
   if(c.libsDir && !safeHostPath(c.libsDir)){
-    add(ENV_FILE, `${c.section}.libs.dir "${c.libsDir}" contains an unsafe character (no whitespace, quotes, control chars, or shell metacharacters)`);
+    add(ENV_FILE, `${c.section}.libs.dir "${c.libsDir}" contains an unsafe character (no whitespace, quotes, backslash, control chars, or shell metacharacters)`);
   }
 }
 // portProblem mirrors workload.ParsePort: [ip:]host:container[/tcp|/udp], a
@@ -2937,7 +2939,7 @@ function checkContainerStores(add, section, m){
     const path = (storeByName(m, name) || {}).pkcs12;
     if(!path) return;
     if(!safeHostPath(path)){
-      add(ENV_FILE, `${section} bind-mounts tls.stores.${name}.existing.pkcs12 ${goQuote(path)}, which contains an unsafe character (no whitespace, quotes, control chars, or shell metacharacters)`);
+      add(ENV_FILE, `${section} bind-mounts tls.stores.${name}.existing.pkcs12 ${goQuote(path)}, which contains an unsafe character (no whitespace, quotes, backslash, control chars, or shell metacharacters)`);
     }
   });
 }

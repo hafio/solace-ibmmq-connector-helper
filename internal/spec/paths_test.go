@@ -17,8 +17,7 @@ func homeAt(dir string, calls *int) func() (string, error) {
 // TestLoadEnvExpandsEveryPathKey pins the ~ step of the load on every path
 // key: workflows.dir, both libs.dir, kubernetes.contextFile, an existing
 // store's pkcs12 and every file a created store is built from (certs as a list
-// and as a mapping, each key entry's cert, chain and key, and jks). A
-// backslash after the ~ becomes '/'.
+// and as a mapping, each key entry's cert, chain and key, and jks).
 func TestLoadEnvExpandsEveryPathKey(t *testing.T) {
 	calls := 0
 	e, err := LoadEnv([]byte(`workflows:
@@ -28,7 +27,7 @@ docker:
     dir: ~/libs
 podman:
   libs:
-    dir: ~\plibs
+    dir: ~/plibs
 kubernetes:
   name: solmq
   namespace: ns
@@ -105,7 +104,7 @@ tls:
   stores:
     held:
       existing:
-        pkcs12: C:\certs\held.p12
+        pkcs12: /certs/held.p12
 `), homeAt("/home/u", &calls))
 	if err != nil {
 		t.Fatalf("LoadEnv: %v", err)
@@ -116,7 +115,7 @@ tls:
 		{"podman.libs.dir", e.Podman.Libs.Dir, "./a/~b"},
 		{"kubernetes.contextFile", e.Kubernetes.ContextFile, "/k/config"},
 		{"javaOptions.tool", e.JavaOptions.Tool, "-Xmx${HEAP:512m}"},
-		{"tls.stores.held.existing.pkcs12", e.TLS.Store("held").Path(), `C:\certs\held.p12`},
+		{"tls.stores.held.existing.pkcs12", e.TLS.Store("held").Path(), "/certs/held.p12"},
 	} {
 		if c.got != c.want {
 			t.Errorf("%s = %q, want it as written, %q", c.key, c.got, c.want)
@@ -139,7 +138,7 @@ func TestLoadEnvPathRefusals(t *testing.T) {
 	}
 	for _, want := range []string{
 		"docker.libs.dir starts with '~'", "no home directory lookup was given",
-		"kubernetes.contextFile starts with '~' followed by something other than a path separator",
+		"kubernetes.contextFile starts with '~' followed by something other than '/'",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q should contain %q", err, want)

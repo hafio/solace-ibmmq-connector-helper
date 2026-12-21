@@ -14,7 +14,7 @@
 //	solmq-conn-util validate [-e env.yaml]
 //	solmq-conn-util examples [dir] [-f]
 //	solmq-conn-util download jar mq|syslog [dir] [--url u] [--version v] [--omit-lib-file file] [--include-provided] [-f]
-//	solmq-conn-util auto-complete bash|zsh|fish|powershell
+//	solmq-conn-util auto-complete bash|zsh|fish
 package main
 
 import (
@@ -25,7 +25,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -798,7 +797,7 @@ func actDocker(o actionOpts, r gdurunner.Runner) int {
 	}
 	// The created stores travel in the same environment, built and encoded by
 	// deploy, beside the digest of every selected store.
-	storeKVs, swarns, serr := gen.ResolveDockerStores(plan, res, gen.EnvVarMax(runtime.GOOS), runtime.GOOS)
+	storeKVs, swarns, serr := gen.ResolveDockerStores(plan, res, gen.EnvVarMax)
 	o.a.printWarnings(swarns)
 	if serr != nil {
 		return o.a.failUsage(action+" "+tgtDocker, serr)
@@ -1786,10 +1785,9 @@ func (a *app) reportDownload(rep libs.Report, dir string) int {
 // commands.go) to its renderer, so runAutoComplete's accepted set can never
 // drift from the model -- see TestDispatchHandlersMatchModel.
 var completionShellRenderers = map[string]func() string{
-	"bash":       renderBashCompletion,
-	"zsh":        renderZshCompletion,
-	"fish":       renderFishCompletion,
-	"powershell": renderPowerShellCompletion,
+	"bash": renderBashCompletion,
+	"zsh":  renderZshCompletion,
+	"fish": renderFishCompletion,
 }
 
 // runAutoComplete prints the named shell's completion script on stdout, for

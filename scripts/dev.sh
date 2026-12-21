@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Dev tasks for solmq-conn-util. The only place that knows how to build/vet/test/scan
-# this repo. CI calls task names only. Keep dev.ps1 behaviourally identical.
+# this repo. CI calls task names only.
 #
 # solmq-conn-util is a pure-Go CLI with no Dockerfile and no compose stack, so the
 # Docker tasks (image, up, down) do not apply and are omitted.
@@ -56,7 +56,6 @@ host_arch() { case "$(uname -m)" in x86_64|amd64) echo amd64;; aarch64|arm64) ec
 T_OS="${TARGET_OS:-$(host_os)}"
 T_ARCH="${TARGET_ARCH:-$(host_arch)}"
 BIN_NAME="solmq-conn-util-$T_OS-$T_ARCH"
-[ "$T_OS" = "windows" ] && BIN_NAME="$BIN_NAME.exe"
 
 # --- tasks ------------------------------------------------------------------
 # Version stamp: git describe, falling back to "dev" when git fails or the

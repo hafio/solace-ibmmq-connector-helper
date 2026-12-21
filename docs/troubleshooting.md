@@ -186,12 +186,12 @@ in [configuration.md](configuration.md), the verbs in
   child. `generate` shows the names and none of the text; `generate config` prints
   `application.yml`.
 - **Docker: a generated file must fit one environment variable.** The same 131072
-  bytes on Linux and 32767 characters on Windows. `validate`, `generate` and
+  bytes. `validate`, `generate` and
   `deploy` refuse a larger `application.yml`, status script or logback config,
   naming the file. Split the workflows across instances, or deploy with podman or
   kubernetes.
-- **Docker: a created store must fit one environment variable.** 131072 bytes
-  on Linux, 32767 characters on Windows, base64. Trim the certificates or
+- **Docker: a created store must fit one environment variable.** 131072 bytes,
+  base64. Trim the certificates or
   deploy that store with podman or kubernetes.
 - **Podman: a store of 512000 bytes or more is refused.** Podman secrets hold
   up to 511999 bytes.

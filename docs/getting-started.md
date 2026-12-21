@@ -11,7 +11,8 @@ reference when you need more.
 ## 1. Install
 
 Download the release binary for your platform (`solmq-conn-util-linux-amd64`,
-`solmq-conn-util-darwin-arm64`, `solmq-conn-util-windows-amd64.exe`), rename it
+`-linux-arm64`, `-darwin-amd64` or `-darwin-arm64`, each named
+`solmq-conn-util-<os>-<arch>`), rename it
 to `solmq-conn-util` and put it on your `PATH`. Nothing else to install. To
 build from source, see [DEVELOPMENT.md](DEVELOPMENT.md).
 

@@ -1194,7 +1194,7 @@ What `deploy` produces:
   `_GEN_STORES_INIT` with a created store). The compose file holds the names and
   none of the text, so `generate` shows no file and no status password; read the
   config with `generate config`. A file must fit one environment variable: 131072
-  bytes on Linux, 32767 characters on Windows. `validate` and `deploy` refuse a
+  bytes. `validate` and `deploy` refuse a
   larger one, naming the file: split the workflows across instances, or deploy with
   podman or kubernetes.
 - Credentials are compose `secrets:` read from the environment `deploy` hands

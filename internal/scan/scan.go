@@ -101,12 +101,8 @@ func matchStar(pattern, name string) bool {
 	return strings.HasSuffix(name, parts[len(parts)-1])
 }
 
-// sameFile compares two absolute paths for identity, case-insensitively on
-// Windows where the filesystem is case-preserving but case-insensitive.
+// sameFile compares two absolute paths for identity.
 func sameFile(a, b string) bool {
-	if filepath.Separator == '\\' {
-		return strings.EqualFold(a, b)
-	}
 	return a == b
 }
 

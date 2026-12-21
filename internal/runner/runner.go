@@ -151,8 +151,8 @@ type QuadletScope struct {
 	Dir      string
 	UserMode bool
 
-	// Euid is the effective uid the scope was resolved for, or -1 where there is
-	// none (Windows). loginctl names it.
+	// Euid is the effective uid the scope was resolved for, or -1 where the host has no
+	// effective uid. loginctl names it.
 	Euid int
 
 	// Env is the repaired user session as KEY=VALUE entries (empty when the

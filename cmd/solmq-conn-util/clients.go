@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"sync"
 
 	"github.com/hafio/go-deploy-utility/containercli"
@@ -83,13 +82,12 @@ func clientErr(err error) error {
 }
 
 // kubeConfig is the kube.Config the kubernetes section's client keys write. A nil
-// section is the defaults. A backslash in the context file, as a Windows path
-// writes it, becomes '/', which every kubectl reads the same.
+// section is the defaults.
 func kubeConfig(k *spec.Kubernetes) kube.Config {
 	if k == nil {
 		return kube.Config{}
 	}
-	return kube.Config{CLI: k.CLI, ContextFile: strings.ReplaceAll(k.ContextFile, `\`, "/"), Context: k.Context}
+	return kube.Config{CLI: k.CLI, ContextFile: k.ContextFile, Context: k.Context}
 }
 
 // dockerConfig is the containercli.Config the docker section's client keys write

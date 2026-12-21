@@ -51,7 +51,7 @@ func TestJavaOptionsRejectsWhatThePlatformsReadDifferently(t *testing.T) {
 		{"a variable reference", "-Xmx${HEAP}", []string{"contains '$'", "passes a ${VAR} on as written, never expanding it", "Write the value itself"}},
 		{"a double quote", `-Dgreeting="hi there"`, []string{`contains '"'`, "no quoting is needed"}},
 		{"a single quote", "-Dgreeting='hi'", []string{`contains '\''`, "no quoting is needed"}},
-		{"a backslash", `-Dpath=C:\temp`, []string{`contains '\\'`, "no quoting is needed"}},
+		{"a backslash", `-Dpath=a\b`, []string{`contains '\\'`, "no quoting is needed"}},
 		{"a backtick", "-Dx=`id`", []string{"contains '`'", "no quoting is needed"}},
 		{"a control character", "-Dx=a\x07b", []string{"control character", "remove it"}},
 		{"a C1 control character", "-Dx=a\u009bb", []string{"control character", "remove it"}},

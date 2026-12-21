@@ -43,7 +43,7 @@ _solmq_conn_util_targets() {
     generate) printf 'config' ;;
     status) printf 'container application all' ;;
     download) printf 'jar' ;;
-    auto-complete) printf 'bash zsh fish powershell' ;;
+    auto-complete) printf 'bash zsh fish' ;;
     *) printf '' ;;
   esac
 }
@@ -199,5 +199,4 @@ _solmq_conn_util() {
   COMPREPLY=()
 }
 
-# .exe as well, for a Windows binary driven from git-bash.
-complete -F _solmq_conn_util solmq-conn-util solmq-conn-util.exe
+complete -F _solmq_conn_util solmq-conn-util

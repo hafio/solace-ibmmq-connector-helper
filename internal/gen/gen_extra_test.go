@@ -1696,13 +1696,12 @@ func TestGenerateDockerKeepsFileTextOutOfTheCompose(t *testing.T) {
 }
 
 // TestDockerFileSizeAgreesAcrossValidateAndGenerate: one generated file that
-// does not fit one environment variable on Windows (32767 characters) is refused
-// by validate and by generate -- which deploy runs -- with the file named, and a
-// file one character smaller is accepted by both, at the very limit, so the
-// status password's real length (validate builds with it too) cannot make them
-// differ. The same spec on Linux, whose limit is 131072, is accepted.
+// does not fit one environment variable (131072 bytes) is refused by validate
+// and by generate -- which deploy runs -- with the file named, and a file one
+// byte smaller is accepted by both, at the very limit, so the status password's
+// real length (validate builds with it too) cannot make them differ.
 func TestDockerFileSizeAgreesAcrossValidateAndGenerate(t *testing.T) {
-	const limit = 32767
+	const limit = EnvVarMax
 	envData := "image:\n  name: img\n  tag: v1\ndocker:\n  cli: docker\n  name: solmq-connector\n"
 	build := func(n, coarse, fine int) Request {
 		files := synthWorkflowFiles(n)
@@ -1715,42 +1714,48 @@ func TestDockerFileSizeAgreesAcrossValidateAndGenerate(t *testing.T) {
 		}
 		return Request{Env: &File{Name: "env.yaml", Data: []byte(envData)}, Workflows: files}
 	}
-	resFor := func(goos string) Resolver { return Resolver{Rand: fixedStatusRand, GOOS: goos} }
+	res := Resolver{Rand: fixedStatusRand}
 	size := func(req Request) int {
-		plan, errs, _ := GenerateDocker(req, resFor("linux"))
+		plan, errs, _ := GenerateDocker(req, res)
 		if len(errs) > 0 {
-			t.Fatalf("a spec for the size search: %v", errs)
+			t.Fatalf("a spec for the size: %v", errs)
 		}
-		return envEntrySize(plan.Files[0].Var, plan.Files[0].Text, "windows")
+		return envEntrySize(plan.Files[0].Var, plan.Files[0].Text)
 	}
-	n := 1
-	for size(build(n+1, 0, 0)) <= limit {
-		n++
+	fits := func(req Request) bool {
+		_, errs, _ := GenerateDocker(req, res)
+		return len(errs) == 0
 	}
-	coarse := 0
-	for size(build(n, coarse+1, 0)) <= limit {
-		coarse++
+	// last is the largest x in [0, hi) for which ok holds, ok being true up to
+	// some point and false from there on.
+	last := func(hi int, ok func(x int) bool) int {
+		lo := 0
+		for lo+1 < hi {
+			if mid := (lo + hi) / 2; ok(mid) {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		return lo
 	}
-	fine := 0
-	for size(build(n, coarse, fine+1)) <= limit {
-		fine++
-	}
+	n := last(1024, func(x int) bool { return fits(build(x, 0, 0)) })
+	coarse := last(1024, func(x int) bool { return fits(build(n, x, 0)) })
+	fine := last(4096, func(x int) bool { return fits(build(n, coarse, x)) })
 	atLimit, over := build(n, coarse, fine), build(n, coarse, fine+1)
-	if got := size(atLimit); got > limit || size(over) <= limit {
-		t.Fatalf("search failed: at the limit %d, over it %d (limit %d)", got, size(over), limit)
+	if got := size(atLimit); got > limit || fits(over) {
+		t.Fatalf("search failed: at the limit %d (limit %d), over it fits %v", got, limit, fits(over))
 	}
 	for _, c := range []struct {
 		name string
 		req  Request
-		goos string
 		ok   bool
 	}{
-		{"windows at the limit", atLimit, "windows", true},
-		{"windows over the limit", over, "windows", false},
-		{"linux over the windows limit", over, "linux", true},
+		{"at the limit", atLimit, true},
+		{"over the limit", over, false},
 	} {
-		verrs, _ := Validate(c.req, resFor(c.goos))
-		_, gerrs, _ := GenerateDocker(c.req, resFor(c.goos))
+		verrs, _ := Validate(c.req, res)
+		_, gerrs, _ := GenerateDocker(c.req, res)
 		for what, errs := range map[string][]Issue{"validate": verrs, "generate": gerrs} {
 			if c.ok && len(errs) > 0 {
 				t.Errorf("%s, %s: unexpected errors %v", c.name, what, errs)

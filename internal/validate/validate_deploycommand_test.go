@@ -32,7 +32,7 @@ func TestCheckKubeCommandNowValidated(t *testing.T) {
 		}
 	}
 	// Every client key stated and valid: the line the runner runs passes.
-	if errs := run(func(k *spec.Kubernetes) { k.CLI, k.ContextFile, k.Context = "oc", `C:\Users\RUNNER~1\kc`, "prod" }); len(errs) != 0 {
+	if errs := run(func(k *spec.Kubernetes) { k.CLI, k.ContextFile, k.Context = "oc", "/home/u/RUNNER~1/kc", "prod" }); len(errs) != 0 {
 		t.Errorf("a valid command line should not be rejected, got %v", errs)
 	}
 }

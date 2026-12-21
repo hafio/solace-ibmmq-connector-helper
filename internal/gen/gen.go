@@ -13,7 +13,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -67,11 +66,6 @@ type Resolver struct {
 	// Now is the time a created store's certificates are judged against for
 	// expiry. Tests pin it; nil means time.Now.
 	Now func() time.Time
-	// GOOS is the operating system the command runs on, which bounds what one
-	// environment variable holds for a docker created store or generated file
-	// (EnvVarMax).
-	// Tests pin it; empty means runtime.GOOS.
-	GOOS string
 	// Home returns the home directory a leading ~ in a path key expands to
 	// (spec.LoadEnv; CLI: os.UserHomeDir). Nil fails such a path.
 	Home func() (string, error)
@@ -82,13 +76,6 @@ func (res Resolver) now() time.Time {
 		return time.Now()
 	}
 	return res.Now()
-}
-
-func (res Resolver) goos() string {
-	if res.GOOS == "" {
-		return runtime.GOOS
-	}
-	return res.GOOS
 }
 
 func (res Resolver) abs(p string) string {
@@ -190,7 +177,7 @@ func Validate(r Request, res Resolver) (errs, warns []Issue) {
 				Created:  dockerCreated(dockerStores(b.model.Stores, e.Defaults.TLS)),
 				Instance: dockergen.Instance{AppYAML: b.appYAML, StatusScript: status},
 			}
-			errs = append(errs, issuesOf(dockerFilesSizeError(dockergen.Files(in), res.goos()))...)
+			errs = append(errs, issuesOf(dockerFilesSizeError(dockergen.Files(in)))...)
 		}
 		if len(errs) == 0 {
 			errs = append(errs, renderChecks(r, res, e)...)
@@ -487,7 +474,7 @@ func GenerateDocker(r Request, res Resolver) (plan DockerPlan, errs, warns []Iss
 		return DockerPlan{}, renderIssues(err), warns
 	}
 	files := dockergen.Files(in)
-	if ferrs := dockerFilesSizeError(files, res.goos()); len(ferrs) > 0 {
+	if ferrs := dockerFilesSizeError(files); len(ferrs) > 0 {
 		return DockerPlan{}, issuesOf(ferrs), warns
 	}
 	return DockerPlan{Compose: compose, Secrets: b.model.Secrets, RunAs: runAs, Mounts: hostMounts(sm, lm), Stores: stores, Existing: existing, Digest: digest, Files: files, Image: e.Image.Ref()}, nil, warns

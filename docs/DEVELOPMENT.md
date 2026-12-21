@@ -43,18 +43,21 @@ go mod tidy
 go build -o solmq-conn-util ./cmd/solmq-conn-util   # CGO_ENABLED=0 for a static binary
 ```
 
-Or use the task runner (`dev.sh` / `dev.ps1`, identical on both platforms):
+Or use the task runner (`dev.sh`):
 
 ```sh
 ./scripts/dev.sh all          # build + vet + test            (the CI gates; CI runs `all scan`)
 ./scripts/dev.sh full         # all + cov + scan + graphify   (pre-tag sweep)
 ./scripts/dev.sh build        # one binary into dist/, for the host or TARGET_OS/TARGET_ARCH
-.\scripts\dev.ps1 full
 ```
+
+Supported hosts are Linux and macOS. The repo carries no `dev.ps1`, and `ci.yml`
+runs on `ubuntu-24.04` only. This differs from the init-devops templates, which
+carry a Windows leg and a `dev.ps1` mirror; the workflows here are edited copies.
 
 | Task | Does |
 |---|---|
-| `build` | writes `dist/solmq-conn-util-<os>-<arch>[.exe]` |
+| `build` | writes `dist/solmq-conn-util-<os>-<arch>` |
 | `vet` | `go vet ./...` plus a `gofmt -l` check; lists, never writes |
 | `test` | `go test ./...`, including every doc and golden gate below |
 | `cov` | coverage |
@@ -152,11 +155,11 @@ placeholder, and a literal is reported as a finding.
 Two workflows, both calling dev-script task names only:
 
 - [`.github/workflows/ci.yml`](../.github/workflows/ci.yml): the gates. Runs
-  `all scan` on Ubuntu and Windows. It fires when `tag.yml` calls it, on manual
+  `all scan` on Ubuntu. It fires when `tag.yml` calls it, on manual
   dispatch, and on PRs that touch CI config or the dev scripts.
 - [`.github/workflows/tag.yml`](../.github/workflows/tag.yml): the only
   automatic pipeline. Pushing a `v*` tag runs plan, gates, binaries, release:
-  the six platform binaries (per the `BUILD_TARGETS` variable) plus
+  the four platform binaries (per the `BUILD_TARGETS` variable) plus
   `SHA256SUMS.txt` go to a GitHub Release. A failure anywhere publishes
   nothing.
 

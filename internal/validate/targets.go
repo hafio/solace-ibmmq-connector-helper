@@ -164,7 +164,7 @@ func checkContainerTarget(add func(string, string, ...any), ctx Context, platfor
 		if libs.Dir == "" {
 			add(fileEnv, "%s.libs.dir is required when libs is set", platform)
 		} else if !safeHostPath(libs.Dir) {
-			add(fileEnv, "%s.libs.dir %q contains an unsafe character (no whitespace, quotes, control chars, or shell metacharacters)", platform, libs.Dir)
+			add(fileEnv, "%s.libs.dir %q contains an unsafe character (no whitespace, quotes, backslash, control chars, or shell metacharacters)", platform, libs.Dir)
 		}
 	}
 }
@@ -368,7 +368,7 @@ func checkLibs(add func(string, string, ...any), k *spec.Kubernetes) {
 					add(fileEnv, "libs.pvc.create nfs.server %q may only contain letters, digits, '.', ':', '_' and '-'", c.NFS.Server)
 				}
 				if !safeHostPath(c.NFS.Path) {
-					add(fileEnv, "libs.pvc.create nfs.path %q contains an unsafe character (no whitespace, quotes, control chars, or shell metacharacters)", c.NFS.Path)
+					add(fileEnv, "libs.pvc.create nfs.path %q contains an unsafe character (no whitespace, quotes, backslash, control chars, or shell metacharacters)", c.NFS.Path)
 				}
 			}
 		}
